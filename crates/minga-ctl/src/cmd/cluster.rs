@@ -213,20 +213,27 @@ async fn run_manager(
                 )
                 .await;
             let result = match added {
-                // No answer, but the promotion may still have committed (a
-                // call queued behind another membership change can outlast
-                // any client timeout): report the voter set, not the timeout.
+                // No answer, but the promotion may still commit (a call queued
+                // behind another membership change can outlast any client
+                // timeout). The voter list shows effective, possibly
+                // uncommitted, membership, so never report success from it.
                 Err(CtlError::Unreachable { endpoint, detail }) => {
-                    let voters = client.get_unversioned("minga/managers").await?;
-                    if !is_voter(&voters, *id) {
-                        return Err(CtlError::Unreachable {
-                            endpoint,
-                            detail: format!(
-                                "{detail}; manager {id} is not a voter yet, run the same command again"
-                            ),
-                        });
-                    }
-                    json!({"id": id})
+                    let state = match client.get_unversioned("minga/managers").await {
+                        Ok(voters) if is_voter(&voters, *id) => format!(
+                            "manager {id} is listed as a voter, but the change may not have \
+                             committed yet; run `minga-ctl cluster manager ls` to confirm"
+                        ),
+                        Ok(_) => {
+                            format!("manager {id} is not a voter yet; run the same command again")
+                        }
+                        Err(error) => format!(
+                            "the outcome is unknown ({error}); run `minga-ctl cluster manager ls`"
+                        ),
+                    };
+                    return Err(CtlError::Unreachable {
+                        endpoint,
+                        detail: format!("{detail}; no answer to the add call: {state}"),
+                    });
                 }
                 other => other?,
             };
