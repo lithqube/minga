@@ -203,7 +203,7 @@ async fn run_manager(
             output::print(format, quiet, &rows)
         }
         ManagerCommand::Add { id, raft_addr } => {
-            let result = client
+            let added = client
                 .post_unversioned(
                     "minga/managers",
                     &json!({"id": id, "raft_addr": raft_addr}),
@@ -211,7 +211,25 @@ async fn run_manager(
                     // 60 s to catch up, 10 s to promote.
                     Some(std::time::Duration::from_secs(90)),
                 )
-                .await?;
+                .await;
+            let result = match added {
+                // No answer, but the promotion may still have committed (a
+                // call queued behind another membership change can outlast
+                // any client timeout): report the voter set, not the timeout.
+                Err(CtlError::Unreachable { endpoint, detail }) => {
+                    let voters = client.get_unversioned("minga/managers").await?;
+                    if !is_voter(&voters, *id) {
+                        return Err(CtlError::Unreachable {
+                            endpoint,
+                            detail: format!(
+                                "{detail}; manager {id} is not a voter yet, run the same command again"
+                            ),
+                        });
+                    }
+                    json!({"id": id})
+                }
+                other => other?,
+            };
             output::say(quiet, &format!("added manager {id}: {result}"))
         }
         ManagerCommand::Rm { id, yes } => {
@@ -549,5 +567,25 @@ fn confirm(yes: bool, prompt: &str) -> Result<(), CtlError> {
         Ok(())
     } else {
         Err(CtlError::Usage("cancelled; nothing changed".into()))
+    }
+}
+
+/// Whether `managers` (the `GET /minga/managers` body) lists `id` as a voter.
+fn is_voter(managers: &Value, id: u64) -> bool {
+    managers
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v.as_u64() == Some(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_voter;
+    use serde_json::json;
+
+    #[test]
+    fn a_timed_out_add_counts_only_a_listed_voter() {
+        assert!(is_voter(&json!([1, 2]), 2));
+        assert!(!is_voter(&json!([1]), 2));
+        assert!(!is_voter(&json!({"unexpected": 2}), 2));
     }
 }
