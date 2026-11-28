@@ -2061,9 +2061,17 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<u64>> {
-        // The state machine itself is persistent (redb). Snapshots are built
-        // on demand by the snapshot builder and not stored separately.
-        Ok(None)
+        // The redb state machine is itself the durable snapshot: every applied
+        // entry is committed there before openraft may purge it from the log.
+        // Building from one read transaction keeps data and meta consistent.
+        // `None` here makes openraft's leader fatal once a follower is behind
+        // the purged log (#234).
+        if self.last_applied.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.get_snapshot_builder().await.build_snapshot().await?,
+        ))
     }
 }
 
@@ -2259,6 +2267,40 @@ mod tests {
                 .await
                 .unwrap()
         })
+    }
+
+    #[test]
+    fn the_current_snapshot_survives_a_restart() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sm.redb");
+        let log_id = LogId::new(openraft::CommittedLeaderId::new(1, 1), 7);
+        runtime.block_on(async {
+            let mut sm = RedbStateMachine::open(&path).unwrap();
+            // A pristine state machine has nothing a follower could install.
+            assert!(sm.get_current_snapshot().await.unwrap().is_none());
+            sm.apply(vec![Entry::<TypeConfig> {
+                log_id,
+                payload: EntryPayload::Normal(StateCommand::CreateTenant(
+                    serde_json::from_str(include_str!("../tests/fixtures/v11/tenant.json"))
+                        .unwrap(),
+                )),
+            }])
+            .await
+            .unwrap();
+        });
+        // Reopened, as after a manager restart.
+        let mut sm = RedbStateMachine::open(&path).unwrap();
+        let snapshot = runtime
+            .block_on(sm.get_current_snapshot())
+            .unwrap()
+            .expect("a manager that applied entries serves a snapshot");
+        assert_eq!(snapshot.meta.last_log_id, Some(log_id));
+        let snap: StateSnapshot = crate::codec::decode(snapshot.snapshot.get_ref()).unwrap();
+        assert_eq!(snap.last_applied, Some(log_id));
+        assert_eq!(snap.tenants.len(), 1);
     }
 
     #[test]
