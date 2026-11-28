@@ -203,9 +203,38 @@ async fn run_manager(
             output::print(format, quiet, &rows)
         }
         ManagerCommand::Add { id, raft_addr } => {
-            let result = client
-                .post_unversioned("minga/managers", &json!({"id": id, "raft_addr": raft_addr}))
-                .await?;
+            let added = client
+                .post_unversioned(
+                    "minga/managers",
+                    &json!({"id": id, "raft_addr": raft_addr}),
+                    // Past the server's worst case: 10 s to add the learner,
+                    // 60 s to catch up, 10 s to promote.
+                    Some(std::time::Duration::from_secs(90)),
+                )
+                .await;
+            let result = match added {
+                // No answer, but the promotion may still commit (a call queued
+                // behind another membership change can outlast any client
+                // timeout). The voter list shows effective, possibly
+                // uncommitted, membership, so never report success from it.
+                Err(CtlError::Unreachable { endpoint, detail }) => {
+                    let state = match client.get_unversioned("minga/managers").await {
+                        Ok(voters) if is_voter(&voters, *id) => format!(
+                            "manager {id} is in the leader's latest voter list, which may not \
+                             have committed yet"
+                        ),
+                        Ok(_) => {
+                            format!("manager {id} is not a voter yet; run the same command again")
+                        }
+                        Err(error) => format!("the outcome is unknown ({error})"),
+                    };
+                    return Err(CtlError::Unreachable {
+                        endpoint,
+                        detail: format!("{detail}; no answer to the add call: {state}"),
+                    });
+                }
+                other => other?,
+            };
             output::say(quiet, &format!("added manager {id}: {result}"))
         }
         ManagerCommand::Rm { id, yes } => {
@@ -543,5 +572,25 @@ fn confirm(yes: bool, prompt: &str) -> Result<(), CtlError> {
         Ok(())
     } else {
         Err(CtlError::Usage("cancelled; nothing changed".into()))
+    }
+}
+
+/// Whether `managers` (the `GET /minga/managers` body) lists `id` as a voter.
+fn is_voter(managers: &Value, id: u64) -> bool {
+    managers
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v.as_u64() == Some(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_voter;
+    use serde_json::json;
+
+    #[test]
+    fn a_timed_out_add_counts_only_a_listed_voter() {
+        assert!(is_voter(&json!([1, 2]), 2));
+        assert!(!is_voter(&json!([1]), 2));
+        assert!(!is_voter(&json!({"unexpected": 2}), 2));
     }
 }

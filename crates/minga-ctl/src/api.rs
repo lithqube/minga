@@ -327,17 +327,23 @@ impl ApiClient {
 
     /// `GET /<path>` for Minga's unversioned management endpoints.
     pub async fn get_unversioned(&self, path: &str) -> Result<Value, CtlError> {
-        let (status, body) = self.send_unversioned(Method::GET, path, None).await?;
+        let (status, body) = self.send_unversioned(Method::GET, path, None, None).await?;
         expect_found_at(
             classify(&self.root, status, &body)?,
             &format!("/{}", path.trim_start_matches('/')),
         )
     }
 
-    /// `POST /<path>` for Minga's unversioned management endpoints.
-    pub async fn post_unversioned(&self, path: &str, body: &Value) -> Result<Value, CtlError> {
+    /// `POST /<path>` for Minga's unversioned management endpoints. `timeout`
+    /// replaces the client's 15 s for a call the server may hold longer.
+    pub async fn post_unversioned(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, CtlError> {
         let (status, text) = self
-            .send_unversioned(Method::POST, path, Some(body))
+            .send_unversioned(Method::POST, path, Some(body), timeout)
             .await?;
         expect_found_at(
             classify(&self.root, status, &text)?,
@@ -347,7 +353,9 @@ impl ApiClient {
 
     /// `DELETE /<path>` for Minga's unversioned management endpoints.
     pub async fn delete_unversioned(&self, path: &str) -> Result<Found, CtlError> {
-        let (status, body) = self.send_unversioned(Method::DELETE, path, None).await?;
+        let (status, body) = self
+            .send_unversioned(Method::DELETE, path, None, None)
+            .await?;
         classify(&self.root, status, &body)
     }
 
@@ -406,6 +414,7 @@ impl ApiClient {
             &format!("/{API_VERSION}/{path}"),
             filters,
             body,
+            None,
         )
         .await
     }
@@ -415,10 +424,11 @@ impl ApiClient {
         method: Method,
         path: &str,
         body: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> Result<(u16, String), CtlError> {
         let path = path.trim_start_matches('/');
         let url = format!("{}/{path}", self.root);
-        self.send_url(method, &url, &format!("/{path}"), None, body)
+        self.send_url(method, &url, &format!("/{path}"), None, body, timeout)
             .await
     }
 
@@ -429,8 +439,12 @@ impl ApiClient {
         shown: &str,
         filters: Option<&Value>,
         body: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> Result<(u16, String), CtlError> {
         let mut request = self.http.request(method.clone(), url);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         if let Some(filters) = filters {
             request = request.query(&[("filters", filters.to_string())]);
         }

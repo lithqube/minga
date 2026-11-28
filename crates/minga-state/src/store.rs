@@ -28,6 +28,13 @@ use crate::TypeConfig;
 
 /// How long to wait for leader election or write acknowledgment.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `add_manager` waits for a learner to catch up before returning.
+#[cfg(not(test))]
+const LEARNER_CATCH_UP: Duration = Duration::from_secs(60);
+// shortcut: only unit tests get the short wait; add a StateStore knob if an
+// integration test ever needs it.
+#[cfg(test)]
+const LEARNER_CATCH_UP: Duration = Duration::from_secs(2);
 /// Four 500 ms heartbeats without a quorum acknowledgment is stale.
 const QUORUM_ACK_FRESH_MS: u64 = 2_000;
 
@@ -471,14 +478,45 @@ impl StateStore {
             )));
         }
 
-        if existing_addr.is_none() {
-            timeout(
-                Duration::from_secs(60),
-                self.raft.add_learner(id, BasicNode::new(raft_addr), true),
+        // Re-adding a learner that a timed-out call left behind keeps the
+        // same members but commits a new membership entry; wait until the
+        // learner has that entry. openraft's own blocking wait is not enough:
+        // it counts a learner that acknowledged nothing as index 0 within
+        // `replication_lag_threshold` (5,000) and returns at once. So neither
+        // a first call nor a retry promotes a learner that is behind or
+        // unreachable (#241).
+        let added = timeout(
+            DEFAULT_TIMEOUT,
+            self.raft.add_learner(id, BasicNode::new(raft_addr), false),
+        )
+        .await
+        .map_err(|_| StateError::Raft(format!("adding manager {id} as a learner timed out")))?
+        .map_err(membership_error)?
+        .log_id;
+        let caught_up = self
+            .raft
+            .wait(Some(LEARNER_CATCH_UP))
+            .metrics(
+                |m| match &m.replication {
+                    // No longer leader: stop waiting, but never promote on it.
+                    None => true,
+                    Some(progress) => progress.get(&id).is_some_and(|matched| {
+                        matched.as_ref().is_some_and(|l| l.index >= added.index)
+                    }),
+                },
+                "learner caught up",
             )
             .await
-            .map_err(|_| StateError::Raft(format!("manager {id} did not catch up in 60 seconds")))?
-            .map_err(membership_error)?;
+            .map_err(|e| match e {
+                openraft::metrics::WaitError::Timeout(..) => StateError::Raft(format!(
+                    "manager {id} is still catching up after {} seconds; it stays a learner, \
+                     retry the call to keep waiting",
+                    LEARNER_CATCH_UP.as_secs()
+                )),
+                e => StateError::Raft(e.to_string()),
+            })?;
+        if caught_up.replication.is_none() {
+            return Err(StateError::NotLeader(caught_up.current_leader));
         }
 
         let mut voters = self
@@ -1433,8 +1471,55 @@ fn owner_only(dir: &Path, files: &[&Path]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::owner_only;
+    use super::{owner_only, StateStore};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::os::unix::fs::PermissionsExt;
+
+    async fn voters(store: &StateStore) -> BTreeSet<u64> {
+        store.manager_voters().await.into_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn a_retried_add_manager_promotes_only_a_learner_that_caught_up() {
+        let free = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let (addr1, addr2) = (free(), free());
+        let (dir1, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store1 = StateStore::open(1, &addr1, dir1.path(), BTreeMap::new())
+            .await
+            .unwrap();
+
+        // Nothing listens on addr2 yet, so the learner cannot catch up.
+        for attempt in ["first call", "retry"] {
+            let error = store1
+                .add_manager(2, addr2.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("still catching up"), "{attempt}: {error}");
+            assert!(error.contains("retry"), "{attempt}: {error}");
+            assert_eq!(voters(&store1).await, BTreeSet::from([1]), "{attempt}");
+        }
+
+        // Once the manager runs, the retry waits for it and promotes it.
+        let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Err(error) = store1.add_manager(2, addr2.clone()).await {
+            // A manager that just started may need more than one 2 s wait.
+            let error = error.to_string();
+            assert!(error.contains("still catching up"), "{error}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never promoted: {error}"
+            );
+        }
+        assert_eq!(voters(&store1).await, BTreeSet::from([1, 2]));
+
+        store1.shutdown().await.unwrap();
+        store2.shutdown().await.unwrap();
+    }
 
     #[test]
     fn data_dir_and_store_files_end_up_owner_only() {

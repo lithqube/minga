@@ -142,7 +142,7 @@ pub(crate) async fn run(
         ),
     )?;
     let raised: Status = serde_json::from_value(
-        api.post_unversioned(PATH, &json!({"level": target}))
+        api.post_unversioned(PATH, &json!({"level": target}), None)
             .await?,
     )?;
     service::report(
