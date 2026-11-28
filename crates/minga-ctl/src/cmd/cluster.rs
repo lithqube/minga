@@ -220,15 +220,13 @@ async fn run_manager(
                 Err(CtlError::Unreachable { endpoint, detail }) => {
                     let state = match client.get_unversioned("minga/managers").await {
                         Ok(voters) if is_voter(&voters, *id) => format!(
-                            "manager {id} is listed as a voter, but the change may not have \
-                             committed yet; run `minga-ctl cluster manager ls` to confirm"
+                            "manager {id} is in the leader's latest voter list, which may not \
+                             have committed yet"
                         ),
                         Ok(_) => {
                             format!("manager {id} is not a voter yet; run the same command again")
                         }
-                        Err(error) => format!(
-                            "the outcome is unknown ({error}); run `minga-ctl cluster manager ls`"
-                        ),
+                        Err(error) => format!("the outcome is unknown ({error})"),
                     };
                     return Err(CtlError::Unreachable {
                         endpoint,
