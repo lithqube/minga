@@ -615,6 +615,15 @@ impl StateStore {
         self.raft.metrics().borrow().last_log_index
     }
 
+    /// Index of the last log entry purged after a snapshot, if any.
+    pub fn last_purged_index(&self) -> Option<u64> {
+        self.raft
+            .metrics()
+            .borrow()
+            .purged
+            .map(|log_id| log_id.index)
+    }
+
     /// Shuts down the Raft instance and the RPC server.
     pub async fn shutdown(self) -> Result<(), StateError> {
         self.rpc_server.abort();

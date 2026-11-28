@@ -657,3 +657,65 @@ async fn raising_apply_rules_is_refused_while_a_manager_implements_a_lower_level
     store1.shutdown().await.unwrap();
     store2.shutdown().await.unwrap();
 }
+
+/// Commits enough writes on `store` for openraft's default policy (snapshot
+/// every 5,000 entries, keep 1,000) to purge past `after`, ending with `marker`.
+async fn write_past_purge(store: &StateStore, after: Option<u64>, marker: &str) -> u64 {
+    for i in 0..6_100 {
+        store
+            .upsert_service(sample_service(&format!("busy-{}", i % 20)))
+            .await
+            .unwrap();
+    }
+    store.upsert_service(sample_service(marker)).await.unwrap();
+    eventually("the leader purges its log after a snapshot", || async {
+        store.last_purged_index() > after
+    })
+    .await;
+    store.last_purged_index().unwrap()
+}
+
+#[tokio::test]
+async fn managers_behind_the_purged_log_catch_up_by_snapshot() {
+    let [addr1, addr2, addr3] = free_addrs();
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let dir3 = tempfile::tempdir().unwrap();
+    let store1 = StateStore::open(1, &addr1, dir1.path(), BTreeMap::new())
+        .await
+        .unwrap();
+    let purged = write_past_purge(&store1, None, "before-join").await;
+
+    // New managers start after the entries they need were purged.
+    let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
+    let store3 = StateStore::open_join(3, &addr3, dir3.path()).await.unwrap();
+    store1.add_manager(2, addr2.clone()).await.unwrap();
+    store1.add_manager(3, addr3.clone()).await.unwrap();
+    for store in [&store2, &store3] {
+        eventually("a new manager installs the snapshot", || async {
+            store.get_service("before-join").await.unwrap().is_some()
+                && store.last_log_index() == store1.last_log_index()
+        })
+        .await;
+    }
+
+    // A manager stopped until the leader purged past it rejoins the same way;
+    // managers 1 and 2 keep quorum meanwhile.
+    store3.shutdown().await.unwrap();
+    write_past_purge(&store1, Some(purged), "while-down").await;
+    let store3 = StateStore::open_join(3, &addr3, dir3.path()).await.unwrap();
+    eventually("the stopped manager catches up", || async {
+        store3.get_service("while-down").await.unwrap().is_some()
+            && store3.last_log_index() == store1.last_log_index()
+    })
+    .await;
+    // The leader still takes writes.
+    store1
+        .upsert_service(sample_service("after-rejoin"))
+        .await
+        .unwrap();
+
+    store1.shutdown().await.unwrap();
+    store2.shutdown().await.unwrap();
+    store3.shutdown().await.unwrap();
+}

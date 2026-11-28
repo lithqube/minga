@@ -104,8 +104,9 @@ Decisions: the next state format needs **one last wipe** of
   decode with an unknown field and a missing defaulted field; marker errors;
   the existing roundtrip tests (`types.rs:518-671`) and
   `state_persists_across_restart` move to the codec.
-- To check while building: openraft's default purge policy against
-  `get_current_snapshot` always returning `None` (`state_machine.rs:652`).
+- Checked (#234): openraft's default purge policy made a `None` from
+  `get_current_snapshot` fatal to the leader; it now builds a snapshot from
+  the state machine.
 
 ## D. Backup and restore — v1.1.0, after C
 
