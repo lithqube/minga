@@ -204,7 +204,12 @@ async fn run_manager(
         }
         ManagerCommand::Add { id, raft_addr } => {
             let result = client
-                .post_unversioned("minga/managers", &json!({"id": id, "raft_addr": raft_addr}))
+                .post_unversioned(
+                    "minga/managers",
+                    &json!({"id": id, "raft_addr": raft_addr}),
+                    // The server waits up to 60 s for the new manager to catch up.
+                    Some(std::time::Duration::from_secs(75)),
+                )
                 .await?;
             output::say(quiet, &format!("added manager {id}: {result}"))
         }

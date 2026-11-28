@@ -478,12 +478,13 @@ impl StateStore {
             )));
         }
 
-        // Re-adding a learner that a timed-out call left behind is a no-op in
-        // openraft. openraft's own blocking wait counts a learner that has
-        // acknowledged nothing as index 0 within `replication_lag_threshold`
-        // (5,000) and returns at once, so wait here until the learner has the
-        // entry that added it. A retry then never promotes a learner that is
-        // behind or unreachable (#241).
+        // Re-adding a learner that a timed-out call left behind keeps the
+        // same members but commits a new membership entry; wait until the
+        // learner has that entry. openraft's own blocking wait is not enough:
+        // it counts a learner that acknowledged nothing as index 0 within
+        // `replication_lag_threshold` (5,000) and returns at once. So neither
+        // a first call nor a retry promotes a learner that is behind or
+        // unreachable (#241).
         let added = timeout(
             DEFAULT_TIMEOUT,
             self.raft.add_learner(id, BasicNode::new(raft_addr), false),
@@ -1491,7 +1492,16 @@ mod tests {
 
         // Once the manager runs, the retry waits for it and promotes it.
         let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
-        store1.add_manager(2, addr2.clone()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Err(error) = store1.add_manager(2, addr2.clone()).await {
+            // A manager that just started may need more than one 2 s wait.
+            let error = error.to_string();
+            assert!(error.contains("still catching up"), "{error}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never promoted: {error}"
+            );
+        }
         assert_eq!(voters(&store1).await, BTreeSet::from([1, 2]));
 
         store1.shutdown().await.unwrap();
