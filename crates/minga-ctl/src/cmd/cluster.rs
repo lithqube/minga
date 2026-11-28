@@ -207,8 +207,9 @@ async fn run_manager(
                 .post_unversioned(
                     "minga/managers",
                     &json!({"id": id, "raft_addr": raft_addr}),
-                    // The server waits up to 60 s for the new manager to catch up.
-                    Some(std::time::Duration::from_secs(75)),
+                    // Past the server's worst case: 10 s to add the learner,
+                    // 60 s to catch up, 10 s to promote.
+                    Some(std::time::Duration::from_secs(90)),
                 )
                 .await?;
             output::say(quiet, &format!("added manager {id}: {result}"))

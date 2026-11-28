@@ -493,11 +493,12 @@ impl StateStore {
         .map_err(|_| StateError::Raft(format!("adding manager {id} as a learner timed out")))?
         .map_err(membership_error)?
         .log_id;
-        self.raft
+        let caught_up = self
+            .raft
             .wait(Some(LEARNER_CATCH_UP))
             .metrics(
                 |m| match &m.replication {
-                    // No longer leader: change_membership below names the leader.
+                    // No longer leader: stop waiting, but never promote on it.
                     None => true,
                     Some(progress) => progress.get(&id).is_some_and(|matched| {
                         matched.as_ref().is_some_and(|l| l.index >= added.index)
@@ -514,6 +515,9 @@ impl StateStore {
                 )),
                 e => StateError::Raft(e.to_string()),
             })?;
+        if caught_up.replication.is_none() {
+            return Err(StateError::NotLeader(caught_up.current_leader));
+        }
 
         let mut voters = self
             .manager_voters()
