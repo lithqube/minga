@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changes
+- **A manager far behind the leader catches up instead of stopping the cluster (#234).** Once the Raft log passed about 5,000 entries and was purged, adding a manager, or restarting one that had fallen more than about 1,000 entries behind, made the leader's Raft core fail with `snapshot not found` on every restart, and the cluster took no more writes. Present since 1.0; a single manager was not affected. The leader now sends such a manager a snapshot of the current state. Each manager start also reads its whole state once to build that snapshot.
+
 ### Security
 - **Breaking: `internal: true` on a network is refused (#270).** It used to be accepted and ignored, so the network had the same external egress as any other. `minga validate`, `minga deploy` and `minga-ctl stack deploy` now fail and name the network, and `POST /networks/create` with `Internal: true` answers 400. Remove the key or set it to `false`. A network created earlier with it is still not isolated.
 - **Containers have a process limit (#271).** Every new container may have at most 4096 processes and threads; before, minga set no limit. A workload that needs more now fails to start them, and the value cannot yet be set per service. Running containers get the limit when they are replaced. See [resource limits](docs/troubleshooting.md#task-will-not-start).
