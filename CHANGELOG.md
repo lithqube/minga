@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changes
+- **Adding a manager waits until it has caught up before making it a voter (#241).** `POST /minga/managers` could make the new manager a voter before it had received any of the log: openraft's catch-up check passes any learner within 5,000 entries, even one that has acknowledged nothing, and a retry after a timeout skipped the check entirely. On a one-manager cluster the quorum then needed both, and writes stopped while the newcomer was unreachable or behind. Now the call waits up to 60 seconds for the new manager to replicate; if it has not, the call fails with `still catching up`, the manager stays a learner and the voter set is unchanged, and the same call can be retried.
+
 ### Security
 - **Breaking: `internal: true` on a network is refused (#270).** It used to be accepted and ignored, so the network had the same external egress as any other. `minga validate`, `minga deploy` and `minga-ctl stack deploy` now fail and name the network, and `POST /networks/create` with `Internal: true` answers 400. Remove the key or set it to `false`. A network created earlier with it is still not isolated.
 - **Containers have a process limit (#271).** Every new container may have at most 4096 processes and threads; before, minga set no limit. A workload that needs more now fails to start them, and the value cannot yet be set per service. Running containers get the limit when they are replaced. See [resource limits](docs/troubleshooting.md#task-will-not-start).
