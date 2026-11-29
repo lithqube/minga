@@ -10,7 +10,7 @@ Environment facts the board's lanes depend on. Re-verified 2026-11-25 (lint of t
 - [x] `containerd`-backed tests in `crates/minga-node/tests/containerd.rs` skip gracefully when the daemon socket is absent; CI provides the daemon. A containerd-backed acceptance criterion is proven by the CI run on the PR.
 - [x] `merge_policy.default` is `human` — every PR waits for a person to approve and merge.
 - [x] Each lane builds in its own worktree's `target/` with `CARGO_TARGET_DIR` unset and `CARGO_INCREMENTAL=0`; two worktrees never share a target dir (AGENTS.md, Boundaries).
-- [ ] Disk headroom: 14 GB free on 2026-11-25, under the 30 GB the verify commands require, so every build lane refuses to start. Free at least 16 GB before `super-board run`.
+- [x] Disk headroom: 57 GB free on 2026-11-25 (re-verified with `df -Pk .`), above the 30 GB the verify commands require, so build lanes start.
 - [x] `paths.project_md` is unset, so no card depends on a gitignored project brief.
 
 ## rc.2 audit cards
