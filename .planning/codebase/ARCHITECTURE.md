@@ -183,7 +183,7 @@
 
 **What happens:** renaming/removing a field in `crates/minga-state/src/types.rs`.
 **Why it's wrong:** nodes refuse or misread data; fixtures fail.
-**Do this instead:** add `#[serde(default)]` fields, or bump `format_version` and add a migration in `crates/minga-state/src/codec.rs`.
+**Do this instead:** for a rename, keep the old key readable with `#[serde(alias = "old_name")]`, or bump `format_version` and add a migration in `crates/minga-state/src/codec.rs`. Use `#[serde(default)]` only for added fields: it does not read the old key, so a renamed field's stored value would be dropped.
 
 ### 403 on cross-tenant lookup
 

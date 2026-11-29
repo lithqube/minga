@@ -110,7 +110,7 @@ Sources: open GitHub issues (`gh issue list`), `CHANGELOG.md` [Unreleased] and 1
 
 **NATS stream layout and migrations:**
 - Files: `crates/minga-bus/src/nats.rs`
-- Why fragile: Overlapping subjects broke upgrade (rc.2, #204); tenant generation fencing (#203, #252).
+- Why fragile: Overlapping subjects broke upgrade from 1.2.0 stores (rc.2, #204; see the `MINGA_EVENTS` entry in `CHANGELOG.md`); tenant generation fencing (#203, #252).
 - Safe modification: Every subject carries the tenant (ADR 0008); test migration from 1.2.0 stores.
 - Test coverage: `crates/minga-bus/tests/nats_tls.rs`; flaky cluster test reading KV before leader (#284). Local port 4222 is used by another project; run tests on their own nats-server/port.
 

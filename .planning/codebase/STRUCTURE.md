@@ -7,7 +7,7 @@
 ```
 minga/
 ├── Cargo.toml            # Workspace root; members = crates/*, shared [workspace.dependencies]
-├── rust-toolchain.toml   # Pinned toolchain (rust-version 1.97)
+├── rust-toolchain.toml   # channel = stable (not pinned); minimum Rust 1.97 is `rust-version` in Cargo.toml
 ├── crates/
 │   ├── minga-cli/        # `minga` binary: manager, worker, deploy, sidecar, MCP
 │   ├── minga-ctl/        # `minga-ctl` operator CLI (lib + bin), src/cmd/ per command

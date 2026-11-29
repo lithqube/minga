@@ -17,7 +17,7 @@
 
 **Container runtime - containerd:**
 - gRPC over unix socket, hand-written prost messages (`crates/minga-node/src/containerd/proto.rs`, `client.rs`, `image.rs`, `oci.rs`, `runtime.rs`); namespace `minga`
-  - Socket: `MINGA_CONTAINERD_SOCKET`
+  - Socket: `--containerd-socket` CLI flag (`crates/minga-cli/src/main.rs`); `scripts/minga.service` passes `/run/containerd/containerd.sock`
   - Registry pulls with credentials (`crates/minga-node/src/containerd/credentials.rs`); `ctr` CLI used for image preload (`Dockerfile`, `talos/preload-images.yaml`)
 
 **Docker-compatible API (inbound):**
@@ -30,7 +30,7 @@
 
 **Egress proxy (outbound for agent workloads):**
 - Per-workload routes with injected credentials: Bearer, API key, AWS SigV4 (`crates/minga-egress/src/routes.rs`, `proxy.rs`); budgets `budget.rs`, response cache `cache.rs`, secret redaction `redact.rs`
-  - Client: `reqwest`; honors `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+  - Client: `reqwest`. The default upstream honors `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`; configured tenant routes use `route_client` (`proxy.rs`), which sets `.no_proxy()`, so they connect directly and ignore those variables
   - Credentials come from node-local tenant secret store (`crates/minga-node/src/secrets.rs`)
 
 **Sandboxes:**
@@ -90,7 +90,7 @@
 - Test-only: `MINGA_TEST_NATS_URL`, `MINGA_REQUIRE_NATS`, `MINGA_REQUIRE_CONTAINERD`, `MINGA_TEST_REGISTRY_IMAGE/USER/PASSWORD`
 
 **Secrets location:**
-- `/etc/minga/minga.env` and referenced key/cert/JWT files on host; tenant secrets in Raft state, materialized node-locally; GitHub Actions secrets for release
+- `/etc/minga/minga.env` and referenced key/cert/JWT files on host; Raft holds tenant secret metadata only; secret values live only on the tenant's own nodes (`crates/minga-node/src/secrets.rs`, ADR 0008), and the API refuses inline values; GitHub Actions secrets for release
 
 ## Webhooks & Callbacks
 

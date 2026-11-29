@@ -68,7 +68,8 @@
 
 **Environment:**
 - Systemd unit `scripts/minga.service` reads `/etc/minga/minga.env`; template `scripts/minga.env.example`
-- Key vars: `MINGA_ROLE`, `MINGA_NODE_ID`, `MINGA_BIND`, `MINGA_EXTRA_ARGS`, `MINGA_API_TOKEN`, `MINGA_JOIN_TOKEN_KEY_FILE`, `MINGA_NODE_JOIN_TOKEN_FILE`, `MINGA_METRICS_BIND`, `MINGA_OVERLAY_SUPERNET`, `MINGA_TENANT_ID`, `MINGA_CONTAINERD_SOCKET`, `MINGA_NATS_*` (URL, TOKEN, REPLICAS, TLS_CA/CERT/KEY/SERVER_NAME, OPERATOR_JWT, RESOLVER_DIR, ACCOUNT_JWT_FILE, ACCOUNT_SEED_FILE, TENANT_SIGNER_DIR, SYS_CREDENTIALS_FILE, CREDENTIALS_FILE, SERVER_BIN)
+- Key vars: `MINGA_ROLE`, `MINGA_NODE_ID`, `MINGA_BIND`, `MINGA_EXTRA_ARGS`, `MINGA_API_TOKEN`, `MINGA_JOIN_TOKEN_KEY_FILE`, `MINGA_NODE_JOIN_TOKEN_FILE`, `MINGA_METRICS_BIND`, `MINGA_OVERLAY_SUPERNET`, `MINGA_TENANT_ID`, `MINGA_NATS_*` (URL, TOKEN, REPLICAS, TLS_CA/CERT/KEY/SERVER_NAME, OPERATOR_JWT, RESOLVER_DIR, ACCOUNT_JWT_FILE, ACCOUNT_SEED_FILE, TENANT_SIGNER_DIR, SYS_CREDENTIALS_FILE, CREDENTIALS_FILE, SERVER_BIN)
+- containerd socket is the `--containerd-socket` flag (fixed to `/run/containerd/containerd.sock` in `scripts/minga.service`), not an env var
 - Worker refuses to start with manager-only vars set; manager refuses non-loopback Raft/API bind without TLS/token
 - `minga-ctl`: `MINGA_CTL_ENDPOINT`, `MINGA_CTL_TOKEN`, `MINGA_CTL_CONTEXT`, contexts in `crates/minga-ctl/src/config.rs`
 
