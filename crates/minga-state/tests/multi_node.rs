@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 
 use minga_state::types::{
@@ -718,4 +719,80 @@ async fn managers_behind_the_purged_log_catch_up_by_snapshot() {
     store1.shutdown().await.unwrap();
     store2.shutdown().await.unwrap();
     store3.shutdown().await.unwrap();
+}
+
+/// Makes a stopped manager's log one an older build wrote: no replay floor.
+fn forget_replay_floor(dir: &Path) {
+    let db = redb::Database::create(dir.join("raft_log.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(redb::TableDefinition::<&str, &[u8]>::new("raft_meta"))
+        .unwrap()
+        .remove("replay_floor")
+        .unwrap()
+        .expect("every log records a replay floor");
+    tx.commit().unwrap();
+}
+
+/// The purge runs inside `open` (#242), so it must finish on the leader and on a
+/// follower, and must not wait for a manager that stays down.
+#[tokio::test]
+async fn upgraded_managers_purge_their_old_log_while_one_stays_down() {
+    let addrs = free_addrs::<3>();
+    let dirs: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let open = |i: usize| {
+        let peers = (0..3)
+            .filter(|peer| *peer != i)
+            .map(|peer| (peer as u64 + 1, addrs[peer].clone()))
+            .collect();
+        StateStore::open(i as u64 + 1, &addrs[i], dirs[i].path(), peers)
+    };
+
+    let (store1, store2, store3) =
+        tokio::time::timeout(WAIT, async { tokio::try_join!(open(0), open(1), open(2)) })
+            .await
+            .expect("3-node cluster did not start in time")
+            .unwrap();
+    let mut stores = vec![store1, store2, store3];
+    let leading = leader(&[&stores[0], &stores[1], &stores[2]]).await;
+    leading.upsert_service(sample_service("old")).await.unwrap();
+    let old = leading.last_log_index();
+    let leading = leading.node_id();
+    for store in &stores {
+        eventually("every manager holds the write", || async {
+            store.get_service("old").await.unwrap().is_some()
+        })
+        .await;
+    }
+    // The leader stops last, so no election moves it. The follower that stops
+    // first is the one that stays down.
+    stores.sort_by_key(|store| store.node_id() == leading);
+    let order: Vec<usize> = stores.iter().map(|s| s.node_id() as usize - 1).collect();
+    for store in stores {
+        store.shutdown().await.unwrap();
+    }
+    for dir in &dirs {
+        forget_replay_floor(dir.path());
+    }
+
+    let (down, follower, lead) = (order[0], order[1], order[2]);
+    let (follower, lead) =
+        tokio::time::timeout(WAIT, async { tokio::try_join!(open(follower), open(lead)) })
+            .await
+            .expect("a manager waited for the one that is down")
+            .unwrap();
+    for store in [&follower, &lead] {
+        assert!(store.last_purged_index() >= old, "{}", store.node_id());
+    }
+
+    // The last one starts later and still purges past its own old log.
+    let down = tokio::time::timeout(WAIT, open(down))
+        .await
+        .expect("the last manager did not start in time")
+        .unwrap();
+    assert!(down.last_purged_index() >= old);
+    assert!(down.get_service("old").await.unwrap().is_some());
+
+    for store in [follower, lead, down] {
+        store.shutdown().await.unwrap();
+    }
 }

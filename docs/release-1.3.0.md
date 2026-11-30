@@ -142,6 +142,18 @@ host above may run it; it is the only in-place path this candidate offers:
    `grep -l -e "minga api" -e "MINGA_ROLE=api" /etc/systemd/system/*.service /etc/minga/*.env`,
    since the shipped unit takes its role from `MINGA_ROLE`.
 
+**Adding a manager afterwards** is safe once the upgraded manager has started
+once on 1.3.0 (`v1.3.0-rc.3` or later). At that first start it snapshots its
+state and purges every Raft log entry an earlier build wrote, before its API
+comes up. A manager added later installs the snapshot, so it holds the same
+state instead of replaying old entries under 1.3.0's refusals
+([#242](https://github.com/lithqube/minga/issues/242)). Each manager does this
+for its own log, so start every existing manager once before adding another. A
+manager added after an upgrade on `v1.3.0-rc.1` or `rc.2` may already differ:
+remove it (`minga-ctl manager rm ID`), stop it, delete its `raft_log.redb` and
+`state.redb`, start it with `--join` and add it again
+(`minga-ctl manager add ID --raft-addr ADDR`).
+
 A 1.2.0 cluster went through this in a live proof with a service and a running
 container intact, and the upgraded worker adopted the same task. The proof
 converted the voters `{1, 2, 99}` to `{1}` with one manager upgraded; the
@@ -399,7 +411,6 @@ upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
 | #238 | A containerd `UNKNOWN` status is read as a clean exit |
 | #239 | A task missing from containerd is reported Running |
 | #240 | Security: tenant services can bind-mount any host path |
-| #242 | A manager added after an in-place 1.2.0 upgrade diverges |
 | #243 | An apply refusal changed without a level gate (#210) |
 | #244 | One failed DNS bind takes node DNS down for every network |
 | #245 | The metrics-port `/readyz` reports ready without quorum |

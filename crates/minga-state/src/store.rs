@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::error::{ClientWriteError, RaftError};
-use openraft::{BasicNode, Raft};
+use openraft::error::{ClientWriteError, Fatal, RaftError};
+use openraft::{BasicNode, LogId, Raft};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
@@ -229,6 +229,7 @@ impl StateStore {
 
         let log_store =
             RedbLogStore::open(&log_path).map_err(|e| StateError::storage(e.to_string()))?;
+        let replay_floor = log_store.replay_floor();
         let state_machine =
             RedbStateMachine::open(&sm_path).map_err(|e| StateError::storage(e.to_string()))?;
 
@@ -361,7 +362,49 @@ impl StateStore {
                 Err(error) => return Err(error),
             }
         }
+        // Before the caller gets the store, so before it can add a manager.
+        if let Some(floor) = replay_floor {
+            store.purge_replay_floor(floor).await?;
+        }
         Ok(store)
+    }
+
+    /// Snapshots and purges the log up to `floor`, so a manager added later
+    /// installs the snapshot instead of replaying entries an older build wrote:
+    /// this build's apply rules may refuse what that build stored (#242).
+    /// Returns at once when an earlier start already did it.
+    async fn purge_replay_floor(&self, floor: LogId<NodeId>) -> Result<(), StateError> {
+        let fatal = |e: Fatal<NodeId>| StateError::Fatal(e.to_string());
+        let mut warn_at = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            let metrics = self.raft.metrics().borrow().clone();
+            metrics.running_state.map_err(fatal)?;
+            if metrics.purged >= Some(floor) {
+                return Ok(());
+            }
+            // openraft purges only what a snapshot holds, and a snapshot holds
+            // only what is applied.
+            if metrics.snapshot >= Some(floor) {
+                self.raft
+                    .trigger()
+                    .purge_log(floor.index)
+                    .await
+                    .map_err(fatal)?;
+            } else if metrics.last_applied >= Some(floor) {
+                self.raft.trigger().snapshot().await.map_err(fatal)?;
+            }
+            if tokio::time::Instant::now() >= warn_at {
+                tracing::warn!(
+                    node_id = self.node_id,
+                    floor = floor.index,
+                    applied = ?metrics.last_applied.map(|l| l.index),
+                    "still purging the Raft log an older build wrote"
+                );
+                warn_at += DEFAULT_TIMEOUT;
+            }
+            // openraft logs every trigger, so do not poll tighter than this.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// This node's Raft ID.

@@ -25,9 +25,14 @@ use crate::TypeConfig;
 
 /// Log entries: log index → serialized entry.
 const LOGS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_logs");
-/// Metadata: key → serialized value. Keys: `vote`, `committed`, `last_purged_log_id`
-/// and `format_version` (a single byte, not JSON).
+/// Metadata: key → serialized value. Keys: `vote`, `committed`, `last_purged_log_id`,
+/// `replay_floor` and `format_version` (a single byte, not JSON).
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
+/// The last log id the file held when a build with this key first opened it,
+/// `null` for a new log. An older build wrote the entries up to it, under apply
+/// rules a replay no longer follows, so they are purged at start (#242). Local
+/// to this manager: never replicated.
+const REPLAY_FLOOR_KEY: &str = "replay_floor";
 
 /// Re-encodes each Raft entry and advances the marker atomically.
 #[allow(clippy::result_large_err)]
@@ -58,9 +63,33 @@ fn migrate_logs(tx: &redb::WriteTransaction) -> Result<(), StorageIOError<u64>> 
     Ok(())
 }
 
+/// Reads [`REPLAY_FLOOR_KEY`], recording it first if the file has none.
+#[allow(clippy::result_large_err)]
+fn replay_floor(tx: &redb::WriteTransaction) -> Result<Option<LogId<u64>>, StorageIOError<u64>> {
+    let read_err = |e| io_err_any(ErrorSubject::Logs, ErrorVerb::Read, e);
+    let mut meta = tx.open_table(META_TABLE).map_err(io_err)?;
+    if let Some(raw) = meta.get(REPLAY_FLOOR_KEY).map_err(io_err)? {
+        return crate::codec::decode(raw.value()).map_err(read_err);
+    }
+    let logs = tx.open_table(LOGS_TABLE).map_err(io_err)?;
+    let floor = match logs.last().map_err(io_err)? {
+        Some((_, value)) => {
+            let entry: Entry<TypeConfig> = crate::codec::decode(value.value()).map_err(read_err)?;
+            Some(entry.log_id)
+        }
+        None => None,
+    };
+    let bytes = crate::codec::encode(&floor)
+        .map_err(|e| io_err_any(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+    meta.insert(REPLAY_FLOOR_KEY, bytes.as_slice())
+        .map_err(io_err)?;
+    Ok(floor)
+}
+
 /// A redb-backed Raft log store.
 pub struct RedbLogStore {
     db: Arc<Mutex<Database>>,
+    replay_floor: Option<LogId<u64>>,
 }
 
 impl RedbLogStore {
@@ -102,10 +131,18 @@ impl RedbLogStore {
                     .map_err(io_err)?;
             }
         }
+        let replay_floor = replay_floor(&tx)?;
         tx.commit().map_err(io_err)?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
+            replay_floor,
         })
+    }
+
+    /// The last entry an older build may have written, if this file held any
+    /// when it was first opened by a build that records it.
+    pub fn replay_floor(&self) -> Option<LogId<u64>> {
+        self.replay_floor
     }
 }
 
@@ -119,6 +156,7 @@ impl Clone for RedbLogStore {
     fn clone(&self) -> Self {
         Self {
             db: Arc::clone(&self.db),
+            replay_floor: self.replay_floor,
         }
     }
 }
