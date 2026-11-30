@@ -48,8 +48,8 @@ in 1.3.0, so run it against an upgraded manager, not a 1.2.0 one.
 binary of an older format refuses a store of a newer one. Nodes of different
 formats refuse each other's Raft messages, so every node must change together.
 Take the backup in [docs/backup.md](backup.md) first, including the Raft data
-directory while stopped, because there is no documented way back once a store
-has migrated.
+and JetStream directories while stopped, because a migrated store cannot be
+converted back: [rolling back](#rolling-back-to-120) starts from that copy.
 
 ### Before you start
 
@@ -181,30 +181,127 @@ record does not explain how that reached a majority, so do not rely on it for
 a different shape. See [supported topologies](topologies.md) for what it did
 and did not cover.
 
-#### If the conversion stalls or a step fails
+#### Rolling back to 1.2.0
 
 An older binary refuses a migrated store, and an upgraded node refuses 1.2.0
 messages, so a half-upgraded cluster does not recover by restarting it with
-the old binary. The way back is the copy you took first:
+the old binary. The way back is the copy you took first
+([backup.md](backup.md#cold-copy-the-alternative)). 1.3.0 also changes things
+that 1.2.0 never changes back: the streams of the NATS cluster it connects to,
+and the firewall of each node that runs containers. Follow these steps after
+an in-place conversion and after a fresh 1.3.0 cluster.
 
-1. Stop every node.
-2. On each node, restore the full data directory you copied before the upgrade
-   (`raft_log.redb`, `state.redb` and the rest, [backup.md](backup.md) says to
-   cold-copy it) over the migrated one.
-3. Start the 1.2.0 binaries with the certificates and flags they had. Keep the
-   old certificates until the upgrade has succeeded; issue the new ones beside
-   them, not over them.
+1. **Stop 1.3.0 on every node.** Disable its units too
+   (`systemctl disable --now <unit>`), so the reboot in step 6 does not start
+   it again. Then stop the task containers, and continue only when `tasks ls`
+   shows nothing `RUNNING`:
+   ```bash
+   sudo ctr -n minga tasks ls
+   sudo ctr -n minga tasks kill <id>   # each RUNNING task; add --signal SIGKILL if it stays
+   ```
 
-This follows from how the stores and the wire format behave and from the
-backup guide. **It has not been rehearsed**, not in a live run and not in CI,
-so rehearse it before the window, on a disposable copy of the cluster, and do
-not start the window without the copy. A rehearsal should:
+2. **Put back the 1.2.0 files** on each node: the `minga` and `nats-server`
+   binaries, unit files, `/etc/minga`, and the certificates and flags they
+   had. Keep the old certificates until the upgrade has succeeded; issue the
+   new ones beside them, not over them. Do not start anything yet.
 
-1. Restore each node's cold data directory with its original node ID, address,
-   flags and certificates.
-2. Start the 1.2.0 binaries and wait for a leader to be elected.
-3. Check quorum, perform a Raft write (deploy a test service), and check that
-   the state is what it was when the copy was taken.
+3. **Restore the data.**
+   - **Converted in place:** on each node, move the migrated data directory
+     aside and unpack the cold copy. The bundled sidecar's JetStream store is
+     in it (`<data-dir>/nats`). Do not unpack over the migrated directory,
+     which would keep files that 1.3.0 added. The paths are examples; if the
+     directory is a mount point, move its contents aside instead.
+     ```bash
+     sudo mv /var/lib/minga /var/lib/minga-1.3-failed
+     sudo tar -xpf /root/minga-1.2.0-data.tar -C /
+     ```
+     Volumes under the data directory go back to the copy. What 1.3.0
+     containers wrote to them stays in the directory you moved aside.
+   - **Fresh 1.3.0 cluster** (export and import): 1.3.0 never opened the old
+     data directories, so leave them and their `nats` store as they are.
+
+   On both, a writable bind mount keeps its host path, so 1.3.0 containers
+   wrote to it. Move each source aside and restore it from your copy.
+
+4. **External NATS only** (`--nats-url`): put the 1.2.0 subjects back. Do this
+   with every 1.3.0 manager stopped, because a starting 1.3.0 manager moves
+   them again. A bundled sidecar needs nothing here. Connect as an identity
+   that may update streams, with the `nats` CLI (the release archive does not
+   include it), and keep this order: while `MINGA_EVENTS` has the
+   1.3.0 subjects, the other two edits fail with
+   `subjects overlap with an existing stream (10065)`.
+   ```bash
+   export NATS_URL=tls://nats.internal:4222   # yours, with NATS_CA and NATS_CERT/NATS_KEY or NATS_CREDS
+   nats stream edit MINGA_EVENTS --subjects 'minga.node.>' --subjects 'minga.task.>' --subjects 'minga.egress.>' -f
+   nats stream edit MINGA_LOGS --subjects 'minga.log.>' -f
+   nats stream edit MINGA_COMMANDS --subjects 'minga.ctl.node.>' -f
+   ```
+   Without these edits, 1.2.0 events and logs match no stream, and its node
+   commands are stored in `MINGA_EVENTS` instead of the command queue.
+
+   - If a tenant named `log`, `node`, `task` or `egress` was created under
+     1.3.0, its `MINGA_LOGS_<id>`, `MINGA_AUDIT_<id>` and `MINGA_USAGE_<id>`
+     streams overlap these subjects and an edit fails with the same error.
+     Save what you need from them, then remove them with `nats stream rm`.
+   - If you changed the NATS server's users or permissions for 1.3.0, restore
+     the 1.2.0 configuration.
+   - The other things 1.3.0 added can stay: the per-tenant streams and
+     buckets, and the 30 s maximum age on `KV_MINGA_LEASES`, which is longer
+     than the 15 s lease of 1.2.0.
+
+5. **Delete the 1.3.0 firewall rules** on every node that ran 1.3.0. 1.3.0
+   leaves its `MINGA_*` chains (among them `MINGA_TASK_FAIL_CLOSED_IN` and
+   `_OUT`, which hold `DROP` rules while a node starts or repairs its task
+   filters), rules for `minga-wg0`, and `minga_*` nftables tables. 1.2.0
+   creates none of them and removes none. Run this with the iptables backend the node used (`iptables -V`; see
+   [host requirements](networking.md#host-requirements)):
+   ```bash
+   sudo bash <<'EOF'
+   for t in filter nat mangle; do
+     # first the rules in built-in chains that jump to 1.3.0 chains or name its interface
+     iptables -w 5 -t "$t" -S |
+       grep -E '^-A (PREROUTING|INPUT|FORWARD|OUTPUT|POSTROUTING) .*(-j MINGA_| minga-wg0 )' |
+       sed 's/^-A/-D/' |
+       while read -r rule; do iptables -w 5 -t "$t" $rule; done
+     # then the chains: flush all before deleting, because some jump to others
+     chains=$(iptables -w 5 -t "$t" -S | awk '$1 == "-N" && $2 ~ /^MINGA_/ { print $2 }')
+     for c in $chains; do iptables -w 5 -t "$t" -F "$c"; done
+     for c in $chains; do iptables -w 5 -t "$t" -X "$c"; done
+   done
+   if command -v nft >/dev/null; then
+     nft list tables |
+       awk '$3 ~ /^minga_(egr_|egress_listener$)/ { print $2, $3 }' |
+       while read -r family table; do nft delete table "$family" "$table"; done
+   fi
+   EOF
+   ```
+   Then check. Both commands must print nothing:
+   ```bash
+   sudo iptables-save | grep -E 'MINGA_|minga-wg0'
+   sudo nft list tables | grep minga_
+   ```
+   If the host saves firewall rules and loads them at boot (for example with
+   `netfilter-persistent`), remove the lines that contain `MINGA_` or `minga`
+   from the saved rules, or the reboot brings them back.
+
+6. **Reboot every node, then start 1.2.0**, managers first
+   (`systemctl enable --now <unit>`). Do not skip the reboot: it clears what
+   step 5 leaves, such as published-port `DNAT` rules, bridges and their
+   addresses, task network namespaces and the `minga-wg0` interface. Wait for
+   a leader, deploy a test service, and check that its task reaches `Running`,
+   that traffic to it and from it passes, that the state is what it was when
+   the copy was taken, and that `sudo iptables -S` names no `MINGA_` chain.
+
+**What has been tested.** The step 4 commands ran against a single
+nats-server 2.15.3 on macOS. A source build of 1.2.0 had created its streams
+and a source build of `main` at `54ff2fb` had migrated them, both with the mock
+runtime. After them, 1.2.0, on data directories 1.3.0 had not opened,
+deployed a service and published its task status and logs. The step 5 commands follow from the code and **have not been
+run against a real iptables or nftables**. The procedure as a whole, the data
+restore included, **has not been rehearsed**
+([#268](https://github.com/lithqube/minga/issues/268)). Rehearse it before the
+window, on a disposable copy of the cluster, and do not start the window
+without the copy.
 
 #### When the managers are not a majority
 
@@ -345,14 +442,10 @@ down from step 2 until step 8.
    Task status and restart counts start from zero (see
    [What changes after](#what-changes-after)).
 
-**To roll back,** stop the 1.3.0 manager and its task containers, put back the
-1.2.0 binaries and units, and start them on the old directories. Volume writes
-made under 1.3.0 stay in `/var/lib/minga-1.3`. Writable bind mounts do not:
-before you start 1.2.0, move each bind-mount source aside and restore it from
-the step 3 copy. 1.3.0 also leaves firewall DROP
-rules on the host, and changes the streams of an external NATS cluster, that
-1.2.0 does not undo ([#237](https://github.com/lithqube/minga/issues/237)).
-The rollback has not been rehearsed.
+**To roll back,** follow [Rolling back to 1.2.0](#rolling-back-to-120) as a
+fresh 1.3.0 cluster, restoring writable bind mounts from the step 3 copy above.
+Volume writes made under 1.3.0 stay in `/var/lib/minga-1.3`. The rollback has
+not been rehearsed.
 
 ### What changes after
 
