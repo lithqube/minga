@@ -1091,4 +1091,72 @@ mod tests {
 
         server.shutdown().await;
     }
+
+    /// A receive error does not stop the UDP listener.
+    ///
+    /// The listener socket is connected to a closed port and sends to it, so
+    /// the ICMP port-unreachable comes back as a pending error that the next
+    /// `recv_from` returns. A query sent after that must still be read: it
+    /// goes upstream, so the upstream seeing it proves the loop kept serving.
+    #[tokio::test]
+    async fn a_udp_receive_error_keeps_the_listener_serving() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let reached_upstream = Arc::clone(&reached);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_DATAGRAM];
+            while upstream.recv_from(&mut buf).await.is_ok() {
+                reached_upstream.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // A port with nothing listening on it.
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        listener.connect(closed_addr).await.unwrap();
+        listener.send(b"x").await.unwrap();
+        // Let the port-unreachable arrive before the loop's first read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let store = Arc::new(RwLock::new(DnsStore::new()));
+        let task = tokio::spawn(udp_loop(
+            Arc::new(listener),
+            store,
+            Some(upstream_addr),
+            LocalOnlySources::default(),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !task.is_finished(),
+            "the listener stopped on a receive error"
+        );
+
+        // The connected listener only reads from the closed port, so the
+        // query is sent from there.
+        let client = UdpSocket::bind(closed_addr).await.unwrap();
+        client
+            .send_to(
+                &encode_query(7, "after-error.example.com", QTYPE_A),
+                listener_addr,
+            )
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while reached.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            1,
+            "the query after the receive error was never read"
+        );
+        task.abort();
+    }
 }
