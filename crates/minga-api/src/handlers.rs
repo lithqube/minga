@@ -5,7 +5,7 @@
 //! and returns a Docker-compatible JSON response.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::{
@@ -19,7 +19,7 @@ use minga_bus::{
 use minga_state::types::{
     unix_now, ChangeKind, ChangeRequest, ChangeRequestAudit, ChangeRequestStatus, ClusterNode,
     NodeStatus as MingaNodeStatus, ResourceSpec, Service as StateService, Task, Tenant,
-    TenantQuotas,
+    TenantQuotas, DEFAULT_TENANT_ID,
 };
 use minga_state::{join_token::JoinTokenKey, ApplyRulesStatus, StateStore};
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,13 @@ pub async fn create_tenant(
     if app.store.get_tenant(&tenant.id).await?.is_some() {
         return Err(conflict(format!("tenant {} already exists", tenant.id)));
     }
+    provision_tenant(&app, &caller.name, &tenant).await?;
+    Ok((StatusCode::CREATED, Json(tenant)))
+}
+
+/// Claims and configures the bus resources of a tenant that is not in the
+/// store, then writes it. The caller holds `tenant_lifecycle`.
+async fn provision_tenant(app: &AppState, actor: &str, tenant: &Tenant) -> ApiResult<()> {
     // A tenant that was deleted leaves nothing behind, so anything found here
     // belongs to a previous owner (or to a delete that failed halfway), and a
     // new tenant must not inherit its audit trail, logs, usage or status.
@@ -288,11 +295,11 @@ pub async fn create_tenant(
         bus.claim_tenant(&tenant.id, tenant.generation)
             .await
             .map_err(|error| lifecycle_error("cannot claim the tenant on the bus", error))?;
-        configure_tenant_bus(&app, &tenant).await?;
+        configure_tenant_bus(app, tenant).await?;
         append_tenant_audit(
-            &app,
+            app,
             &tenant.id,
-            &caller.name,
+            actor,
             "tenant.create.requested",
             &format!("/tenants/{}", tenant.id),
         )
@@ -333,7 +340,7 @@ pub async fn create_tenant(
         }
         return Err(error);
     }
-    Ok((StatusCode::CREATED, Json(tenant)))
+    Ok(())
 }
 
 /// Whether a failed tenant write certainly did not commit and left no tenant
@@ -1118,33 +1125,13 @@ fn task_status_for_api<'a>(
 // State backup and restore
 // ---------------------------------------------------------------------------
 
-/// `GET /v{version}/state` — export desired state (see `docs/backup.md`).
-///
-/// Admin-only once roles exist (docs/adr/0005-api-identity-and-roles.md,
-/// Proposed): the snapshot carries service environment values.
+/// `GET /v{version}/state` — export the whole cluster's desired state, every
+/// tenant's included (see `docs/backup.md`). The route admits only a cluster
+/// operator holding the admin role.
 pub async fn export_state(
     State(app): State<Arc<AppState>>,
-    Extension(caller): Extension<Caller>,
 ) -> ApiResult<Json<minga_state::StateSnapshot>> {
-    let tenant_id = tenant_scope(&caller)?;
-    let mut snapshot = app.store.export().await?;
-    snapshot.tenants.retain(|tenant| tenant.id == tenant_id);
-    snapshot
-        .services
-        .retain(|service| service.tenant_id == tenant_id);
-    snapshot
-        .networks
-        .retain(|network| network.tenant_id == tenant_id);
-    snapshot
-        .volumes
-        .retain(|volume| volume.tenant_id == tenant_id);
-    snapshot
-        .secrets
-        .retain(|secret| secret.tenant_id == tenant_id);
-    snapshot
-        .configs
-        .retain(|config| config.tenant_id == tenant_id);
-    Ok(Json(snapshot))
+    Ok(Json(app.store.export().await?))
 }
 
 /// Query of `POST /v{version}/state`.
@@ -1154,16 +1141,15 @@ pub struct ImportQuery {
     overwrite: bool,
 }
 
-/// `POST /v{version}/state` — import a snapshot; 409 when a service already
-/// exists unless `?overwrite=true`. Admin-only once roles exist (see
-/// [`export_state`]).
+/// `POST /v{version}/state` — import a snapshot of any number of tenants; 409
+/// when a service already exists unless `?overwrite=true`. Same callers as
+/// [`export_state`].
 pub async fn import_state(
     State(app): State<Arc<AppState>>,
     Extension(caller): Extension<Caller>,
     Query(q): Query<ImportQuery>,
     Json(mut body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let tenant_id = tenant_scope(&caller)?;
     // Check the version before the shape: a newer file may not parse as ours.
     // Older versions the store migrates on import are accepted.
     let oldest = minga_state::codec::V2_FORMAT_VERSION;
@@ -1200,34 +1186,27 @@ pub async fn import_state(
         }
     }
     let mut snapshot: minga_state::StateSnapshot = serde_json::from_value(body)?;
-    let tenant = app
-        .store
-        .get_tenant(tenant_id)
-        .await?
-        .ok_or_else(|| not_found("tenant", tenant_id))?;
-    if snapshot.tenants.iter().any(|tenant| tenant.id != tenant_id)
-        || snapshot
-            .services
-            .iter()
-            .any(|resource| resource.tenant_id != tenant_id)
-        || snapshot
-            .networks
-            .iter()
-            .any(|resource| resource.tenant_id != tenant_id)
-        || snapshot
-            .volumes
-            .iter()
-            .any(|resource| resource.tenant_id != tenant_id)
-        || snapshot
-            .secrets
-            .iter()
-            .any(|resource| resource.tenant_id != tenant_id)
-        || snapshot
-            .configs
-            .iter()
-            .any(|resource| resource.tenant_id != tenant_id)
-    {
-        return Err(ApiError::NotFound("resource not found".to_owned()));
+    // Every resource belongs to a tenant that exists here or comes in the file.
+    let owners: BTreeSet<String> = snapshot
+        .services
+        .iter()
+        .map(|resource| &resource.tenant_id)
+        .chain(snapshot.networks.iter().map(|resource| &resource.tenant_id))
+        .chain(snapshot.volumes.iter().map(|resource| &resource.tenant_id))
+        .chain(snapshot.secrets.iter().map(|resource| &resource.tenant_id))
+        .chain(snapshot.configs.iter().map(|resource| &resource.tenant_id))
+        .cloned()
+        .collect();
+    for owner in &owners {
+        if owner != DEFAULT_TENANT_ID
+            && !snapshot.tenants.iter().any(|tenant| tenant.id == *owner)
+            && app.store.get_tenant(owner).await?.is_none()
+        {
+            return Err(not_found("tenant", owner));
+        }
+    }
+    for tenant in &snapshot.tenants {
+        tenant.validate().map_err(bad_request)?;
     }
 
     for service in &snapshot.services {
@@ -1262,12 +1241,15 @@ pub async fn import_state(
             spec = current.previous.as_deref();
         }
         for secret_id in secret_ids {
-            let in_snapshot = snapshot.secrets.iter().any(|secret| secret.id == secret_id);
+            let in_snapshot = snapshot
+                .secrets
+                .iter()
+                .any(|secret| secret.id == secret_id && secret.tenant_id == service.tenant_id);
             let in_store = app
                 .store
                 .get_secret(secret_id)
                 .await?
-                .is_some_and(|secret| secret.tenant_id == tenant_id);
+                .is_some_and(|secret| secret.tenant_id == service.tenant_id);
             if !in_snapshot && !in_store {
                 return Err(not_found("secret", secret_id));
             }
@@ -1276,26 +1258,54 @@ pub async fn import_state(
             let in_snapshot = snapshot
                 .networks
                 .iter()
-                .any(|network| network.id == *network_id);
+                .any(|network| network.id == *network_id && network.tenant_id == service.tenant_id);
             let in_store = app
                 .store
                 .get_network(network_id)
                 .await?
-                .is_some_and(|network| network.tenant_id == tenant_id);
+                .is_some_and(|network| network.tenant_id == service.tenant_id);
             if !in_snapshot && !in_store {
                 return Err(not_found("network", network_id));
             }
         }
     }
-    // Quotas and tenant metadata are operator-managed, not tenant-importable.
-    snapshot.tenants = vec![tenant];
+    // A snapshot the store refuses must create no tenant and audit nothing.
+    app.store.check_import(&snapshot, q.overwrite).await?;
+    {
+        let _lifecycle = app.tenant_lifecycle.lock().await;
+        for tenant in &snapshot.tenants {
+            // Existing tenants keep their record.
+            if tenant.id == DEFAULT_TENANT_ID || app.store.get_tenant(&tenant.id).await?.is_some() {
+                continue;
+            }
+            let mut tenant = tenant.clone();
+            // A new incarnation on this cluster's bus, never the file's.
+            tenant.generation = rand::random::<u64>() | 1;
+            provision_tenant(&app, &caller.name, &tenant).await?;
+        }
+    }
+    // The store must not create a tenant that skipped the bus claim above.
+    snapshot
+        .tenants
+        .retain(|tenant| tenant.id == DEFAULT_TENANT_ID);
+    for owner in &owners {
+        append_tenant_audit(
+            &app,
+            owner,
+            &caller.name,
+            "state.import.requested",
+            "/state",
+        )
+        .await?;
+    }
     let services = snapshot.services.len();
     app.store.import(snapshot, q.overwrite).await?;
     tracing::info!(
-        tenant = %tenant_id,
+        actor = %caller.name,
+        tenants = ?owners,
         services,
         overwrite = q.overwrite,
-        "tenant state imported via API"
+        "cluster state imported via API"
     );
     Ok(ok_message(format!("imported {services} service(s)")))
 }

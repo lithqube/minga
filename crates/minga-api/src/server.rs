@@ -29,10 +29,6 @@ use tokio_rustls::TlsAcceptor;
 use crate::auth::{ApiRole, Caller, ClientIdentity};
 use crate::handlers::{self, AppState};
 
-/// Marker that distinguishes token authentication from a certificate identity.
-#[derive(Clone, Copy)]
-struct TokenAuthenticated;
-
 #[derive(Clone, Copy)]
 struct InvalidClientIdentity;
 
@@ -153,9 +149,6 @@ async fn authenticate(
                 return audit_unavailable(format!("tenant audit append failed: {error}"));
             }
         }
-    }
-    if source == Source::Token {
-        req.extensions_mut().insert(TokenAuthenticated);
     }
     req.extensions_mut().insert(caller);
     next.run(req).await
@@ -397,14 +390,7 @@ fn tenant_scoped_path(path: &str) -> bool {
             && path.split('/').any(|segment| {
                 matches!(
                     segment,
-                    "services"
-                        | "tasks"
-                        | "networks"
-                        | "secrets"
-                        | "configs"
-                        | "audit"
-                        | "state"
-                        | "agent"
+                    "services" | "tasks" | "networks" | "secrets" | "configs" | "audit" | "agent"
                 )
             }))
 }
@@ -474,8 +460,9 @@ fn rebinding_risk(headers: &axum::http::HeaderMap) -> Option<&'static str> {
         Some("Host is a DNS name")
     }
 }
-/// Tenant and manager administration needs a cluster operator holding the
-/// admin role: an `O=*` certificate with a lesser role is refused.
+/// Tenant and manager administration, and whole-cluster state export and
+/// import, need a cluster operator holding the admin role (the API token is
+/// one): an `O=*` certificate with a lesser role is refused.
 async fn require_operator_admin(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -488,17 +475,6 @@ async fn require_operator_admin(
         next.run(req).await
     } else {
         auth_forbidden("cluster operator identity with the admin role required")
-    }
-}
-
-async fn require_admin_role(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    if req.extensions().get::<TokenAuthenticated>().is_some() {
-        next.run(req).await
-    } else {
-        auth_forbidden("state backup and restore require the configured API token")
     }
 }
 
@@ -659,13 +635,14 @@ fn build_router_with_app_state(
         .route("/:version/configs/create", post(handlers::create_config))
         .route("/:version/configs/:id", get(handlers::get_config))
         .route("/:version/configs/:id", delete(handlers::delete_config))
-        // State backup and restore (admin-only once roles exist, ADR 0005).
+        // Whole-cluster backup and restore: every tenant's desired state, so
+        // this layer is the only thing between the handlers and a tenant.
         .route(
             "/:version/state",
             get(handlers::export_state)
                 .post(handlers::import_state)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
-                .layer(axum::middleware::from_fn(require_admin_role)),
+                .layer(axum::middleware::from_fn(require_operator_admin)),
         )
         // Fallback.
         .fallback(handlers::fallback)
@@ -1977,7 +1954,6 @@ mod tests {
             per_tenant_connections: 1,
             ..ApiLimits::default()
         };
-        // A sole default tenant, so the API token may import state.
         let (addr, ca, _dirs) = limited_tls_api(limits, &[]).await;
         let tenant = client_cert(&ca, "deployer", "default");
         let create = "/v1.41/services/create";
@@ -4111,6 +4087,367 @@ mod tests {
         let (status, json) = send_request(router, req).await;
         assert!(status.is_success(), "{status}: {json}");
     }
+    /// A token-protected cluster whose tenants `default` and `acme` each own a
+    /// secret, a network, a volume, a config and a service.
+    async fn two_tenant_cluster() -> (Router, Arc<StateStore>, tempfile::TempDir) {
+        let (router, store, dir) = admin_router().await;
+        let (status, body) = send_request(router.clone(), tenant_call("POST", "acme")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        for tenant in ["default", "acme"] {
+            let id = |name: &str| minga_state::types::Tenant::object_id(tenant, name);
+            store
+                .upsert_secret(minga_state::types::Secret {
+                    id: id("key"),
+                    tenant_id: tenant.into(),
+                    name: "key".into(),
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_config(minga_state::types::Config {
+                    id: id("conf"),
+                    tenant_id: tenant.into(),
+                    name: "conf".into(),
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_network(Network {
+                    id: id("net"),
+                    tenant_id: tenant.into(),
+                    name: "net".into(),
+                    driver: "overlay".into(),
+                    attachable: false,
+                    subnet: None,
+                    wg_port: None,
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_volume(Volume {
+                    id: id("data"),
+                    tenant_id: tenant.into(),
+                    name: "data".into(),
+                    driver: "local".into(),
+                })
+                .await
+                .unwrap();
+            let mut service = service_record(&id("web"), tenant);
+            service.networks = vec![id("net")];
+            service.secrets = vec![minga_state::types::SecretRef::new(
+                id("key"),
+                "/run/secrets/key",
+            )];
+            store.upsert_service(service).await.unwrap();
+        }
+        (router, store, dir)
+    }
+
+    /// A `/state` request from an operator admin certificate, or from the token.
+    fn state_call(method: &str, uri: &str, body: &str, token: bool) -> Request<Body> {
+        if !token {
+            return identity_request(method, uri, body, "ops", ApiRole::Admin, "*");
+        }
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", "Bearer admin-token")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn operator_admins_and_the_token_move_a_whole_multi_tenant_cluster() {
+        let (source_router, source, _source_dir) = two_tenant_cluster().await;
+        let want = source.export().await.unwrap();
+        assert_eq!(want.services.len(), 2);
+
+        for (token, actor) in [(false, "ops"), (true, "token")] {
+            let (status, exported) = send_request(
+                source_router.clone(),
+                state_call("GET", "/v1.41/state", "", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{actor}: {exported}");
+            let exported_state: minga_state::StateSnapshot =
+                serde_json::from_value(exported.clone()).unwrap();
+            assert_eq!(
+                minga_state::StateSnapshot {
+                    exported_at_unix: want.exported_at_unix,
+                    ..exported_state
+                },
+                want,
+                "{actor} exports every tenant"
+            );
+
+            // A fresh cluster, with its bus at hand to see what import provisions.
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                    .await
+                    .unwrap(),
+            );
+            let bus = MemoryBus::new();
+            let router = build_router_with_bus_and_auth(
+                store.clone(),
+                bus.clone(),
+                Arc::new(ReadyState::new()),
+                Some("admin-token".to_string()),
+            );
+            let body = exported.to_string();
+            let (status, json) = send_request(
+                router.clone(),
+                state_call("POST", "/v1.41/state", &body, token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{actor}: {json}");
+            let restored = store.export().await.unwrap();
+            assert_eq!(restored.services, want.services);
+            assert_eq!(restored.networks, want.networks);
+            assert_eq!(restored.volumes, want.volumes);
+            assert_eq!(restored.secrets, want.secrets);
+            assert_eq!(restored.configs, want.configs);
+            let acme = store.get_tenant("acme").await.unwrap().unwrap();
+            let original = source.get_tenant("acme").await.unwrap().unwrap();
+            assert_eq!(acme.name, original.name);
+            assert_eq!(acme.quotas, original.quotas);
+            // A new incarnation of the ID, provisioned like `POST /minga/tenants`.
+            assert_ne!(acme.generation, 0);
+            assert_ne!(acme.generation, original.generation);
+            assert!(bus.tenant_resources_exist("acme").await.unwrap());
+            for tenant in ["default", "acme"] {
+                let trail = bus.list_audit(tenant, 20).await.unwrap();
+                assert!(
+                    trail
+                        .iter()
+                        .any(|record| record.actor == actor
+                            && record.action == "state.import.requested"),
+                    "{tenant}: {trail:?}"
+                );
+            }
+
+            // Again over the same cluster: the tenants stay as they are.
+            let (status, json) = send_request(
+                router,
+                state_call("POST", "/v1.41/state?overwrite=true", &body, token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{actor}: {json}");
+            assert_eq!(store.get_tenant("acme").await.unwrap().unwrap(), acme);
+        }
+    }
+
+    #[tokio::test]
+    async fn state_routes_refuse_everyone_but_operator_admins_and_the_token() {
+        const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+        // Every spelling the router sends to the state handlers.
+        const URIS: [&str; 4] = [
+            "/v1.41/state",
+            "/v1.41/state?overwrite=true",
+            "/state/state",
+            "/minga/state",
+        ];
+        let (router, store, _dir) = two_tenant_cluster().await;
+        let before = store.export().await.unwrap();
+        // A body that would change state if anyone below got through.
+        let mut planted = before.clone();
+        planted.services[0].replicas += 1;
+        let body = serde_json::to_string(&planted).unwrap();
+
+        for method in METHODS {
+            for uri in URIS {
+                for tenant in ["default", "acme", "*"] {
+                    for role in [
+                        ApiRole::Viewer,
+                        ApiRole::Agent,
+                        ApiRole::Deployer,
+                        ApiRole::Admin,
+                    ] {
+                        if tenant == "*" && role == ApiRole::Admin {
+                            continue;
+                        }
+                        let req = identity_request(method, uri, &body, "caller", role, tenant);
+                        let (status, json) = send_request(router.clone(), req).await;
+                        assert_eq!(
+                            status,
+                            StatusCode::FORBIDDEN,
+                            "{role:?} of {tenant}: {method} {uri}: {json}"
+                        );
+                    }
+                }
+                for header in [None, Some("Bearer wrong")] {
+                    let mut req = Request::builder().method(method).uri(uri);
+                    if let Some(header) = header {
+                        req = req.header("Authorization", header);
+                    }
+                    let req = req.body(Body::from(body.clone())).unwrap();
+                    let (status, _) = send_request(router.clone(), req).await;
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+                }
+            }
+        }
+        let mut after = store.export().await.unwrap();
+        after.exported_at_unix = before.exported_at_unix;
+        assert_eq!(after, before, "a refused caller changed state");
+
+        // Without a token, an anonymous caller is refused too, whether the
+        // cluster still has one tenant (the legacy caller) or several.
+        let (_router, sole, _sole_dir) = admin_router().await;
+        for store in [sole, store] {
+            let tokenless = build_router_with_bus_and_auth(
+                store,
+                MemoryBus::new(),
+                Arc::new(ReadyState::new()),
+                None,
+            );
+            for method in METHODS {
+                let req = Request::builder()
+                    .method(method)
+                    .uri("/v1.41/state")
+                    .header("Host", "localhost")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let (status, _) = send_request(tokenless.clone(), req).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "anonymous {method}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_state_route_opens_no_tenant_route_to_operators() {
+        let (router, _store, _dir) = two_tenant_cluster().await;
+        for token in [false, true] {
+            for uri in [
+                "/v1.41/services",
+                "/v1.41/services/state",
+                "/v1.41/tasks",
+                "/v1.41/networks",
+                "/v1.41/secrets",
+                "/v1.41/configs",
+                "/v1.41/audit",
+                "/v1.41/agent/events",
+                "/state/services",
+                "/state/audit",
+            ] {
+                let (status, _) =
+                    send_request(router.clone(), state_call("GET", uri, "", token)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "token={token} {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_cluster_import_writes_nothing() {
+        let (_source_router, source, _source_dir) = two_tenant_cluster().await;
+        let good = source.export().await.unwrap();
+        let (router, store, _dir) = admin_router().await;
+        // Clashes with the file's `web` unless `overwrite` is set.
+        store
+            .upsert_service(service_record("web", "default"))
+            .await
+            .unwrap();
+        let acme_web = |snapshot: &mut minga_state::StateSnapshot| {
+            snapshot
+                .services
+                .iter()
+                .position(|service| service.id == "acme.web")
+                .unwrap()
+        };
+
+        let mut unknown_owner = good.clone();
+        unknown_owner.tenants.retain(|tenant| tenant.id != "acme");
+        let mut foreign_secret = good.clone();
+        let at = acme_web(&mut foreign_secret);
+        foreign_secret.services[at].secrets[0].secret_id = "key".into();
+        let mut foreign_network = good.clone();
+        let at = acme_web(&mut foreign_network);
+        foreign_network.services[at].networks = vec!["net".into()];
+        let mut bad_tenant = good.clone();
+        let mut dotted = good.tenants[0].clone();
+        dotted.id = "a.b".into();
+        bad_tenant.tenants.push(dotted);
+
+        for (name, snapshot, overwrite, want) in [
+            ("unknown owner", &unknown_owner, true, StatusCode::NOT_FOUND),
+            (
+                "foreign secret",
+                &foreign_secret,
+                true,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "foreign network",
+                &foreign_network,
+                true,
+                StatusCode::NOT_FOUND,
+            ),
+            ("bad tenant", &bad_tenant, true, StatusCode::BAD_REQUEST),
+            ("service clash", &good, false, StatusCode::CONFLICT),
+        ] {
+            let uri = format!("/v1.41/state?overwrite={overwrite}");
+            let body = serde_json::to_string(snapshot).unwrap();
+            let (status, json) =
+                send_request(router.clone(), state_call("POST", &uri, &body, false)).await;
+            assert_eq!(status, want, "{name}: {json}");
+            assert_eq!(store.list_tenants().await.unwrap().len(), 1, "{name}");
+            assert_eq!(store.list_services().await.unwrap().len(), 1, "{name}");
+            assert!(store.list_secrets().await.unwrap().is_empty(), "{name}");
+            assert!(store.list_networks().await.unwrap().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cluster_import_does_not_adopt_leftover_bus_resources() {
+        let (_source_router, source, _source_dir) = two_tenant_cluster().await;
+        let body = serde_json::to_string(&source.export().await.unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let bus = MemoryBus::new();
+        bus.configure_tenant_quota("acme", &Default::default())
+            .await
+            .unwrap();
+        let router = build_router_with_bus_and_auth(
+            store.clone(),
+            bus,
+            Arc::new(ReadyState::new()),
+            Some("admin-token".to_string()),
+        );
+        let (status, json) =
+            send_request(router, state_call("POST", "/v1.41/state", &body, false)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert!(store.get_tenant("acme").await.unwrap().is_none());
+        assert!(store.list_services().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_export_over_mutual_tls_needs_an_operator_admin_certificate() {
+        let (addr, ca, _dirs) = limited_tls_api(ApiLimits::default(), &["acme"]).await;
+        for (role, tenant, want) in [
+            ("admin", "*", 200),
+            ("deployer", "*", 403),
+            ("viewer", "*", 403),
+            ("admin", "default", 403),
+            ("admin", "acme", 403),
+        ] {
+            let client = client_cert(&ca, role, tenant);
+            assert_eq!(
+                tls_status(&addr, &ca.0, Some(&client), "/v1.41/state").await,
+                Some(want),
+                "{role} of {tenant}"
+            );
+        }
+        assert_eq!(
+            tls_status(&addr, &ca.0, None, "/v1.41/state").await,
+            None,
+            "a connection without a client certificate was served"
+        );
+    }
+
     fn tenant_call(method: &str, id: &str) -> Request<Body> {
         let (uri, body) = if method == "POST" {
             (
