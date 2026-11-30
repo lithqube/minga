@@ -544,6 +544,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_gateway_address_stays_until_the_task_is_replaced() {
+        let network = Network {
+            id: "default".to_string(),
+            tenant_id: "default".to_string(),
+            name: "default".to_string(),
+            driver: "overlay".to_string(),
+            attachable: false,
+            subnet: Some("10.100.1.0/24".to_string()),
+            wg_port: None,
+        };
+        let networks = [network];
+        let services = [svc("web", 1)];
+        let mut tasks = place_service(&services[0], &[node(1)], &[], &networks, 0);
+        tasks[0]
+            .spec
+            .ips
+            .insert("default".into(), "10.100.1.1".into());
+
+        // Same node: the stored task is left as it is.
+        assert!(plan(&services, &tasks, &[node(1)], &networks, 0).is_empty());
+
+        // Its node is gone: the task written for the new one has a task address.
+        let actions = plan(&services, &tasks, &[node(2)], &networks, 0);
+        let [ReconcileAction::CreateTask(moved)] = actions.as_slice() else {
+            panic!("expected one CreateTask, got {actions:?}");
+        };
+        assert_eq!(moved.node_id, 2);
+        assert_ne!(moved.spec.ips["default"], "10.100.1.1");
+    }
+
+    #[test]
     fn new_service_creates_tasks() {
         let nodes = vec![node(1), node(2)];
         let services = vec![svc("web", 2)];

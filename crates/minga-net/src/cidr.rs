@@ -91,6 +91,12 @@ impl Cidr {
         Some(Ipv4Addr::from(base + offset as u32))
     }
 
+    /// The first usable address. The network's bridge and DNS server listen
+    /// here, so [`crate::Ipam`] never gives it to a task.
+    pub fn gateway(&self) -> Option<Ipv4Addr> {
+        self.nth_host(0)
+    }
+
     /// Allocate a subnet of the given prefix length from this supernet.
     /// Returns the Nth such subnet (0-indexed).
     pub fn nth_subnet(&self, new_prefix: u8, n: u64) -> Result<Cidr, CidrError> {

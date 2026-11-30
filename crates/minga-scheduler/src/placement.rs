@@ -499,6 +499,37 @@ mod tests {
     }
 
     #[test]
+    fn a_full_network_never_places_a_task_on_the_gateway_address() {
+        let network = Network {
+            id: "test_default".to_string(),
+            tenant_id: "default".to_string(),
+            name: "test_default".to_string(),
+            driver: "overlay".to_string(),
+            attachable: false,
+            subnet: Some("10.100.1.0/24".to_string()),
+            wg_port: None,
+        };
+        let gateway = minga_net::Cidr::parse("10.100.1.0/24")
+            .unwrap()
+            .gateway()
+            .unwrap()
+            .to_string();
+        let tasks = place_service(
+            &svc("web", 254, ServiceMode::Replicated),
+            &[node(1, 4.0, 1 << 30, 0, &[])],
+            &[],
+            &[network],
+            0,
+        );
+        let ips: Vec<_> = tasks
+            .iter()
+            .filter_map(|task| task.spec.ips.get("test_default"))
+            .collect();
+        assert_eq!((tasks.len(), ips.len()), (254, 253));
+        assert!(!ips.contains(&&gateway), "a task got {gateway}");
+    }
+
+    #[test]
     fn replicated_spread_across_nodes() {
         let nodes = vec![
             node(1, 4.0, 1 << 30, 0, &[]),
