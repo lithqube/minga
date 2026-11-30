@@ -7,6 +7,7 @@
 //! Uses `tonic` for transport and `prost` for serialization. The message
 //! types are defined in [`super::proto`].
 
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,7 +70,7 @@ pub const DEFAULT_SOCKET: &str = "/run/containerd/containerd.sock";
 
 /// How long a single containerd call may take before it is abandoned.
 ///
-/// The node runs every containerd call from its one supervisor loop, so a
+/// The node's one supervisor loop awaits its containerd calls in turn, so a
 /// call that never answers would stop restarts for every task on the node.
 /// A pull is the one call that is legitimately slow; it keeps
 /// [`TRANSFER_TIMEOUT`] instead.
@@ -148,8 +149,7 @@ impl ContainerdClient {
     /// Get a container by ID.
     pub async fn get_container(&mut self, id: &str) -> Result<Container, ClientError> {
         let request = GetContainerRequest { id: id.to_string() };
-        let response: GetContainerResponse =
-            self.unary(request, paths::CONTAINER_GET, id).await?;
+        let response: GetContainerResponse = self.unary(request, paths::CONTAINER_GET, id).await?;
         response
             .container
             .ok_or_else(|| ClientError::ContainerNotFound(id.to_string()))
@@ -169,8 +169,7 @@ impl ContainerdClient {
     /// Delete a container by ID.
     pub async fn delete_container(&mut self, id: &str) -> Result<(), ClientError> {
         let request = DeleteContainerRequest { id: id.to_string() };
-        let _: DeleteContainerResponse =
-            self.unary(request, paths::CONTAINER_DELETE, id).await?;
+        let _: DeleteContainerResponse = self.unary(request, paths::CONTAINER_DELETE, id).await?;
         Ok(())
     }
 
@@ -198,8 +197,9 @@ impl ContainerdClient {
             options: None,
             runtime_path: String::new(),
         };
-        let response: CreateTaskResponse =
-            self.unary(request, paths::TASK_CREATE, container_id).await?;
+        let response: CreateTaskResponse = self
+            .unary(request, paths::TASK_CREATE, container_id)
+            .await?;
         Ok(response.pid)
     }
 
@@ -209,8 +209,7 @@ impl ContainerdClient {
             container_id: container_id.to_string(),
             exec_id: String::new(),
         };
-        let response: StartResponse =
-            self.unary(request, paths::TASK_START, container_id).await?;
+        let response: StartResponse = self.unary(request, paths::TASK_START, container_id).await?;
         Ok(response.pid)
     }
 
@@ -234,8 +233,9 @@ impl ContainerdClient {
         let request = DeleteTaskRequest {
             container_id: container_id.to_string(),
         };
-        let response: DeleteTaskResponse =
-            self.unary(request, paths::TASK_DELETE, container_id).await?;
+        let response: DeleteTaskResponse = self
+            .unary(request, paths::TASK_DELETE, container_id)
+            .await?;
         Ok(response)
     }
 
@@ -245,8 +245,7 @@ impl ContainerdClient {
             container_id: container_id.to_string(),
             exec_id: String::new(),
         };
-        let response: GetTaskResponse =
-            self.unary(request, paths::TASK_GET, container_id).await?;
+        let response: GetTaskResponse = self.unary(request, paths::TASK_GET, container_id).await?;
         response
             .process
             .ok_or_else(|| ClientError::TaskNotFound(container_id.to_string()))
@@ -263,15 +262,14 @@ impl ContainerdClient {
 
     /// Wait for a task to exit and return its exit status.
     ///
-    /// This blocks until the task's process exits, so callers should only
-    /// use it for tasks they expect to terminate.
+    /// This blocks until the task's process exits, and like every call it
+    /// fails with [`ClientError::Timeout`] after the call deadline.
     pub async fn wait_task(&mut self, container_id: &str) -> Result<u32, ClientError> {
         let request = WaitRequest {
             container_id: container_id.to_string(),
             exec_id: String::new(),
         };
-        let response: WaitResponse =
-            self.unary(request, paths::TASK_WAIT, container_id).await?;
+        let response: WaitResponse = self.unary(request, paths::TASK_WAIT, container_id).await?;
         Ok(response.exit_status)
     }
 
@@ -291,8 +289,7 @@ impl ContainerdClient {
             spec: Some(spec),
             exec_id: exec_id.to_string(),
         };
-        let _: ExecProcessResponse =
-            self.unary(request, paths::TASK_EXEC, container_id).await?;
+        let _: ExecProcessResponse = self.unary(request, paths::TASK_EXEC, container_id).await?;
         Ok(())
     }
 
@@ -320,8 +317,7 @@ impl ContainerdClient {
             container_id: container_id.to_string(),
             exec_id: exec_id.to_string(),
         };
-        let response: GetTaskResponse =
-            self.unary(request, paths::TASK_GET, container_id).await?;
+        let response: GetTaskResponse = self.unary(request, paths::TASK_GET, container_id).await?;
         response
             .process
             .ok_or_else(|| ClientError::TaskNotFound(container_id.to_string()))
@@ -467,21 +463,27 @@ impl ContainerdClient {
             "containerd-namespace",
             "minga".parse().expect("static namespace"),
         );
-        let mut grpc = Grpc::new(self.channel.clone());
-        grpc.ready().await.map_err(|e| ClientError::Rpc {
-            method: paths::STREAM.to_string(),
-            message: e.to_string(),
-        })?;
-        let mut inbound = grpc
-            .streaming(
-                request,
-                PathAndQuery::from_static(paths::STREAM),
-                ProstCodec::<prost_types::Any, prost_types::Any>::default(),
-            )
-            .await?
-            .into_inner();
-        // The daemon echoes StreamInit once the stream is registered.
-        inbound.message().await?;
+        // The deadline covers the setup only: the stream then stays open for
+        // as long as the transfer runs.
+        let setup = async {
+            let mut grpc = Grpc::new(self.channel.clone());
+            grpc.ready().await.map_err(|e| ClientError::Rpc {
+                method: paths::STREAM.to_string(),
+                message: e.to_string(),
+            })?;
+            let mut inbound = grpc
+                .streaming(
+                    request,
+                    PathAndQuery::from_static(paths::STREAM),
+                    ProstCodec::<prost_types::Any, prost_types::Any>::default(),
+                )
+                .await?
+                .into_inner();
+            // The daemon echoes StreamInit once the stream is registered.
+            inbound.message().await?;
+            Ok(inbound)
+        };
+        let mut inbound = within(paths::STREAM, "", self.call_timeout, setup).await?;
 
         let registry = super::credentials::canonical_host(registry);
         let credential = credential.clone();
@@ -564,20 +566,7 @@ impl ContainerdClient {
             }
             Ok::<_, ClientError>(data)
         };
-        let data = match tokio::time::timeout(self.call_timeout, read).await {
-            Ok(result) => result?,
-            Err(_) => {
-                tracing::warn!(
-                    call = %paths::CONTENT_READ,
-                    timeout_secs = self.call_timeout.as_secs(),
-                    "containerd call timed out"
-                );
-                return Err(ClientError::Timeout {
-                    method: paths::CONTENT_READ.to_string(),
-                    after: self.call_timeout,
-                });
-            }
-        };
+        let data = within(paths::CONTENT_READ, "", self.call_timeout, read).await?;
         descriptor
             .verify(&data)
             .map_err(|message| ClientError::Rpc {
@@ -597,11 +586,7 @@ impl ContainerdClient {
             key: key.into(),
         };
         match self
-            .unary::<StatSnapshotRequest, StatSnapshotResponse>(
-                request,
-                paths::SNAPSHOT_STAT,
-                "",
-            )
+            .unary::<StatSnapshotRequest, StatSnapshotResponse>(request, paths::SNAPSHOT_STAT, "")
             .await
         {
             Ok(response) => Ok(response.info),
@@ -678,33 +663,44 @@ impl ContainerdClient {
             "minga".parse().expect("static namespace"),
         );
         let codec = ProstCodec::<Req, Resp>::default();
-        let method = path.to_string();
-        let path = PathAndQuery::from_static(path);
 
         let call = async {
             let mut grpc = Grpc::new(self.channel.clone());
             grpc.ready().await.map_err(|e| ClientError::Rpc {
-                method: method.clone(),
+                method: path.to_string(),
                 message: e.to_string(),
             })?;
-            grpc.unary(request, path, codec).await.map_err(ClientError::from)
+            let response = grpc
+                .unary(request, PathAndQuery::from_static(path), codec)
+                .await?;
+            Ok(response.into_inner())
         };
-        match tokio::time::timeout(timeout, call).await {
-            Ok(result) => Ok(result?.into_inner()),
-            Err(_) => {
-                tracing::warn!(
-                    call = %method,
-                    task = %task,
-                    timeout_secs = timeout.as_secs(),
-                    "containerd call timed out"
-                );
-                Err(ClientError::Timeout {
-                    method,
-                    after: timeout,
-                })
-            }
-        }
+        within(path, task, timeout, call).await
     }
+}
+
+/// Runs `call` under `timeout`. An expiry is logged with the call name and
+/// the task (empty: none known here) and returned as [`ClientError::Timeout`].
+async fn within<T>(
+    method: &'static str,
+    task: &str,
+    timeout: Duration,
+    call: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
+    tokio::time::timeout(timeout, call)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                call = method,
+                task = (!task.is_empty()).then_some(task),
+                timeout_secs = timeout.as_secs(),
+                "containerd call timed out"
+            );
+            Err(ClientError::Timeout {
+                method: method.to_string(),
+                after: timeout,
+            })
+        })
 }
 
 #[cfg(test)]

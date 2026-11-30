@@ -36,7 +36,7 @@ use super::client::{ClientError, ContainerdClient};
 use super::credentials::{credential_for, registry_host};
 use super::image;
 use super::oci;
-use super::proto::{Container, Image, ProcessStatus, Runtime as ProtoRuntime};
+use super::proto::{Container, Image, Process, ProcessStatus, Runtime as ProtoRuntime};
 use crate::runtime::{
     ContainerInfo, ContainerLog, ContainerState, ContainerStatus, LogStream, Runtime, RuntimeError,
 };
@@ -114,7 +114,7 @@ impl LogRing {
     }
 }
 
-/// How long a pull may take, however it is done.
+/// How long a `ctr` pull may take. A Transfer pull is bounded by the client.
 const PULL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Pulls and unpacks `image_ref` into the `minga` namespace through
@@ -137,18 +137,7 @@ pub async fn pull_image(
     let auth = credential
         .as_ref()
         .map(|credential| (registry_host(image_ref), credential));
-    let pull = tokio::time::timeout(
-        PULL_TIMEOUT,
-        client.pull_image(image_ref, snapshotter, auth),
-    )
-    .await
-    .map_err(|_| {
-        RuntimeError::Start(format!(
-            "pull {image_ref} timed out after {}s",
-            PULL_TIMEOUT.as_secs()
-        ))
-    })?;
-    match pull {
+    match client.pull_image(image_ref, snapshotter, auth).await {
         Ok(()) => {
             tracing::info!(image = %image_ref, "image pulled and unpacked");
             Ok(())
@@ -408,12 +397,24 @@ fn is_missing(error: &ClientError) -> bool {
     )
 }
 
+/// The status `try_list` reports for a container, from its task read.
+fn listed_status(task: Result<Process, ClientError>) -> ContainerStatus {
+    match task {
+        Ok(process) => match ProcessStatus::try_from(process.status) {
+            Ok(ProcessStatus::Running | ProcessStatus::Created) => ContainerStatus::Running,
+            _ => ContainerStatus::Stopped,
+        },
+        // No answer is not an exit, and callers stop what is listed as stopped.
+        Err(ClientError::Timeout { .. }) => ContainerStatus::Running,
+        Err(_) => ContainerStatus::Stopped,
+    }
+}
+
 /// A container runtime backed by containerd.
 pub struct ContainerdRuntime {
-    /// The client is cloned out of the lock before every call, so a call
-    /// that hangs (a frozen shim) never holds the lock and never blocks
-    /// another task's calls. The lock only serializes the clone itself.
-    client: Arc<Mutex<ContainerdClient>>,
+    /// Cloned for every use: clones share the connection, so there is no
+    /// lock for a hanging call (a frozen shim) to hold against other calls.
+    client: ContainerdClient,
     /// Track which container IDs we've started (for status lookups).
     containers: Arc<Mutex<HashSet<String>>>,
     snapshotter: String,
@@ -614,7 +615,7 @@ impl ContainerdRuntime {
     /// Create a runtime from an existing client (for testing).
     pub fn with_client(client: ContainerdClient) -> Self {
         Self {
-            client: Arc::new(Mutex::new(client)),
+            client,
             containers: Arc::new(Mutex::new(HashSet::new())),
             snapshotter: DEFAULT_SNAPSHOTTER.to_string(),
             runtime_name: DEFAULT_RUNTIME_NAME.to_string(),
@@ -939,13 +940,11 @@ impl ContainerdRuntime {
     /// Ensure the image is available in the Minga containerd namespace,
     /// pulling from the registry if needed.
     async fn ensure_image(&self, image_ref: &str) -> Result<Image, RuntimeError> {
-        let mut client = self.client.lock().await.clone();
+        let mut client = self.client.clone();
         match client.get_image(image_ref).await {
             Ok(Some(image)) => Ok(image),
             Ok(None) => {
-                drop(client);
                 self.pull_image(image_ref).await?;
-                let mut client = self.client.lock().await.clone();
                 client
                     .get_image(image_ref)
                     .await
@@ -959,15 +958,12 @@ impl ContainerdRuntime {
     }
 
     async fn pull_image(&self, image_ref: &str) -> Result<(), RuntimeError> {
-        // A clone shares the connection but not the lock: a long pull must not
-        // hold up other tasks' calls.
-        let client = self.client.lock().await.clone();
-        pull_image(&client, image_ref, &self.snapshotter).await
+        pull_image(&self.client, image_ref, &self.snapshotter).await
     }
     #[cfg(target_os = "linux")]
     async fn stop_all_task_containers(&self) -> Result<(), RuntimeError> {
         let containers = {
-            let mut client = self.client.lock().await.clone();
+            let mut client = self.client.clone();
             client
                 .list_containers(vec!["labels.minga.task_id!=empty".to_string()])
                 .await
@@ -980,7 +976,7 @@ impl ContainerdRuntime {
         let mut errors = Vec::new();
         for container in containers {
             {
-                let mut client = self.client.lock().await.clone();
+                let mut client = self.client.clone();
                 if let Err(error) = client.kill_task(&container.id, 9).await {
                     tracing::warn!(
                         container = %container.id,
@@ -1054,24 +1050,20 @@ impl ContainerdRuntime {
     /// Returns `true` when the task is stopped or already gone, `false` when
     /// the deadline passed with the task still running.
     async fn wait_for_stop(
-        client: &Arc<Mutex<ContainerdClient>>,
+        client: &ContainerdClient,
         container_id: &str,
         deadline: std::time::Instant,
     ) -> bool {
+        let mut client = client.clone();
         loop {
-            let status = {
-                // Clone the client out of the lock so a status read never
-                // holds the shared lock across the call.
-                let mut guard = client.lock().await.clone();
-                match guard.get_task(container_id).await {
-                    Ok(process) => Some(
-                        ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown),
-                    ),
-                    Err(ClientError::Grpc(status)) if status.code() == tonic::Code::NotFound => {
-                        None // task is gone
-                    }
-                    Err(_) => return true,
+            let status = match client.get_task(container_id).await {
+                Ok(process) => {
+                    Some(ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown))
                 }
+                Err(ClientError::Grpc(status)) if status.code() == tonic::Code::NotFound => {
+                    None // task is gone
+                }
+                Err(_) => return true,
             };
             match status {
                 Some(ProcessStatus::Stopped) | None => return true,
@@ -1228,6 +1220,9 @@ impl Runtime for ContainerdRuntime {
         self.start_assigned(task_id, spec, &[]).await
     }
 
+    // The span names the task in timeout logs of calls that carry no task ID
+    // (image, content, snapshot). Error level, so no log filter drops it.
+    #[tracing::instrument(level = "error", name = "task", skip_all, fields(task = %task_id))]
     async fn start_assigned(
         &self,
         task_id: &TaskId,
@@ -1324,7 +1319,7 @@ impl Runtime for ContainerdRuntime {
             None
         };
 
-        let mut client = self.client.lock().await.clone();
+        let mut client = self.client.clone();
         let snapshot_key = format!("minga-{container_id}");
         let prepared = async {
             let config = image::load_image(&mut client, &image, &self.snapshotter)
@@ -1504,7 +1499,6 @@ impl Runtime for ContainerdRuntime {
             )));
         }
 
-        drop(client);
         self.containers.lock().await.insert(container_id.clone());
         if let Some(mut pending) = egress_token {
             let mut active_tokens = self.active_egress_tokens.lock().await;
@@ -1528,8 +1522,9 @@ impl Runtime for ContainerdRuntime {
         Ok(container_id)
     }
 
+    #[tracing::instrument(level = "error", name = "task", skip_all, fields(task = %container_id))]
     async fn stop(&self, container_id: &str) -> Result<(), RuntimeError> {
-        let mut client = self.client.lock().await.clone();
+        let mut client = self.client.clone();
 
         // 1. Try graceful shutdown: SIGTERM.
         match client.kill_task(container_id, 15).await {
@@ -1546,19 +1541,13 @@ impl Runtime for ContainerdRuntime {
         }
 
         // 2. Wait for the graceful exit.
-        //
-        // `client` is a clone, not the lock guard, so dropping it here only
-        // drops the clone; `wait_for_stop` clones its own client per read.
-        drop(client);
         let deadline = std::time::Instant::now() + GRACE_PERIOD;
         if !Self::wait_for_stop(&self.client, container_id, deadline).await {
             // Grace period expired — force kill, then wait again. containerd
             // refuses to delete a task whose process is still alive, so the
             // delete below must not run until the process is really gone.
             tracing::warn!(container = %container_id, "grace period expired, sending SIGKILL");
-            let mut client = self.client.lock().await.clone();
             let _ = client.kill_task(container_id, 9).await;
-            drop(client);
             let deadline = std::time::Instant::now() + KILL_GRACE_PERIOD;
             if !Self::wait_for_stop(&self.client, container_id, deadline).await {
                 return Err(RuntimeError::Stop(format!(
@@ -1566,7 +1555,6 @@ impl Runtime for ContainerdRuntime {
                 )));
             }
         }
-        let mut client = self.client.lock().await.clone();
 
         // 3. Delete the task, then the container.
         //
@@ -1599,20 +1587,16 @@ impl Runtime for ContainerdRuntime {
             }
         }
 
-        drop(client);
-
         // 5. Remove from tracking.
         self.containers.lock().await.remove(container_id);
 
         // 6. Remove the writable snapshot prepared for this container.
-        let mut client = self.client.lock().await.clone();
         if let Err(error) = client
             .remove_snapshot(&self.snapshotter, &format!("minga-{container_id}"))
             .await
         {
             tracing::warn!(container = %container_id, error = %error, "failed to remove snapshot");
         }
-        drop(client);
 
         #[cfg(target_os = "linux")]
         self.teardown_network(container_id).await;
@@ -1691,7 +1675,7 @@ impl Runtime for ContainerdRuntime {
         };
         #[cfg(not(target_os = "linux"))]
         let source_filter_error: Option<String> = None;
-        let mut client = self.client.lock().await.clone();
+        let mut client = self.client.clone();
         let containers = match client
             .list_containers(vec!["labels.minga.task_id!=empty".to_string()])
             .await
@@ -1702,27 +1686,10 @@ impl Runtime for ContainerdRuntime {
                 return Err(RuntimeError::Other(format!("list containers: {e}")));
             }
         };
-        drop(client);
 
         let mut infos = Vec::new();
         for c in containers {
-            // Get task status for each container.
-            let status = {
-                let mut client = self.client.lock().await.clone();
-                match client.get_task(&c.id).await {
-                    Ok(process) => {
-                        let ps = ProcessStatus::try_from(process.status)
-                            .unwrap_or(ProcessStatus::Unknown);
-                        match ps {
-                            ProcessStatus::Running | ProcessStatus::Created => {
-                                ContainerStatus::Running
-                            }
-                            _ => ContainerStatus::Stopped,
-                        }
-                    }
-                    Err(_) => ContainerStatus::Stopped,
-                }
-            };
+            let status = listed_status(client.get_task(&c.id).await);
             let status = if status == ContainerStatus::Running && source_filter_error.is_some() {
                 match self.stop(&c.id).await {
                     Ok(()) => ContainerStatus::Stopped,
@@ -1761,7 +1728,7 @@ impl Runtime for ContainerdRuntime {
     /// AlreadyExists.
     async fn purge_stopped_tasks(&self) {
         let tasks = {
-            let mut client = self.client.lock().await.clone();
+            let mut client = self.client.clone();
             match client.list_tasks().await {
                 Ok(ts) => ts,
                 Err(e) => {
@@ -1774,7 +1741,7 @@ impl Runtime for ContainerdRuntime {
             let ps = ProcessStatus::try_from(task.status).unwrap_or(ProcessStatus::Unknown);
             if matches!(ps, ProcessStatus::Stopped | ProcessStatus::Unknown) {
                 tracing::info!(task = %task.id, "startup: removing stale stopped/unknown task");
-                let mut client = self.client.lock().await.clone();
+                let mut client = self.client.clone();
                 let _ = client.kill_task(&task.id, 9).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = client.delete_task(&task.id).await;
@@ -1787,7 +1754,7 @@ impl Runtime for ContainerdRuntime {
     }
 
     async fn state(&self, container_id: &str) -> Option<ContainerState> {
-        let mut client = self.client.lock().await.clone();
+        let mut client = self.client.clone();
         match client.get_task(container_id).await {
             Ok(process) => {
                 let ps = ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown);
@@ -1837,32 +1804,24 @@ impl Runtime for ContainerdRuntime {
             "probe-{}",
             NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        {
-            let mut client = self.client.lock().await.clone();
-            let container = client.get_container(container_id).await.map_err(err)?;
-            let spec = container
-                .spec
-                .ok_or_else(|| RuntimeError::Other("container has no spec".to_string()))?;
-            let process = oci::exec_process_any(&spec, args).map_err(RuntimeError::Other)?;
-            client
-                .exec_process(container_id, &exec_id, process)
-                .await
-                .map_err(err)?;
-            client
-                .start_process(container_id, &exec_id)
-                .await
-                .map_err(err)?;
-        }
+        let mut client = self.client.clone();
+        let container = client.get_container(container_id).await.map_err(err)?;
+        let spec = container
+            .spec
+            .ok_or_else(|| RuntimeError::Other("container has no spec".to_string()))?;
+        let process = oci::exec_process_any(&spec, args).map_err(RuntimeError::Other)?;
+        client
+            .exec_process(container_id, &exec_id, process)
+            .await
+            .map_err(err)?;
+        client
+            .start_process(container_id, &exec_id)
+            .await
+            .map_err(err)?;
 
-        // Poll with the lock released: a probe can run for as long as its
-        // timeout, and every other runtime call shares this client.
         let deadline = std::time::Instant::now() + timeout;
         let outcome = loop {
-            let process = {
-                let mut client = self.client.lock().await.clone();
-                client.get_process(container_id, &exec_id).await
-            };
-            match process {
+            match client.get_process(container_id, &exec_id).await {
                 Ok(p) if p.status == ProcessStatus::Stopped as i32 => {
                     break Ok(p.exit_status as i32)
                 }
@@ -1878,27 +1837,16 @@ impl Runtime for ContainerdRuntime {
         };
 
         if outcome.is_err() {
-            let _ = self
-                .client
-                .lock()
-                .await
-                .kill_process(container_id, &exec_id, 9)
-                .await;
+            let _ = client.kill_process(container_id, &exec_id, 9).await;
             tokio::time::sleep(KILL_CHECK_INTERVAL).await;
         }
-        let _ = self
-            .client
-            .lock()
-            .await
-            .delete_process(container_id, &exec_id)
-            .await;
+        let _ = client.delete_process(container_id, &exec_id).await;
         outcome
     }
 
     async fn kill(&self, container_id: &str) -> Result<(), RuntimeError> {
         self.client
-            .lock()
-            .await
+            .clone()
             .kill_task(container_id, 9)
             .await
             .map_err(|e| RuntimeError::Other(format!("kill {container_id}: {e}")))
@@ -1925,6 +1873,17 @@ impl Runtime for ContainerdRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_status_read_is_not_listed_as_stopped() {
+        let timed_out = Err(ClientError::Timeout {
+            method: "Tasks/Get".into(),
+            after: Duration::from_secs(30),
+        });
+        assert_eq!(listed_status(timed_out), ContainerStatus::Running);
+        let gone = Err(ClientError::TaskNotFound("t".into()));
+        assert_eq!(listed_status(gone), ContainerStatus::Stopped);
+    }
 
     #[test]
     fn required_egress_without_routes_is_refused_not_sent_upstream() {
