@@ -543,6 +543,65 @@ mod tests {
         assert!(!ingress.is_empty());
     }
 
+    fn network(subnet: &str) -> Network {
+        Network {
+            id: "default".to_string(),
+            tenant_id: "default".to_string(),
+            name: "default".to_string(),
+            driver: "overlay".to_string(),
+            attachable: false,
+            subnet: Some(subnet.to_string()),
+            wg_port: None,
+        }
+    }
+
+    #[test]
+    fn a_stored_gateway_address_stays_until_the_task_is_replaced() {
+        let networks = [network("10.100.1.0/24")];
+        let services = [svc("web", 1)];
+        let mut tasks = place_service(&services[0], &[node(1)], &[], &networks, 0);
+        tasks[0]
+            .spec
+            .ips
+            .insert("default".into(), "10.100.1.1".into());
+
+        // Same node: the stored task is left as it is.
+        assert!(plan(&services, &tasks, &[node(1)], &networks, 0).is_empty());
+
+        // Its node is gone: the task written for the new one has a task address.
+        let actions = plan(&services, &tasks, &[node(2)], &networks, 0);
+        let [ReconcileAction::CreateTask(moved)] = actions.as_slice() else {
+            panic!("expected one CreateTask, got {actions:?}");
+        };
+        assert_eq!(moved.node_id, 2);
+        assert_ne!(moved.spec.ips["default"], "10.100.1.1");
+    }
+
+    #[test]
+    fn a_retained_gateway_task_leaves_the_last_address_to_a_new_replica() {
+        // A /29 has five task addresses: other tasks hold four of them.
+        let networks = [network("10.100.1.0/29")];
+        let on_address = |mut task: Task, host: u8| {
+            let ip = format!("10.100.1.{host}");
+            task.spec.ips.insert("default".into(), ip);
+            task
+        };
+        let mut tasks: Vec<Task> = (2..=5)
+            .map(|host| on_address(task(&format!("other.{host}"), "other", 1), host))
+            .collect();
+        tasks.push(on_address(task("web.1", "web", 1), 1));
+
+        let actions = plan(&[svc("web", 2)], &tasks, &[node(1)], &networks, 0);
+        let created: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                ReconcileAction::CreateTask(t) => Some((slot_of(&t.id), t.spec.ips.get("default"))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(created, [("web.2", Some(&"10.100.1.6".to_string()))]);
+    }
+
     #[test]
     fn new_service_creates_tasks() {
         let nodes = vec![node(1), node(2)];

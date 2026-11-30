@@ -709,7 +709,7 @@ pub fn subnet_for(network_id: &str, state_subnet: Option<&str>) -> Result<Cidr, 
 /// The gateway IP of a subnet: its first usable address. The bridge and
 /// the DNS server both listen here.
 pub fn gateway_of(subnet: &Cidr) -> Option<Ipv4Addr> {
-    subnet.nth_host(0)
+    subnet.gateway()
 }
 
 /// What a task needs on one network.

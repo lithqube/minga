@@ -7,8 +7,9 @@
 //! # Allocation strategy
 //!
 //! 1. Hash the task ID to get a stable index into the subnet's usable hosts.
-//! 2. If the IP is already allocated to a different task, probe forward
-//!    (linear probing) until a free slot is found.
+//! 2. If the IP is the gateway ([`Cidr::gateway`]) or already allocated to a
+//!    different task, probe forward (linear probing) until a free slot is
+//!    found.
 //! 3. Track allocations in memory; release on task removal.
 //!
 //! # Subnet allocation from a supernet
@@ -86,10 +87,11 @@ impl Ipam {
         self.allocations.len()
     }
 
-    /// Number of free IPs remaining.
+    /// Number of free IPs remaining. The gateway is never one of them.
     pub fn free_count(&self) -> u64 {
         self.subnet
             .usable_hosts()
+            .saturating_sub(1)
             .saturating_sub(self.allocations.len() as u64)
     }
 
@@ -109,10 +111,12 @@ impl Ipam {
         }
         let start = hash % capacity;
 
-        // Linear probing.
+        // Linear probing. The gateway is skipped here rather than left out of
+        // the hash range, so other tasks hash to the same IP as before.
+        let gateway = self.subnet.gateway();
         for i in 0..capacity {
             let idx = (start + i) % capacity;
-            if let Some(ip) = self.subnet.nth_host(idx) {
+            if let Some(ip) = self.subnet.nth_host(idx).filter(|ip| Some(*ip) != gateway) {
                 if let std::collections::hash_map::Entry::Vacant(entry) = self.allocations.entry(ip)
                 {
                     entry.insert(task_id.to_string());
@@ -169,10 +173,12 @@ impl Ipam {
     }
 
     /// Restore allocations from a list of (task_id, IP) pairs.
-    /// Used when recovering state after a restart.
+    /// Used when recovering state after a restart. An address outside the
+    /// subnet is dropped, as is the gateway, which older releases could give
+    /// to a task.
     pub fn restore(&mut self, entries: &[(String, Ipv4Addr)]) {
         for (task_id, ip) in entries {
-            if self.subnet.contains(*ip) {
+            if self.subnet.contains(*ip) && self.subnet.gateway() != Some(*ip) {
                 self.allocations.insert(*ip, task_id.clone());
                 self.by_task.insert(task_id.clone(), *ip);
             }
@@ -305,9 +311,45 @@ mod tests {
     #[test]
     fn free_count() {
         let mut ipam = test_ipam();
-        assert_eq!(ipam.free_count(), 254);
-        ipam.allocate("task-1").unwrap();
         assert_eq!(ipam.free_count(), 253);
+        ipam.allocate("task-1").unwrap();
+        assert_eq!(ipam.free_count(), 252);
+    }
+
+    #[test]
+    fn allocate_never_returns_the_gateway() {
+        let mut ipam = test_ipam();
+        let gateway = ipam.subnet().gateway().unwrap();
+        for n in 0..10_000 {
+            let task = format!("task-{n}");
+            assert_ne!(ipam.allocate(&task).unwrap(), gateway, "{task}");
+            ipam.release(&task);
+        }
+    }
+
+    #[test]
+    fn a_full_slash_24_holds_253_tasks() {
+        let mut ipam = test_ipam();
+        let ips: std::collections::HashSet<_> = (0..253)
+            .map(|n| ipam.allocate(&format!("task-{n}")).unwrap())
+            .collect();
+        assert_eq!(ips.len(), 253);
+        assert!(!ips.contains(&ipam.subnet().gateway().unwrap()));
+        assert_eq!(ipam.free_count(), 0);
+        assert!(matches!(
+            ipam.allocate("one-too-many"),
+            Err(IpamError::Exhausted(_))
+        ));
+    }
+
+    #[test]
+    fn restore_drops_a_stored_gateway_address() {
+        let mut ipam = test_ipam();
+        let gateway = ipam.subnet().gateway().unwrap();
+        ipam.restore(&[("old".to_string(), gateway)]);
+        assert_eq!(ipam.get_task(gateway), None);
+        assert_eq!(ipam.free_count(), 253);
+        assert_ne!(ipam.allocate("old").unwrap(), gateway);
     }
 
     #[test]
@@ -337,13 +379,9 @@ mod tests {
     #[test]
     fn small_subnet_exhaustion() {
         let mut ipam = Ipam::with_subnet_str("tiny", "10.100.0.0/30").unwrap();
-        // /30 has 2 usable hosts
+        // /30 has 2 usable hosts, and the first is the gateway.
         assert!(ipam.allocate("t1").is_ok());
-        assert!(ipam.allocate("t2").is_ok());
-        // Third allocation should exhaust (or collide and probe, but /30 only has 2)
-        // With linear probing, the third will fail after checking all slots.
-        let result = ipam.allocate("t3");
-        assert!(result.is_err());
+        assert!(ipam.allocate("t2").is_err());
     }
 
     #[test]
