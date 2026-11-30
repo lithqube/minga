@@ -61,7 +61,10 @@ the authenticated API.
 
 With the manager API token configured, add a running joiner with
 `POST /minga/managers` and `{ "id": ID, "raft_addr": "HOST:PORT" }`.
-The API waits for catch-up before promotion. Remove it with
+The API promotes it only after it has replicated the log, waiting up to
+60 seconds. If it has not caught up by then, the call fails with
+`still catching up`, the joiner stays a learner and the voter set is
+unchanged; send the same call again to keep waiting. Remove it with
 `DELETE /minga/managers/ID`; the last manager cannot be removed.
 
 **Raft flags (managers only)**

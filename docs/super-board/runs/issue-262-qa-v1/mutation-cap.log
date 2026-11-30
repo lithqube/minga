@@ -1,0 +1,5 @@
+thread 'dns_server::tests::a_local_name_answers_while_capped_upstream_queries_wait' (3161485) panicked at crates/minga-net/src/dns_server.rs:1069:9:
+assertion `left == right` failed
+  left: 296
+ right: 256
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 86 filtered out; finished in 0.24s

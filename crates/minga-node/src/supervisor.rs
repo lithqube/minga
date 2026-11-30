@@ -192,8 +192,42 @@ struct RestartState {
     service_id: String,
 }
 
+/// Records one more failed start of `task_id` and schedules its next try.
+fn back_off_start(backoff: &mut HashMap<TaskId, StartBackoff>, task_id: &TaskId) {
+    let failures = backoff.get(task_id).map_or(0, |b| b.failures) + 1;
+    let delay = start_backoff_delay(failures);
+    tracing::info!(task = %task_id, failures, ?delay, "assigned start failed; backing off");
+    backoff.insert(
+        task_id.clone(),
+        StartBackoff {
+            failures,
+            next_retry: std::time::Instant::now() + delay,
+        },
+    );
+}
+
 /// Tracks restart state per task ID.
 type RestartStates = Arc<Mutex<HashMap<TaskId, RestartState>>>;
+
+/// First retry delay after a failed assigned start; doubles per failure.
+const START_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Longest wait between retries of a failed assigned start.
+const START_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Failed assigned starts for one task, cleared by a successful start.
+#[derive(Debug, Clone, Copy)]
+struct StartBackoff {
+    failures: u32,
+    next_retry: std::time::Instant,
+}
+
+/// Delay before the next start after `failures` consecutive failed starts:
+/// 2 s, 4 s, 8 s, ... capped at 5 minutes.
+fn start_backoff_delay(failures: u32) -> Duration {
+    START_BACKOFF_BASE
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+        .min(START_BACKOFF_MAX)
+}
 
 /// Node networking for the supervisor: DNS service discovery backed by
 /// MINGA_ASSIGN network records. The data plane itself (netns/bridges) is
@@ -307,6 +341,8 @@ pub struct Supervisor {
     running_agents: RunningAgents,
     log_offsets: LogOffsets,
     restart_states: RestartStates,
+    /// Assigned tasks whose last start failed; skipped until `next_retry`.
+    start_backoff: Mutex<HashMap<TaskId, StartBackoff>>,
     finished: Arc<Mutex<HashSet<TaskId>>>,
     task_assignments: Arc<Mutex<HashMap<TaskId, TaskAssignment>>>,
     health: Arc<Mutex<HashMap<TaskId, Health>>>,
@@ -398,6 +434,7 @@ impl Supervisor {
             running_agents: Arc::new(Mutex::new(HashSet::new())),
             log_offsets: Arc::new(Mutex::new(HashMap::new())),
             restart_states: Arc::new(Mutex::new(HashMap::new())),
+            start_backoff: Mutex::new(HashMap::new()),
             finished: Arc::new(Mutex::new(HashSet::new())),
             task_assignments: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
@@ -1379,13 +1416,16 @@ impl Supervisor {
             }
         }
         let desired: HashSet<TaskId> = current.keys().cloned().collect();
+        let mut start_backoff = self.start_backoff.lock().await;
+        start_backoff.retain(|task_id, _| current.contains_key(task_id));
         let backing_off: HashSet<TaskId> = {
             let now = std::time::Instant::now();
-            self.restart_states
-                .lock()
-                .await
+            let restarts = self.restart_states.lock().await;
+            restarts
                 .iter()
-                .filter(|(_, state)| now < state.next_retry)
+                .map(|(id, state)| (id, state.next_retry))
+                .chain(start_backoff.iter().map(|(id, b)| (id, b.next_retry)))
+                .filter(|(_, next_retry)| now < *next_retry)
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -1479,12 +1519,14 @@ impl Supervisor {
                         .await
                     {
                         Ok(container_id) => {
+                            start_backoff.remove(task_id);
                             minga_telemetry::METRICS.task_starts_total.inc();
                             running.insert(task_id.clone(), container_id.clone());
                             actions += 1;
                             self.container_started(task_id, &assignment.spec).await;
                         }
                         Err(error) => {
+                            back_off_start(&mut start_backoff, task_id);
                             self.record_failure(
                                 task_id,
                                 failure::start_error(
@@ -1507,12 +1549,14 @@ impl Supervisor {
                         .await
                     {
                         Ok(_) => {
+                            start_backoff.remove(task_id);
                             minga_telemetry::METRICS.task_starts_total.inc();
                             agents.insert(task_id.clone());
                             actions += 1;
                             self.mark_task_state(task_id, TaskState::Running).await;
                         }
                         Err(error) => {
+                            back_off_start(&mut start_backoff, task_id);
                             self.record_failure(task_id, failure::start_error(&error, &[]), false)
                                 .await
                         }
@@ -2060,8 +2104,102 @@ mod assignment_tests {
         assert_eq!(supervisor.running_count().await, 0);
 
         *runtime.fail_starts.lock().unwrap() = false;
+        expire_start_backoff(&supervisor).await;
         assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
         assert_eq!(runtime.container_count(), 1);
+    }
+
+    /// Makes every backed-off start due now, as if its delay had passed.
+    async fn expire_start_backoff(supervisor: &Supervisor) {
+        let now = std::time::Instant::now();
+        for backoff in supervisor.start_backoff.lock().await.values_mut() {
+            backoff.next_retry = now;
+        }
+    }
+
+    async fn start_failures(supervisor: &Supervisor, task_id: &str) -> Option<u32> {
+        supervisor
+            .start_backoff
+            .lock()
+            .await
+            .get(task_id)
+            .map(|b| b.failures)
+    }
+
+    #[test]
+    fn start_backoff_doubles_from_two_seconds_and_caps_at_five_minutes() {
+        let secs: Vec<u64> = (1..=10).map(|n| start_backoff_delay(n).as_secs()).collect();
+        assert_eq!(secs, vec![2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+        assert_eq!(start_backoff_delay(u32::MAX), START_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn failed_start_backs_off_and_a_success_resets_it() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        *runtime.fail_starts.lock().unwrap() = true;
+        write_assignment(&bus, &assignment("bad")).await;
+
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(start_failures(&supervisor, "bad").await, Some(1));
+        // The next pass comes before the 2 s delay: no new attempt.
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(start_failures(&supervisor, "bad").await, Some(1));
+        let next = supervisor.start_backoff.lock().await["bad"].next_retry;
+        let wait = next - std::time::Instant::now();
+        assert!(wait > Duration::from_secs(1) && wait <= Duration::from_secs(2));
+
+        expire_start_backoff(&supervisor).await;
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(start_failures(&supervisor, "bad").await, Some(2));
+        let next = supervisor.start_backoff.lock().await["bad"].next_retry;
+        assert!(next - std::time::Instant::now() > Duration::from_secs(3));
+
+        *runtime.fail_starts.lock().unwrap() = false;
+        expire_start_backoff(&supervisor).await;
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+        assert_eq!(start_failures(&supervisor, "bad").await, None);
+    }
+
+    #[tokio::test]
+    async fn crashed_task_restarts_while_a_failed_start_backs_off() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut crashing = assignment("crashing");
+        crashing.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: None,
+        };
+        write_assignment(&bus, &crashing).await;
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+
+        *runtime.fail_starts.lock().unwrap() = true;
+        write_assignment(&bus, &assignment("bad")).await;
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(start_failures(&supervisor, "bad").await, Some(1));
+
+        *runtime.fail_starts.lock().unwrap() = false;
+        let container = runtime.list().await[0].id.clone();
+        runtime.mark_failed(&container);
+        // One pass restarts the crashed task; the backed-off one is not tried.
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+        assert_eq!(
+            supervisor.running_tasks().await,
+            vec!["crashing".to_string()]
+        );
+        assert_eq!(start_failures(&supervisor, "bad").await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn removed_assignment_drops_its_start_backoff() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        *runtime.fail_starts.lock().unwrap() = true;
+        write_assignment(&bus, &assignment("bad")).await;
+        supervisor.reconcile_once().await.unwrap();
+        bus.delete_assignment(&subjects::kv_assignment_task("default", 7, "bad"))
+            .await
+            .unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(start_failures(&supervisor, "bad").await, None);
     }
 
     #[tokio::test]
