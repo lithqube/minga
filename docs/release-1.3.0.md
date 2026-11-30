@@ -154,6 +154,9 @@ instead of replaying old entries under 1.3.0's refusals
 - Until the leader has purged, adding a manager is refused: `minga-ctl manager
   add` exits 2 with `API error 503: cannot add a manager yet`. Run it again once
   the leader logs `purged the Raft log an older build wrote`.
+- If the leader logs `cannot purge the Raft log an older build wrote`, the
+  purge has stopped and that message never comes: fix the error it names, then
+  restart the leader's manager, which tries again.
 - Each manager purges its own log and refuses only for itself, and a build
   before this one never refuses. Start every existing manager once on this build
   before adding another, or before restarting one on an empty data directory.

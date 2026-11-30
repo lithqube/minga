@@ -1596,20 +1596,25 @@ mod tests {
         store2.shutdown().await.unwrap();
     }
 
-    /// Records a replay floor `ahead` entries past the log's end, so the purge
-    /// stays pending until that many more entries are applied.
-    fn put_replay_floor_ahead(dir: &std::path::Path, ahead: u64) -> u64 {
-        use redb::{ReadableTable, TableDefinition};
+    /// Opens a stopped store's Raft log file.
+    fn stopped_raft_log(dir: &std::path::Path) -> redb::Database {
         // A stopped store's tasks drop the file a moment after `shutdown`.
-        let db = loop {
+        loop {
             match redb::Database::create(dir.join("raft_log.redb")) {
-                Ok(db) => break db,
+                Ok(db) => return db,
                 Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Err(error) => panic!("{error}"),
             }
-        };
+        }
+    }
+
+    /// Records a replay floor in a term no election here reaches, so the purge
+    /// stays pending. Returns its index, the log's last one.
+    fn put_replay_floor_out_of_reach(dir: &std::path::Path) -> u64 {
+        use redb::{ReadableTable, TableDefinition};
+        let db = stopped_raft_log(dir);
         let tx = db.begin_write().unwrap();
         let index = {
             let logs = tx
@@ -1619,7 +1624,8 @@ mod tests {
             let last: openraft::Entry<crate::TypeConfig> =
                 crate::codec::decode(last.value()).unwrap();
             let mut floor = last.log_id;
-            floor.index += ahead;
+            // `LogId` orders by term before index.
+            floor.leader_id.term = 1_000_000;
             tx.open_table(TableDefinition::<&str, &[u8]>::new("raft_meta"))
                 .unwrap()
                 .insert(
@@ -1631,6 +1637,19 @@ mod tests {
         };
         tx.commit().unwrap();
         index
+    }
+
+    /// Drops the recorded floor, so the next start records the log's last entry.
+    fn forget_replay_floor(dir: &std::path::Path) {
+        use redb::TableDefinition;
+        let db = stopped_raft_log(dir);
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TableDefinition::<&str, &[u8]>::new("raft_meta"))
+            .unwrap()
+            .remove("replay_floor")
+            .unwrap()
+            .expect("a floor was recorded");
+        tx.commit().unwrap();
     }
 
     #[tokio::test]
@@ -1646,7 +1665,7 @@ mod tests {
         // Leaves 2 behind as a learner: nothing listens there yet.
         store1.add_manager(2, addr2.clone()).await.unwrap_err();
         store1.shutdown().await.unwrap();
-        let floor = put_replay_floor_ahead(dir1.path(), 20);
+        let floor = put_replay_floor_out_of_reach(dir1.path());
 
         let store1 = tokio::time::timeout(std::time::Duration::from_secs(20), open1())
             .await
@@ -1670,12 +1689,10 @@ mod tests {
             vec![(1, true), (2, false)]
         );
 
-        for i in 0..20 {
-            store1
-                .remove_volume(format!("none-{i}"), "default")
-                .await
-                .unwrap();
-        }
+        // A floor the log does reach: the next start purges it and adds pass.
+        store1.shutdown().await.unwrap();
+        forget_replay_floor(dir1.path());
+        let store1 = open1().await.unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         while store1.last_purged_index() < Some(floor) {
             assert!(tokio::time::Instant::now() < deadline, "never purged");

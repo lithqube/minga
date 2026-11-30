@@ -754,7 +754,7 @@ fn forget_replay_floor(dir: &Path) {
     tx.commit().unwrap();
 }
 
-/// The purge runs inside `open` (#242), so it must finish on the leader and on a
+/// The purge `open` starts (#242) must finish on the leader and on a
 /// follower, and must not wait for a manager that stays down.
 #[tokio::test]
 async fn upgraded_managers_purge_their_old_log_while_one_stays_down() {
