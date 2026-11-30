@@ -192,7 +192,9 @@ and leaves `--peer` flags in systemd units or start scripts. This section
 gives numbered steps for that layout. It is the export and import path on one
 host, not the in-place path: 1.3.0 starts on a new data directory with no
 Raft state and never opens the old ones, so the old voter set does not matter
-and the old directories stay untouched as your rollback copy. The paths below
+and minga's own state in the old directories stays untouched for rollback. A
+writable bind mount keeps its host path, so 1.3.0 containers write to it even
+when it lies inside an old directory; step 3 covers it. The paths below
 are the quick-start ones (`/var/lib/minga` for the manager,
 `/var/lib/minga-api` for `minga api`); use yours. These steps **have not been
 run as a live upgrade**.
@@ -227,8 +229,9 @@ down from step 2 until step 8.
    ```bash
    sudo tar -cpf /root/minga-1.2.0-data.tar /var/lib/minga /var/lib/minga-api
    ```
-   Add the secret store, TLS files, `/etc/minga` and unit files if they live
-   elsewhere ([backup.md](backup.md)). Also keep copies of the 1.2.0 `minga`
+   Add the secret store, TLS files, `/etc/minga`, unit files and the source of
+   every writable bind mount in your services if they live elsewhere
+   ([backup.md](backup.md)). Also keep copies of the 1.2.0 `minga`
    and `nats-server` binaries and the unit files: `install.sh` replaces the
    binaries, and `--with-systemd` the shipped unit.
 
@@ -239,7 +242,9 @@ down from step 2 until step 8.
    sudo mkdir -m 0700 /var/lib/minga-1.3
    sudo cp -a /var/lib/minga/secrets /var/lib/minga/volumes /var/lib/minga-1.3/
    ```
-   Skip a directory that does not exist. If you run agents, copy `modules` too
+   Skip a directory that does not exist. If 1.2.0 ran with another
+   `--secret-store`, copy that directory to `/var/lib/minga-1.3/secrets`
+   instead of `/var/lib/minga/secrets`. If you run agents, copy `modules` too
    and pass `--module-dir`.
 
 5. **Install the 1.3.0 binary.**
@@ -260,9 +265,20 @@ down from step 2 until step 8.
      --runtime containerd
    ```
    A single-host manager does not need `--wg-endpoint`. Add
-   `--overlay-supernet` if your networks need it. With the shipped systemd unit, edit `--data-dir` in
-   `ExecStart` and pass the other flags in `MINGA_EXTRA_ARGS`. From now on,
-   give `minga secret put` the new `--secret-store` too.
+   `--overlay-supernet` if your networks need it. From now on, give
+   `minga secret put` the new `--secret-store` too.
+
+   With systemd, use the unit instead of the command above. In the shipped
+   unit, edit `--data-dir` in `ExecStart` and pass the other flags in
+   `MINGA_EXTRA_ARGS`. A token exported in your shell does not reach the
+   service: set `MINGA_API_TOKEN` in `/etc/minga/minga.env` (or your unit's
+   environment) and export the same value in your shell for steps 7 to 9.
+   Step 2 disabled the unit, so enable it again, and leave the `minga api` unit
+   disabled:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now minga   # your manager unit's name
+   ```
 
 7. **Wait until the API is ready and the node has registered.**
    ```bash
@@ -277,7 +293,13 @@ down from step 2 until step 8.
    A 409 that lists services means the store already holds them: check that
    step 6 used the new directory. A `published port conflicts` 409 means two
    services publish the same port; services written before it stay, so fix the
-   file and run the import again with `--overwrite`. A 400 that names a network
+   file and run the import again with `--overwrite`. `--overwrite` removes
+   nothing: if you took an already imported service out of the file, delete it
+   first, or it still holds its port:
+   ```bash
+   curl -sf -X DELETE -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/services/<service-id>
+   ```
+   A 400 that names a network
    writes nothing: widen `--overlay-supernet` or fix that subnet
    ([Before you start](#before-you-start)).
 
@@ -293,7 +315,9 @@ down from step 2 until step 8.
 
 **To roll back,** stop the 1.3.0 manager and its task containers, put back the
 1.2.0 binaries and units, and start them on the old directories. Volume writes
-made under 1.3.0 stay in `/var/lib/minga-1.3`. 1.3.0 also leaves firewall DROP
+made under 1.3.0 stay in `/var/lib/minga-1.3`. Writable bind mounts do not:
+before you start 1.2.0, move each bind-mount source aside and restore it from
+the step 3 copy. 1.3.0 also leaves firewall DROP
 rules on the host, and changes the streams of an external NATS cluster, that
 1.2.0 does not undo ([#237](https://github.com/lithqube/minga/issues/237)).
 The rollback has not been rehearsed.
