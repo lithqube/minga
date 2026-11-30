@@ -4087,6 +4087,7 @@ mod tests {
         let (status, json) = send_request(router, req).await;
         assert!(status.is_success(), "{status}: {json}");
     }
+
     /// A token-protected cluster whose tenants `default` and `acme` each own a
     /// secret, a network, a volume, a config and a service.
     async fn two_tenant_cluster() -> (Router, Arc<StateStore>, tempfile::TempDir) {

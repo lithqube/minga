@@ -188,8 +188,8 @@ certificate flags, or previous Raft data directory is needed.
 | --- | --- | --- |
 | `minga validate [-c FILE] [-p PROFILE]` | Parses the Compose file offline, rejects unknown keys and prints the startup order. `-p '*'` enables every profile. | Anywhere |
 | `minga deploy [-c FILE] [-p PROFILE] [--wait SECS] STACK` | Deploys the file as a stack and waits for placement (30 s by default). | Anywhere that reaches the API |
-| `minga state export [-o FILE] [--force]` | Writes desired state (services, networks, volumes, secret and config references) to stdout or a 0600 file. Not secret values, volume data or TLS material; see [backup.md](backup.md). | Anywhere that reaches the API |
-| `minga state import FILE [--overwrite]` | Restores an export. Fails on an existing service unless `--overwrite`; tenant and agent capabilities are validated against the caller and imported schema. | Anywhere that reaches the API |
+| `minga state export [-o FILE] [--force]` | Writes every tenant's desired state (tenants, services, networks, volumes, secret and config references) to stdout or a 0600 file. Sends the API token; see [who may export and import](backup.md#who-may-export-and-import). Not secret values, volume data or TLS material; see [backup.md](backup.md). | Anywhere that reaches the API |
+| `minga state import FILE [--overwrite]` | Restores an export and creates the tenants the cluster lacks. Sends the API token. Fails on an existing service unless `--overwrite`; each service is checked against its own tenant's secrets and networks, and its agent capabilities against the imported schema. | Anywhere that reaches the API |
 | `minga migrate-v1 --manager-id ID ... [--apply]` | Dry-runs or applies the v1.2.0 worker-voter migration. Requires an administrator API token. | Anywhere that reaches the API |
 | `minga logs [-f] [--tail N] TASK_ID` | Reads task output from JetStream; task IDs include `<stack>.<service>.<n>`. | Anywhere that reaches NATS |
 | `minga image pull IMAGE` | Pulls into the `minga` containerd namespace using Docker credential config. | On the node |

@@ -406,7 +406,6 @@ upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
 | #247 | Bridge firewall rules are lost after a firewall reload |
 | #248 | Archives and image are not signed; no provenance or SBOM |
 | #249 | Releases are not gated on CI and `main` is not protected |
-| #251 | State export and import are refused once a second tenant exists |
 | #252 | Tenants that existed before the upgrade have no generation fencing |
 | #255 | Import drops `default` tenant quotas and NATS revocations |
 | #268 | The 1.3.0 release gates have not been run on rc.3 |

@@ -46,7 +46,7 @@ This extends ADR 0005:
 
 - The certificate carries the caller (`CN`), the role (`OU`) and the tenant (`O`). `minga tls issue-client` gains `--tenant`. As before, a role or tenant change means reissuing the certificate.
 - Roles apply within the tenant: `viewer`, `agent` (agent-plane roadmap D12), `deployer` and `admin`.
-- **Cluster operators** hold `O=*`, the only cross-tenant identity. They can create and delete tenants, set quotas, mint node join tokens and read cluster health. They cannot read or change a tenant's stacks unless they hold a certificate for that tenant.
+- **Cluster operators** hold `O=*`, the only cross-tenant identity. They can create and delete tenants, set quotas, mint node join tokens and read cluster health. They cannot read or change a tenant's stacks unless they hold a certificate for that tenant. The one exception is the whole-cluster backup: a cluster operator with the `admin` role, or the API token, exports and imports every tenant's desired state at `/v{version}/state` ([#251](https://github.com/lithqube/minga/issues/251)).
 - A certificate with no `O` is accepted only while the cluster has just the `default` tenant, and maps to it. Once a second tenant exists, such a certificate gets 403 with a message saying to reissue it.
 - Workload identity tokens (roadmap C9) carry a `tenant` claim and are signed with a **per-tenant key**. Each tenant's JWKS is served at `/tenants/<id>/.well-known/jwks.json`, so a verifier trusts only its own tenant.
 
