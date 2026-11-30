@@ -258,9 +258,9 @@ pub async fn connect_worker_bus(
     Ok(bus)
 }
 
-/// Provisions every tenant's bus resources when a manager starts. A tenant that
-/// a delete holds is left unprovisioned and does not stop the manager: only an
-/// API on a running manager can finish or release that delete.
+/// Provisions every tenant's bus resources when a manager starts. A tenant other
+/// than `default` that a delete holds is left unprovisioned and does not stop the
+/// manager: only an API on a running manager can finish or release that delete.
 pub async fn configure_tenants(bus: &dyn EventBus, tenants: &[Tenant]) -> Result<(), String> {
     for tenant in tenants {
         let mut provisioned = bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await;
@@ -269,7 +269,9 @@ pub async fn configure_tenants(bus: &dyn EventBus, tenants: &[Tenant]) -> Result
         }
         match provisioned {
             Ok(()) => {}
-            Err(error @ BusError::Fenced(_)) => tracing::warn!(
+            // Never `default`: held, its callers' writes fail and no DELETE can
+            // release it, so the manager stops and the next start tries again.
+            Err(error @ BusError::Fenced(_)) if tenant.id != DEFAULT_TENANT_ID => tracing::warn!(
                 tenant = %tenant.id,
                 %error,
                 "tenant not provisioned; send DELETE /minga/tenants/<id> again: \
@@ -343,6 +345,21 @@ mod tests {
             .unwrap();
         bus.claim_tenant("default", 1).await.unwrap();
         assert!(bus.tenant_resources_exist("default").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn manager_startup_stops_when_default_cannot_be_released() {
+        let bus = minga_bus::MemoryBus::new();
+        bus.begin_tenant_delete("default", Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        bus.fail_next_tenant_abort();
+
+        let error = configure_tenants(bus.as_ref(), &[tenant("default")])
+            .await
+            .unwrap_err();
+        assert!(error.contains("default"), "{error}");
     }
 
     #[tokio::test]

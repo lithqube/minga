@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -65,6 +65,8 @@ pub struct MemoryBus {
     tenant_markers: Mutex<HashMap<String, (crate::TenantMarker, u64)>>,
     marker_revision: AtomicU64,
     delete_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Set by [`MemoryBus::fail_next_tenant_abort`].
+    failing_abort: AtomicBool,
     /// Assignment KV store: key → latest manager-authored value.
     assignments: Mutex<HashMap<String, Vec<u8>>>,
     /// Broadcast channel for assignment KV notifications.
@@ -99,8 +101,9 @@ pub struct MemoryBus {
     /// Retained usage events, deduplicated by tenant and request ID.
     usage: Mutex<Vec<crate::UsageEvent>>,
     usage_ids: Mutex<HashSet<(String, String)>>,
-    /// Tenants whose bus resources were configured and not yet deleted.
-    tenant_resources: Mutex<HashSet<String>>,
+    /// Tenants whose bus resources were configured and not yet deleted, with
+    /// the quotas last applied to them.
+    tenant_resources: Mutex<HashMap<String, minga_state::types::TenantQuotas>>,
     /// Tenants whose status listing fails, set by [`MemoryBus::fail_tenant`].
     failing_status: Mutex<HashSet<String>>,
     /// Tenants whose assignment writes fail, set by [`MemoryBus::fail_tenant`]
@@ -128,7 +131,8 @@ impl MemoryBus {
         let (tenant_logs_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         Arc::new(Self {
             events_tx,
-            tenant_resources: Mutex::new(HashSet::new()),
+            tenant_resources: Mutex::new(HashMap::new()),
+            failing_abort: AtomicBool::new(false),
             tenant_events: Mutex::new(VecDeque::new()),
             tenant_markers: Mutex::new(HashMap::new()),
             marker_revision: AtomicU64::new(0),
@@ -175,6 +179,21 @@ impl MemoryBus {
         );
         *self.delete_gate.lock().unwrap() = Some(gate.clone());
         gate
+    }
+
+    /// The quotas last applied to a tenant's bus resources.
+    pub fn configured_quotas(&self, tenant_id: &str) -> Option<minga_state::types::TenantQuotas> {
+        self.tenant_resources
+            .lock()
+            .unwrap()
+            .get(tenant_id)
+            .cloned()
+    }
+
+    /// Makes the next `abort_tenant_delete` change nothing and report the
+    /// failed marker write as `NatsBus` does, whatever its cause: fenced.
+    pub fn fail_next_tenant_abort(&self) {
+        self.failing_abort.store(true, Ordering::SeqCst);
     }
 
     /// Makes every status listing and assignment write or delete of one tenant
@@ -293,7 +312,7 @@ impl EventBus for MemoryBus {
     async fn configure_tenant_quota(
         &self,
         tenant_id: &str,
-        _quotas: &minga_state::types::TenantQuotas,
+        quotas: &minga_state::types::TenantQuotas,
     ) -> Result<()> {
         validate_tenant_id(tenant_id)?;
         // As a manager that has not provisioned the tenant yet sees it on NATS.
@@ -311,13 +330,17 @@ impl EventBus for MemoryBus {
         self.tenant_resources
             .lock()
             .unwrap()
-            .insert(tenant_id.to_owned());
+            .insert(tenant_id.to_owned(), quotas.clone());
         Ok(())
     }
     async fn tenant_resources_exist(&self, tenant_id: &str) -> Result<bool> {
         validate_tenant_id(tenant_id)?;
         // Configured, or holding data some write kept without configuring it.
-        Ok(self.tenant_resources.lock().unwrap().contains(tenant_id)
+        Ok(self
+            .tenant_resources
+            .lock()
+            .unwrap()
+            .contains_key(tenant_id)
             || self.tenant_audit.lock().unwrap().contains_key(tenant_id)
             || self
                 .tenant_status
@@ -403,6 +426,9 @@ impl EventBus for MemoryBus {
     }
     async fn abort_tenant_delete(&self, tenant_id: &str, fence: crate::DeleteFence) -> Result<()> {
         validate_tenant_id(tenant_id)?;
+        if self.failing_abort.swap(false, Ordering::SeqCst) {
+            return Err(fenced(tenant_id));
+        }
         let mut markers = self.tenant_markers.lock().unwrap();
         match markers.get(tenant_id) {
             Some((_, revision)) if *revision == fence.revision => {

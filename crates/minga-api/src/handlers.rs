@@ -916,13 +916,22 @@ pub async fn delete_tenant(
         .map_err(|error| lifecycle_error("cannot start the tenant delete on the bus", error))?;
     match (&tenant, &fence) {
         (None, None) => return Err(not_found("tenant", &id)),
-        (Some(_), _) => {
+        (Some(record), _) => {
             if let Err(error) = app.store.remove_tenant(&id).await {
                 // Only a refusal proves the tenant stays. After any other
                 // error the record may be gone, so the delete keeps the tenant.
                 if let (minga_state::StateError::Conflict(_), Some(fence)) = (&error, fence) {
-                    if let Err(abort) = bus.abort_tenant_delete(&id, fence).await {
-                        tracing::warn!(tenant = %id, error = %abort, "cannot release a refused tenant delete on the bus; delete the tenant again to retry");
+                    match bus.abort_tenant_delete(&id, fence).await {
+                        // A manager that started while the tenant was held
+                        // skipped its quotas.
+                        Ok(()) => {
+                            if let Err(error) = configure_tenant_bus(&app, record).await {
+                                tracing::warn!(tenant = %id, %error, "released a refused tenant delete, but cannot apply the tenant's quotas");
+                            }
+                        }
+                        Err(abort) => {
+                            tracing::warn!(tenant = %id, error = %abort, "cannot release a refused tenant delete on the bus; delete the tenant again to retry");
+                        }
                     }
                 }
                 return Err(error.into());
@@ -3421,6 +3430,40 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
         assert_tenant_released(&app, "acme").await;
+    }
+
+    #[tokio::test]
+    async fn releasing_a_refused_delete_applies_the_tenants_saved_quotas() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+        let quotas = minga_state::types::TenantQuotas {
+            jetstream_age_secs: Some(60),
+            ..Default::default()
+        };
+        app.store
+            .update_tenant("acme", "acme".into(), quotas)
+            .await
+            .unwrap();
+        let generation = app
+            .store
+            .get_tenant("acme")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        // A manager that started while the tenant was held: nothing applied.
+        let bus = MemoryBus::new();
+        let app = Arc::new(AppState::with_bus(app.store.clone(), bus.clone()));
+        bus.begin_tenant_delete("acme", Some(generation))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = delete_tenant(State(app), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        let applied = bus.configured_quotas("acme").expect("quotas applied");
+        assert_eq!(applied.jetstream_age_secs, Some(60));
     }
 
     #[tokio::test]
