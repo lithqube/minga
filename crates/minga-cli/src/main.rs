@@ -2168,14 +2168,9 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        for tenant in tenants {
-            if let Err(error) = bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await {
-                eprintln!(
-                    "error: cannot configure bus resources for tenant {}: {error}",
-                    tenant.id
-                );
-                return ExitCode::FAILURE;
-            }
+        if let Err(error) = bus::configure_tenants(bus.as_ref(), &tenants).await {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
         }
     }
     // The node announces itself only after its bus connection is ready.

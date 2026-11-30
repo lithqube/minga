@@ -916,7 +916,27 @@ pub async fn delete_tenant(
         .map_err(|error| lifecycle_error("cannot start the tenant delete on the bus", error))?;
     match (&tenant, &fence) {
         (None, None) => return Err(not_found("tenant", &id)),
-        (Some(_), _) => app.store.remove_tenant(&id).await?,
+        (Some(record), _) => {
+            if let Err(error) = app.store.remove_tenant(&id).await {
+                // Only a refusal proves the tenant stays. After any other
+                // error the record may be gone, so the delete keeps the tenant.
+                if let (minga_state::StateError::Conflict(_), Some(fence)) = (&error, fence) {
+                    match bus.abort_tenant_delete(&id, fence).await {
+                        // A manager that started while the tenant was held
+                        // skipped its quotas.
+                        Ok(()) => {
+                            if let Err(error) = configure_tenant_bus(&app, record).await {
+                                tracing::warn!(tenant = %id, %error, "released a refused tenant delete, but cannot apply the tenant's quotas");
+                            }
+                        }
+                        Err(abort) => {
+                            tracing::warn!(tenant = %id, error = %abort, "cannot release a refused tenant delete on the bus; delete the tenant again to retry");
+                        }
+                    }
+                }
+                return Err(error.into());
+            }
+        }
         (None, Some(_)) => {}
     }
     if let Some(fence) = fence {
@@ -3293,6 +3313,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(app.store.get_tenant("acme").await.unwrap().is_none());
         assert!(!bus.tenant_resources_exist("acme").await.unwrap());
         assert!(bus.list_audit("acme", 10).await.unwrap().is_empty());
 
@@ -3336,6 +3357,113 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// `acme`, created through the API, owning one service.
+    async fn app_with_a_busy_tenant() -> (Arc<AppState>, tempfile::TempDir) {
+        let (app, dir) = app_with_node(1.0).await;
+        let _ = create_tenant(State(app.clone()), default_caller(), tenant_request("acme"))
+            .await
+            .unwrap();
+        let mut service = translate::service_spec_to_state(&spec("app.web", 0)).unwrap();
+        service.tenant_id = "acme".into();
+        app.store.upsert_service(service).await.unwrap();
+        (app, dir)
+    }
+
+    /// The bus holds the tenant as live: its generation, and no delete.
+    async fn assert_tenant_released(app: &AppState, id: &str) {
+        let bus = app.bus.as_ref().unwrap();
+        let tenant = app.store.get_tenant(id).await.unwrap().unwrap();
+        bus.claim_tenant(id, tenant.generation).await.unwrap();
+        bus.configure_tenant_quota(id, &tenant.quotas)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_tenant_delete_releases_the_tenant_on_the_bus() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "acme").await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_of_the_default_tenant_releases_it() {
+        let (app, _dir) = app_with_node(1.0).await;
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("default".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "default").await;
+    }
+
+    #[tokio::test]
+    async fn repeating_the_delete_releases_a_busy_tenant_an_unfinished_delete_holds() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+        let bus = app.bus.clone().unwrap();
+        let generation = app
+            .store
+            .get_tenant("acme")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        // What a delete leaves when it stops before the record: an older
+        // build refused with 409, or a manager that crashed.
+        bus.begin_tenant_delete("acme", Some(generation))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bus
+            .configure_tenant_quota("acme", &Default::default())
+            .await
+            .is_err());
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "acme").await;
+    }
+
+    #[tokio::test]
+    async fn releasing_a_refused_delete_applies_the_tenants_saved_quotas() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+        let quotas = minga_state::types::TenantQuotas {
+            jetstream_age_secs: Some(60),
+            ..Default::default()
+        };
+        app.store
+            .update_tenant("acme", "acme".into(), quotas)
+            .await
+            .unwrap();
+        let generation = app
+            .store
+            .get_tenant("acme")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        // A manager that started while the tenant was held: nothing applied.
+        let bus = MemoryBus::new();
+        let app = Arc::new(AppState::with_bus(app.store.clone(), bus.clone()));
+        bus.begin_tenant_delete("acme", Some(generation))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = delete_tenant(State(app), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        let applied = bus.configured_quotas("acme").expect("quotas applied");
+        assert_eq!(applied.jetstream_age_secs, Some(60));
     }
 
     #[tokio::test]

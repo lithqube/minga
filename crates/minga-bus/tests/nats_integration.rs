@@ -704,6 +704,70 @@ async fn a_stale_delete_from_one_manager_cannot_remove_a_recreated_tenants_strea
 }
 
 #[tokio::test]
+async fn an_aborted_tenant_delete_lets_a_restarted_manager_provision_the_tenant() {
+    let Some(a) = connect().await else {
+        return;
+    };
+    let b = second_manager(&a).await;
+    let tenant = format!("refused{}", std::process::id());
+    let marker_key = format!("incarnation.{tenant}");
+    let quotas = Default::default();
+
+    a.claim_tenant(&tenant, 1).await.unwrap();
+    a.ensure_tenant_resources(&tenant).await.unwrap();
+    let stale = a
+        .begin_tenant_delete(&tenant, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    // A manager that has not provisioned the tenant is refused while it is held.
+    let error = b
+        .configure_tenant_quota(&tenant, &quotas)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, minga_bus::BusError::Fenced(_)), "{error}");
+
+    // B takes the delete over: A can no longer release it, B can.
+    let fence = b
+        .begin_tenant_delete(&tenant, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let error = a.abort_tenant_delete(&tenant, stale).await.unwrap_err();
+    assert!(matches!(error, minga_bus::BusError::Fenced(_)), "{error}");
+    b.abort_tenant_delete(&tenant, fence).await.unwrap();
+    let marker = b.get_status(&marker_key).await.unwrap().unwrap();
+    let marker: minga_bus::TenantMarker = serde_json::from_slice(&marker).unwrap();
+    assert_eq!((marker.generation, marker.deleting), (1, false));
+
+    // New connections have provisioned nothing yet, as after a restart.
+    let restarted = second_manager(&a).await;
+    restarted.ensure_tenant_resources(&tenant).await.unwrap();
+    let restarted = second_manager(&a).await;
+    restarted
+        .configure_tenant_quota(&tenant, &quotas)
+        .await
+        .unwrap();
+    // The released fence deletes nothing.
+    let error = b
+        .delete_tenant_incarnation(&tenant, fence)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, minga_bus::BusError::Fenced(_)), "{error}");
+    assert!(b.tenant_resources_exist(&tenant).await.unwrap());
+
+    // A delete that goes through removes the resources and the marker.
+    let fence = b
+        .begin_tenant_delete(&tenant, Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    b.delete_tenant_incarnation(&tenant, fence).await.unwrap();
+    assert!(!b.tenant_resources_exist(&tenant).await.unwrap());
+    assert_eq!(b.get_status(&marker_key).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn a_manager_sets_a_tenant_bucket_up_again_after_another_manager_deleted_it() {
     let Some(a) = connect().await else {
         return;
