@@ -262,6 +262,15 @@ pub fn place_service(
         extra_hosts: service.extra_hosts.clone(),
     };
     let revision = spec_revision(&spec);
+    // This service's tasks on a node it can still use. Reconcile keeps one
+    // that is named again here, with the record it already stores.
+    let retained: HashMap<&str, &Task> = existing_tasks
+        .iter()
+        .filter(|task| {
+            task.service_id == service.id && eligible.iter().any(|n| n.id == task.node_id)
+        })
+        .map(|task| (task.id.as_str(), task))
+        .collect();
 
     let mut tasks = Vec::new();
 
@@ -286,7 +295,8 @@ pub fn place_service(
                 }
                 let task_id = format!("{}.{}.{revision}", service.id, node.id);
                 let mut spec = spec.clone();
-                spec.ips = allocate_ips(&task_id, &mut ipams);
+                let kept = retained.get(task_id.as_str()).copied();
+                spec.ips = allocate_ips(&task_id, kept, &mut ipams);
                 tasks.push(Task {
                     id: task_id,
                     tenant_id: service.tenant_id.clone(),
@@ -319,7 +329,8 @@ pub fn place_service(
                             .extend(wanted_host_ports.iter().cloned());
                         let task_id = format!("{}.{}.{revision}", service.id, slot);
                         let mut spec = spec.clone();
-                        spec.ips = allocate_ips(&task_id, &mut ipams);
+                        let kept = retained.get(task_id.as_str()).copied();
+                        spec.ips = allocate_ips(&task_id, kept, &mut ipams);
                         tasks.push(Task {
                             id: task_id,
                             tenant_id: service.tenant_id.clone(),
@@ -366,13 +377,20 @@ pub fn slot_of(task_id: &str) -> &str {
 
 /// Allocates an IP for `task_id` on each IPAM-tracked network. A network
 /// whose subnet is exhausted logs a warning and yields no IP — placement
-/// itself stays best-effort.
+/// itself stays best-effort. A `retained` task that stores a network's
+/// gateway address gets nothing there: reconcile would discard the new
+/// address, after it was taken from a task that needs one.
 fn allocate_ips(
     task_id: &str,
+    retained: Option<&Task>,
     ipams: &mut [(NetworkId, minga_net::Ipam)],
 ) -> HashMap<NetworkId, String> {
     let mut ips = HashMap::new();
     for (net_id, ipam) in ipams.iter_mut() {
+        let stored = retained.and_then(|task| task.spec.ips.get(net_id)?.parse().ok());
+        if stored.is_some_and(|ip| ipam.subnet().gateway() == Some(ip)) {
+            continue;
+        }
         match ipam.allocate(task_id) {
             Ok(ip) => {
                 ips.insert(net_id.clone(), ip.to_string());
