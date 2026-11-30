@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 
 use minga_state::types::{
     ClusterNode, NodeStatus, ResourceSpec, Service, ServiceMode, Tenant, TenantQuotas,
 };
 use minga_state::StateStore;
+use redb::{ReadableTable, TableDefinition};
 
 /// Upper bound for any wait in this file, so a broken cluster fails instead of hanging.
 const WAIT: Duration = Duration::from_secs(30);
@@ -718,4 +720,307 @@ async fn managers_behind_the_purged_log_catch_up_by_snapshot() {
     store1.shutdown().await.unwrap();
     store2.shutdown().await.unwrap();
     store3.shutdown().await.unwrap();
+}
+
+const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
+const RAFT_LOGS: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_logs");
+
+/// A stopped manager's Raft log file. Its tasks drop the file a moment after
+/// `shutdown` returns.
+fn raft_log(dir: &Path) -> redb::Database {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        match redb::Database::create(dir.join("raft_log.redb")) {
+            Ok(db) => return db,
+            Err(redb::DatabaseError::DatabaseAlreadyOpen)
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// Makes a stopped manager's log one an older build wrote: no replay floor.
+fn forget_replay_floor(dir: &Path) {
+    let db = raft_log(dir);
+    let tx = db.begin_write().unwrap();
+    tx.open_table(RAFT_META)
+        .unwrap()
+        .remove("replay_floor")
+        .unwrap()
+        .expect("every log records a replay floor");
+    tx.commit().unwrap();
+}
+
+/// The purge `open` starts (#242) must finish on the leader and on a
+/// follower, and must not wait for a manager that stays down.
+#[tokio::test]
+async fn upgraded_managers_purge_their_old_log_while_one_stays_down() {
+    let addrs = free_addrs::<3>();
+    let dirs: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let open = |i: usize| {
+        let peers = (0..3)
+            .filter(|peer| *peer != i)
+            .map(|peer| (peer as u64 + 1, addrs[peer].clone()))
+            .collect();
+        StateStore::open(i as u64 + 1, &addrs[i], dirs[i].path(), peers)
+    };
+
+    let (store1, store2, store3) =
+        tokio::time::timeout(WAIT, async { tokio::try_join!(open(0), open(1), open(2)) })
+            .await
+            .expect("3-node cluster did not start in time")
+            .unwrap();
+    let mut stores = vec![store1, store2, store3];
+    let leading = leader(&[&stores[0], &stores[1], &stores[2]]).await;
+    leading.upsert_service(sample_service("old")).await.unwrap();
+    let old = leading.last_log_index();
+    let leading = leading.node_id();
+    for store in &stores {
+        eventually("every manager holds the write", || async {
+            store.get_service("old").await.unwrap().is_some()
+        })
+        .await;
+    }
+    // The leader stops last, so no election moves it. The follower that stops
+    // first is the one that stays down.
+    stores.sort_by_key(|store| store.node_id() == leading);
+    let order: Vec<usize> = stores.iter().map(|s| s.node_id() as usize - 1).collect();
+    for store in stores {
+        store.shutdown().await.unwrap();
+    }
+    for dir in &dirs {
+        forget_replay_floor(dir.path());
+    }
+
+    let (down, follower, lead) = (order[0], order[1], order[2]);
+    let (follower, lead) =
+        tokio::time::timeout(WAIT, async { tokio::try_join!(open(follower), open(lead)) })
+            .await
+            .expect("a manager waited for the one that is down")
+            .unwrap();
+    for store in [&follower, &lead] {
+        eventually("a manager purges while another is down", || async {
+            store.last_purged_index() >= old
+        })
+        .await;
+    }
+
+    // The last one starts later and still purges past its own old log.
+    let down = tokio::time::timeout(WAIT, open(down))
+        .await
+        .expect("the last manager did not start in time")
+        .unwrap();
+    eventually("the last manager purges", || async {
+        down.last_purged_index() >= old
+    })
+    .await;
+    assert!(down.get_service("old").await.unwrap().is_some());
+
+    for store in [follower, lead, down] {
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// Three managers where one, a follower, holds a last entry it never learned
+/// was committed. All are stopped, and the follower's log is an older build's.
+struct UnlearnedEntry {
+    addrs: [String; 3],
+    dirs: [tempfile::TempDir; 3],
+    leader: usize,
+    follower: usize,
+    index: u64,
+}
+
+impl UnlearnedEntry {
+    async fn new() -> Self {
+        let addrs = free_addrs::<3>();
+        let dirs: [_; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let open = |i: usize| {
+            let peers = (0..3)
+                .filter(|peer| *peer != i)
+                .map(|peer| (peer as u64 + 1, addrs[peer].clone()))
+                .collect();
+            StateStore::open(i as u64 + 1, &addrs[i], dirs[i].path(), peers)
+        };
+        let (store1, store2, store3) =
+            tokio::time::timeout(WAIT, async { tokio::try_join!(open(0), open(1), open(2)) })
+                .await
+                .expect("3-node cluster did not start in time")
+                .unwrap();
+        let mut stores = vec![store1, store2, store3];
+        let leading = leader(&[&stores[0], &stores[1], &stores[2]]).await;
+        leading.upsert_service(sample_service("old")).await.unwrap();
+        let leading = leading.node_id();
+        for store in &stores {
+            eventually("every manager holds the write", || async {
+                store.get_service("old").await.unwrap().is_some()
+            })
+            .await;
+        }
+        // Let the commit index reach the followers.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        stores.sort_by_key(|store| store.node_id() == leading);
+        let (follower, other, lead) = (stores.remove(0), stores.remove(0), stores.remove(0));
+        let (follower_i, lead_i) = (follower.node_id() as usize - 1, lead.node_id() as usize - 1);
+        let index = follower.last_log_index().unwrap() + 1;
+        follower.shutdown().await.unwrap();
+        lead.upsert_service(sample_service("later")).await.unwrap();
+        other.shutdown().await.unwrap();
+        lead.shutdown().await.unwrap();
+
+        // Hand the follower the leader's next entry, as an append it received.
+        let entry = {
+            let db = raft_log(dirs[lead_i].path());
+            let tx = db.begin_read().unwrap();
+            let logs = tx.open_table(RAFT_LOGS).unwrap();
+            let entry = logs.get(index).unwrap().unwrap().value().to_vec();
+            entry
+        };
+        {
+            let db = raft_log(dirs[follower_i].path());
+            let tx = db.begin_write().unwrap();
+            tx.open_table(RAFT_LOGS)
+                .unwrap()
+                .insert(index, entry.as_slice())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        forget_replay_floor(dirs[follower_i].path());
+        Self {
+            addrs,
+            dirs,
+            leader: lead_i,
+            follower: follower_i,
+            index,
+        }
+    }
+
+    /// Opens manager `i` on `addr`, failing instead of hanging.
+    async fn open(&self, i: usize, addr: &str) -> StateStore {
+        tokio::time::timeout(
+            WAIT,
+            StateStore::open_join(i as u64 + 1, addr, self.dirs[i].path()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("open of manager {} did not return", i + 1))
+        .unwrap()
+    }
+
+    /// The two managers that hold the cluster's quorum, back up.
+    async fn open_others(&self) -> (StateStore, StateStore) {
+        let other = 3 - self.leader - self.follower;
+        tokio::join!(
+            self.open(self.leader, &self.addrs[self.leader]),
+            self.open(other, &self.addrs[other]),
+        )
+    }
+}
+
+/// The follower comes back on another address: it can dial the leader, and the
+/// leader cannot reach it (#242).
+#[tokio::test]
+async fn a_cut_off_manager_with_an_unlearned_entry_starts_and_purges_once_reached() {
+    let c = UnlearnedEntry::new().await;
+    let (lead, other) = c.open_others().await;
+    let [elsewhere] = free_addrs();
+
+    let cut = c.open(c.follower, &elsewhere).await;
+    assert!(cut.last_purged_index() < Some(c.index), "not pending");
+    tokio::time::timeout(WAIT, cut.shutdown())
+        .await
+        .expect("shutdown with a pending purge did not return")
+        .unwrap();
+
+    let reached = c.open(c.follower, &c.addrs[c.follower]).await;
+    eventually("the reached manager purges", || async {
+        reached.last_purged_index() >= Some(c.index)
+    })
+    .await;
+    assert!(reached.get_service("later").await.unwrap().is_some());
+
+    for store in [lead, other, reached] {
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// No leader will ever replicate to a removed manager, so its purge cannot
+/// finish; it starts anyway (#242).
+#[tokio::test]
+async fn a_removed_manager_with_an_unlearned_entry_starts() {
+    let c = UnlearnedEntry::new().await;
+    let (lead, other) = c.open_others().await;
+    let removed_id = c.follower as u64 + 1;
+    leader(&[&lead, &other])
+        .await
+        .remove_manager(removed_id)
+        .await
+        .unwrap();
+
+    let removed = c.open(c.follower, &c.addrs[c.follower]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(removed.last_purged_index() < Some(c.index));
+    tokio::time::timeout(WAIT, removed.shutdown())
+        .await
+        .expect("shutdown with a pending purge did not return")
+        .unwrap();
+
+    for store in [lead, other] {
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// Leadership moves to a manager whose purge is still pending: it refuses too.
+#[tokio::test]
+async fn a_new_leader_with_a_pending_purge_refuses_to_add_a_manager() {
+    let c = UnlearnedEntry::new().await;
+    let others: Vec<usize> = (0..3).filter(|i| *i != c.leader).collect();
+    for i in &others {
+        hold_purge_pending(c.dirs[*i].path());
+    }
+    let (old, first, second) = tokio::join!(
+        c.open(c.leader, &c.addrs[c.leader]),
+        c.open(others[0], &c.addrs[others[0]]),
+        c.open(others[1], &c.addrs[others[1]]),
+    );
+
+    old.shutdown().await.unwrap();
+    eventually("a new leader is elected", || async {
+        let (a, b) = (first.current_leader().await, second.current_leader().await);
+        a == b && a.is_some_and(|id| id == first.node_id() || id == second.node_id())
+    })
+    .await;
+    let new = leader(&[&first, &second]).await;
+    let [addr4] = free_addrs();
+    let error = new.add_manager(4, addr4).await.unwrap_err().to_string();
+    assert!(error.contains("cannot add a manager yet"), "{error}");
+    assert_eq!(new.raft_diagnostics().await.members.len(), 3);
+
+    for store in [first, second] {
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// Records a replay floor from a term the cluster never reaches in a test, so
+/// the purge stays pending whoever leads.
+fn hold_purge_pending(dir: &Path) {
+    let db = raft_log(dir);
+    let tx = db.begin_write().unwrap();
+    {
+        let logs = tx.open_table(RAFT_LOGS).unwrap();
+        let (_, last) = logs.last().unwrap().unwrap();
+        let last: serde_json::Value = serde_json::from_slice(last.value()).unwrap();
+        let mut floor = last["log_id"].clone();
+        floor["leader_id"]["term"] = 1_000_000.into();
+        tx.open_table(RAFT_META)
+            .unwrap()
+            .insert(
+                "replay_floor",
+                serde_json::to_vec(&floor).unwrap().as_slice(),
+            )
+            .unwrap();
+    }
+    tx.commit().unwrap();
 }

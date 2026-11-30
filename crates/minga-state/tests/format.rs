@@ -722,10 +722,192 @@ fn raft_fixtures() {
     check("log_id", &log_id(9));
 }
 
+// --- compaction after an upgrade (#242) ---------------------------------------
+
+/// The networks 1.2.0 stored and 1.3.0's apply rules refuse: the id, a subnet
+/// this build accepts, and the subnet the 1.2.0 store holds instead. `first`
+/// keeps its subnet; `second` overlaps it.
+const OLD_NETWORKS: [(&str, &str, &str); 4] = [
+    ("mesh", "10.100.1.0/24", "10.200.1.0/24"),
+    ("narrow", "10.100.2.0/24", "10.100.2.0/29"),
+    ("first", "10.100.3.0/24", "10.100.3.0/24"),
+    ("second", "10.100.4.0/24", "10.100.3.0/25"),
+];
+
+fn free_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn restore_old_subnets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some((_, _, old)) = OLD_NETWORKS.iter().find(|(_, now, _)| now == text) {
+                *text = (*old).to_owned();
+            }
+        }
+        serde_json::Value::Object(object) => object.values_mut().for_each(restore_old_subnets),
+        serde_json::Value::Array(values) => values.iter_mut().for_each(restore_old_subnets),
+        _ => {}
+    }
+}
+
+/// A one-manager v2 store at `addr` holding [`OLD_NETWORKS`], and the index of
+/// the last entry its log held before the upgrade.
+async fn v2_dir_with_old_networks(addr: &str) -> (tempfile::TempDir, PathBuf, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let store = StateStore::open(1, addr, &path, BTreeMap::new())
+        .await
+        .unwrap();
+    for (id, subnet, _) in OLD_NETWORKS {
+        store
+            .upsert_network(Network {
+                id: id.into(),
+                tenant_id: "default".into(),
+                name: id.into(),
+                driver: "bridge".into(),
+                attachable: false,
+                subnet: Some(subnet.into()),
+                wg_port: None,
+            })
+            .await
+            .unwrap();
+    }
+    store.shutdown().await.unwrap();
+
+    let state_file = path.join("state.redb");
+    let log_file = path.join("raft_log.redb");
+    {
+        let db = Database::create(&state_file).unwrap();
+        let tx = db.begin_write().unwrap();
+        downgrade_string_table(&tx, SM_NETWORKS, V2_FORMAT_VERSION);
+        {
+            let mut networks = tx.open_table(SM_NETWORKS).unwrap();
+            for (id, _, _) in OLD_NETWORKS {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(networks.get(id).unwrap().unwrap().value()).unwrap();
+                restore_old_subnets(&mut value);
+                let bytes = serde_json::to_vec(&value).unwrap();
+                networks.insert(id, bytes.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    {
+        let db = Database::create(&log_file).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut logs = tx.open_table(RAFT_LOGS).unwrap();
+            for (index, mut value) in logs
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (index, value) = row.unwrap();
+                    let value = serde_json::from_slice(value.value()).unwrap();
+                    (index.value(), value)
+                })
+                .collect::<Vec<(u64, serde_json::Value)>>()
+            {
+                restore_old_subnets(&mut value);
+                let bytes = serde_json::to_vec(&value).unwrap();
+                logs.insert(index, bytes.as_slice()).unwrap();
+            }
+            // 1.2.0 wrote no replay floor.
+            tx.open_table(RAFT_META)
+                .unwrap()
+                .remove("replay_floor")
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    prepare_v2_state(&state_file);
+    prepare_v2_log(&log_file);
+    let last = read_log_values(&log_file).last().unwrap().0;
+    (dir, path, last)
+}
+
+async fn subnets(store: &StateStore) -> BTreeMap<String, Option<String>> {
+    let networks = store.list_networks().await.unwrap();
+    networks.into_iter().map(|n| (n.id, n.subnet)).collect()
+}
+
+#[tokio::test]
+async fn a_manager_added_after_an_upgrade_holds_the_same_networks() {
+    let (addr1, addr2) = (free_addr(), free_addr());
+    let (_dir1, path1, _) = v2_dir_with_old_networks(&addr1).await;
+    let dir2 = tempfile::tempdir().unwrap();
+    let store1 = StateStore::open(1, &addr1, &path1, BTreeMap::new())
+        .await
+        .unwrap();
+    let kept: BTreeMap<_, _> = OLD_NETWORKS
+        .iter()
+        .map(|(id, _, old)| (id.to_string(), Some(old.to_string())))
+        .collect();
+    assert_eq!(subnets(&store1).await, kept);
+
+    let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
+    // Refused until the old log is purged; retry as an operator would.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = store1.add_manager(2, addr2.clone()).await {
+        let error = error.to_string();
+        assert!(error.contains("cannot add a manager yet"), "{error}");
+        assert!(tokio::time::Instant::now() < deadline, "{error}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Wait for the newcomer to apply a write made after it joined.
+    store1.upsert_service(service("after.join")).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while store2.get_service("after.join").await.unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "never caught up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(subnets(&store2).await, kept);
+
+    store1.shutdown().await.unwrap();
+    store2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_first_start_on_a_migrated_store_leaves_no_old_entry_in_the_log() {
+    let addr = free_addr();
+    let (_dir, path, last) = v2_dir_with_old_networks(&addr).await;
+    let log_file = path.join("raft_log.redb");
+
+    let store = StateStore::open(1, &addr, &path, BTreeMap::new())
+        .await
+        .unwrap();
+    // Purged in the background, shortly after open returns.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while store.last_purged_index() < Some(last) {
+        assert!(tokio::time::Instant::now() < deadline, "never purged");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    store.shutdown().await.unwrap();
+    let indices: Vec<_> = read_log_values(&log_file)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    assert!(indices.iter().all(|index| *index > last), "{indices:?}");
+
+    // A second start has nothing left to purge and keeps what it wrote since.
+    let store = StateStore::open(1, &addr, &path, BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(subnets(&store).await.len(), OLD_NETWORKS.len());
+    store.shutdown().await.unwrap();
+    let after: Vec<_> = read_log_values(&log_file)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
+    assert!(after.starts_with(&indices), "{indices:?} then {after:?}");
+}
+
 // --- format marker ------------------------------------------------------------
 
 const SM_META: TableDefinition<&str, &[u8]> = TableDefinition::new("sm_meta");
 const SM_NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
+const SM_NETWORKS: TableDefinition<&str, &[u8]> = TableDefinition::new("networks");
 const SM_SERVICES: TableDefinition<&str, &[u8]> = TableDefinition::new("services");
 const SM_TASKS: TableDefinition<&str, &[u8]> = TableDefinition::new("tasks");
 const SM_TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
@@ -1257,11 +1439,15 @@ async fn open_error(path: &std::path::Path) -> String {
 #[tokio::test]
 async fn a_new_store_gets_the_marker_and_reopens() {
     let (_dir, path) = written_dir().await;
+    let log_file = path.join("raft_log.redb");
+    let written = read_log_values(&log_file);
     let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
         .await
         .unwrap();
     assert!(store.get_service("shop.web").await.unwrap().is_some());
     store.shutdown().await.unwrap();
+    // A log this build started is not compacted on a restart (#242).
+    assert!(read_log_values(&log_file).starts_with(&written));
 }
 
 #[tokio::test]

@@ -86,7 +86,11 @@ The `codec.rs` rule asks for a bump and a migration whenever a persisted shape c
 - A rule that is gated keeps its old code path for as long as any log entry written before its raise can still be replayed, which means as long as the log is retained. A later ADR may retire a path after a snapshot proves no older entry remains.
 - The raise is `minga-ctl upgrade apply-rules`, or `POST /minga/apply-rules`, and refuses while any manager implements a lower level or does not report one. No release gates a rule yet, so none needs it.
 - The level is cluster-wide control-plane state. It is not a tenant object, and no tenant identity can read or write it.
-- Not covered: entries committed under 1.2.0 are replayed under the level-1 rules of 1.3.0. The 1.2.0 upgrade is a coordinated window, and the release notes keep export and import as the default for a cluster with more than one node. This ADR does not version 1.2.0's rules.
+- This ADR does not version 1.2.0's rules. Entries an earlier build wrote are not replayed instead ([#242](https://github.com/lithqube/minga/issues/242)):
+  - The first time a build opens a Raft log without a `replay_floor` key in `raft_meta`, it records the last log id. The key is local to one log, is never replicated and changes no apply result, so it needs no level and, like section 7, no format bump.
+  - After `StateStore::open` returns, a background task snapshots and purges up to that id, once the manager has applied it. A manager added later installs the snapshot. Start does not wait: a manager that no leader replicates to cannot finish the purge, and must still start.
+  - Until its own purge is done, a leader refuses `add_manager` with a retryable error (HTTP 503). openraft changes membership only while the node leads and a purge is never undone, so the one check covers a new learner, a retried one and its promotion.
+  - Not covered: openraft replicates to a node already in the membership without any API call. A learner an earlier add left behind, or a voter restarted on an empty data directory, can receive old entries from a leader whose purge is still pending, or from a manager on an earlier build, including one that takes over the leadership during an add. Every manager must have started once on such a build before another is added or replaced.
 
 ## Tenancy checklist (ADR 0008)
 

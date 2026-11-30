@@ -142,6 +142,38 @@ host above may run it; it is the only in-place path this candidate offers:
    `grep -l -e "minga api" -e "MINGA_ROLE=api" /etc/systemd/system/*.service /etc/minga/*.env`,
    since the shipped unit takes its role from `MINGA_ROLE`.
 
+**Adding a manager afterwards** is safe once the upgraded manager has started
+once on 1.3.0 (`v1.3.0-rc.3` or later) and purged its old log. After that first
+start it snapshots its state and purges every Raft log entry an earlier build
+wrote. A manager added later installs the snapshot, so it holds the same state
+instead of replaying old entries under 1.3.0's refusals
+([#242](https://github.com/lithqube/minga/issues/242)).
+
+- The purge runs in the background, usually for a few seconds. The manager
+  starts and serves its API meanwhile.
+- Until the leader has purged, adding a manager is refused: `minga-ctl manager
+  add` exits 2 with `API error 503: cannot add a manager yet`. Run it again once
+  the leader logs `purged the Raft log an older build wrote`.
+- If the leader logs `cannot purge the Raft log an older build wrote`, the
+  purge has stopped and that message never comes: fix the error it names, then
+  restart the leader's manager, which tries again.
+- Each manager purges its own log and refuses only for itself, and a build
+  before this one never refuses. Start every existing manager once on this build
+  before adding another, or before restarting one on an empty data directory.
+- A manager that was removed, or that the leader cannot reach, may log
+  `still purging the Raft log an older build wrote` indefinitely. It adds
+  nobody while that lasts. Check its Raft address and certificate, or stop it if
+  it was removed.
+- A manager added after an upgrade on `v1.3.0-rc.1` or `rc.2` may already
+  differ: remove it (`minga-ctl manager rm ID`), stop it, delete its
+  `raft_log.redb` and `state.redb`, start it with `--join` and add it again
+  (`minga-ctl manager add ID --raft-addr ADDR`).
+- Do not roll a manager back to `v1.3.0-rc.2` or earlier once it has purged.
+  Those builds cannot send a snapshot
+  ([#234](https://github.com/lithqube/minga/issues/234)), so adding a manager
+  there, or one falling far behind, can stop the leader. This follows from the
+  code and has not been run.
+
 A 1.2.0 cluster went through this in a live proof with a service and a running
 container intact, and the upgraded worker adopted the same task. The proof
 converted the voters `{1, 2, 99}` to `{1}` with one manager upgraded; the
@@ -399,7 +431,6 @@ upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
 | #238 | A containerd `UNKNOWN` status is read as a clean exit |
 | #239 | A task missing from containerd is reported Running |
 | #240 | Security: tenant services can bind-mount any host path |
-| #242 | A manager added after an in-place 1.2.0 upgrade diverges |
 | #243 | An apply refusal changed without a level gate (#210) |
 | #244 | One failed DNS bind takes node DNS down for every network |
 | #245 | The metrics-port `/readyz` reports ready without quorum |
