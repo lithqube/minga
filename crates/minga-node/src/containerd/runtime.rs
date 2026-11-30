@@ -1814,13 +1814,15 @@ impl Runtime for ContainerdRuntime {
             .exec_process(container_id, &exec_id, process)
             .await
             .map_err(err)?;
-        client
-            .start_process(container_id, &exec_id)
-            .await
-            .map_err(err)?;
+        // From here every path cleans up: a Start that timed out may still
+        // have started the process.
+        let started = client.start_process(container_id, &exec_id).await;
 
         let deadline = std::time::Instant::now() + timeout;
         let outcome = loop {
+            if let Err(e) = started {
+                break Err(err(e));
+            }
             match client.get_process(container_id, &exec_id).await {
                 Ok(p) if p.status == ProcessStatus::Stopped as i32 => {
                     break Ok(p.exit_status as i32)
@@ -1840,7 +1842,9 @@ impl Runtime for ContainerdRuntime {
             let _ = client.kill_process(container_id, &exec_id, 9).await;
             tokio::time::sleep(KILL_CHECK_INTERVAL).await;
         }
-        let _ = client.delete_process(container_id, &exec_id).await;
+        if let Err(error) = client.delete_process(container_id, &exec_id).await {
+            tracing::warn!(task = %container_id, exec = %exec_id, %error, "exec cleanup failed");
+        }
         outcome
     }
 

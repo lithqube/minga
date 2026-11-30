@@ -159,3 +159,117 @@ async fn timeouts_are_logged_with_the_call_and_the_task() {
         );
     }
 }
+
+/// A daemon that answers the calls an exec makes, except Start.
+mod exec_daemon {
+    use super::*;
+    use minga_node::containerd::proto::{Container, GetContainerResponse};
+    use tonic::codegen::{http, BoxFuture, Service};
+    use tonic::server::{Grpc, NamedService, UnaryService};
+
+    /// The method name of each call received, in order.
+    pub type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// Answers with the value, or never when there is none.
+    struct Reply<T>(Option<T>);
+
+    impl<T: Send + 'static> UnaryService<()> for Reply<T> {
+        type Response = T;
+        type Future = BoxFuture<tonic::Response<T>, tonic::Status>;
+
+        fn call(&mut self, _: tonic::Request<()>) -> Self::Future {
+            let reply = self.0.take();
+            Box::pin(async move {
+                match reply {
+                    Some(reply) => Ok(tonic::Response::new(reply)),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    /// One gRPC service; `TASKS` picks Tasks over Containers.
+    #[derive(Clone)]
+    struct Fake<const TASKS: bool>(Calls);
+
+    impl<const TASKS: bool> NamedService for Fake<TASKS> {
+        const NAME: &'static str = if TASKS {
+            "containerd.services.tasks.v1.Tasks"
+        } else {
+            "containerd.services.containers.v1.Containers"
+        };
+    }
+
+    impl<const TASKS: bool> Service<http::Request<tonic::body::BoxBody>> for Fake<TASKS> {
+        type Response = http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
+            self.0.lock().unwrap().push(method.clone());
+            Box::pin(async move {
+                if TASKS {
+                    let reply = (method != "Start").then_some(());
+                    let codec = tonic::codec::ProstCodec::<(), ()>::default();
+                    Ok(Grpc::new(codec).unary(Reply(reply), request).await)
+                } else {
+                    let spec = prost_types::Any {
+                        type_url: String::new(),
+                        value: br#"{"process":{}}"#.to_vec(),
+                    };
+                    let reply = GetContainerResponse {
+                        container: Some(Container {
+                            spec: Some(spec),
+                            ..Default::default()
+                        }),
+                    };
+                    let codec = tonic::codec::ProstCodec::<GetContainerResponse, ()>::default();
+                    Ok(Grpc::new(codec).unary(Reply(Some(reply)), request).await)
+                }
+            })
+        }
+    }
+
+    pub async fn serve() -> (tempfile::TempDir, ContainerdClient, Calls) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("containerd.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let accepted = listener.accept().await.map(|(stream, _)| stream);
+            Some((accepted, listener))
+        });
+        let calls = Calls::default();
+        let server = tonic::transport::Server::builder()
+            .add_service(Fake::<false>(calls.clone()))
+            .add_service(Fake::<true>(calls.clone()));
+        tokio::spawn(server.serve_with_incoming(incoming));
+        let client = ContainerdClient::connect(path).await.unwrap();
+        (dir, client, calls)
+    }
+}
+
+// Real time: a paused clock runs ahead while a reply is still on the socket.
+#[tokio::test]
+async fn an_exec_whose_start_times_out_is_killed_and_deleted() {
+    let (_dir, client, calls) = exec_daemon::serve().await;
+    let runtime = ContainerdRuntime::with_client(client.with_call_timeout(Duration::from_secs(1)));
+    let result = timeout(
+        Duration::from_secs(10),
+        runtime.exec("t", &["true".to_string()], Duration::from_secs(5)),
+    )
+    .await
+    .expect("exec did not return");
+    assert!(result.unwrap_err().to_string().contains("Tasks/Start"));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["Get", "Exec", "Start", "Kill", "DeleteProcess"]
+    );
+}
