@@ -1094,9 +1094,9 @@ mod tests {
 
     /// A receive error does not stop the UDP listener.
     ///
-    /// The listener socket is connected to a closed port and sends to it, so
-    /// the ICMP port-unreachable comes back as a pending error that the next
-    /// `recv_from` returns. A query sent after that must still be read: it
+    /// The listener socket is connected to a port that refuses it and sends to
+    /// it, so the ICMP port-unreachable comes back as a pending error that the
+    /// next `recv_from` returns. A query sent after that must still be read: it
     /// goes upstream, so the upstream seeing it proves the loop kept serving.
     #[tokio::test]
     async fn a_udp_receive_error_keeps_the_listener_serving() {
@@ -1113,14 +1113,15 @@ mod tests {
             }
         });
 
-        // A port with nothing listening on it.
-        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
+        // Connected to itself, this socket refuses everyone else's datagrams
+        // like a closed port, while no parallel test can take the port.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        client.connect(client_addr).await.unwrap();
 
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let listener_addr = listener.local_addr().unwrap();
-        listener.connect(closed_addr).await.unwrap();
+        listener.connect(client_addr).await.unwrap();
         listener.send(b"x").await.unwrap();
         // Let the port-unreachable arrive before the loop's first read.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1138,14 +1139,11 @@ mod tests {
             "the listener stopped on a receive error"
         );
 
-        // The connected listener only reads from the closed port, so the
-        // query is sent from there.
-        let client = UdpSocket::bind(closed_addr).await.unwrap();
+        // The connected listener only reads from `client`'s port, so the query
+        // is sent from there.
+        client.connect(listener_addr).await.unwrap();
         client
-            .send_to(
-                &encode_query(7, "after-error.example.com", QTYPE_A),
-                listener_addr,
-            )
+            .send(&encode_query(7, "after-error.example.com", QTYPE_A))
             .await
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

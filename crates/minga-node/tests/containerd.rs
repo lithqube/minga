@@ -14,6 +14,11 @@ use std::time::Duration;
 use minga_node::{ContainerStatus, ContainerdRuntime, Runtime};
 use minga_state::types::{ResourceSpec, TaskSpec};
 
+/// Every test here shares the `minga` namespace, and a supervisor's first pass
+/// stops every container it was not assigned. A test that runs containers holds
+/// this shared; a test that runs a supervisor holds it exclusively.
+static NAMESPACE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Check if containerd is available at a custom socket (from env).
 fn socket_path() -> String {
     std::env::var("MINGA_CONTAINERD_SOCKET")
@@ -41,6 +46,7 @@ fn test_spec(image: &str) -> TaskSpec {
 
 #[tokio::test]
 async fn containerd_start_list_status_stop() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -212,6 +218,7 @@ async fn containerd_list_empty_when_no_containers() {
 
 #[tokio::test]
 async fn containerd_logs_capture_stdout_and_stderr() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -301,6 +308,7 @@ async fn containerd_logs_capture_stdout_and_stderr() {
 /// only, so a regression never writes the CI host's core_pattern.
 #[tokio::test]
 async fn containerd_kernel_paths_are_masked_and_read_only() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -369,6 +377,7 @@ async fn containerd_kernel_paths_are_masked_and_read_only() {
 /// The default process limit reaches the running task's cgroup.
 #[tokio::test]
 async fn containerd_task_has_a_pids_limit() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -430,6 +439,7 @@ async fn containerd_task_has_a_pids_limit() {
 /// /etc/group (BusyBox: user `nobody` is 65534, group `root` is 0).
 #[tokio::test]
 async fn containerd_named_user_resolves_from_the_image() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -542,6 +552,7 @@ async fn containerd_named_user_resolves_from_the_image() {
 /// `MINGA_REQUIRE_CONTAINERD=1` turns the skip into a hard failure.
 #[tokio::test]
 async fn supervisor_restart_adopted_container_logs_reach_stream_ac3() {
+    let _namespace = NAMESPACE.read().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -669,11 +680,12 @@ async fn supervisor_restart_adopted_container_logs_reach_stream_ac3() {
 /// Set `MINGA_REQUIRE_CONTAINERD=1` to turn the skip into a hard failure (CI).
 #[tokio::test]
 async fn supervisor_fast_crash_drains_last_output_before_teardown_ac1() {
-    use minga_bus::{subjects, EventBus, MemoryBus};
+    use minga_bus::{subjects, EventBus, MemoryBus, TaskActualState, TaskStatusReport};
     use minga_node::Supervisor;
     use minga_state::types::{NodeId, TaskAssignment, TaskSpec, DEFAULT_TENANT_ID};
     use std::sync::Arc;
 
+    let _namespace = NAMESPACE.write().await;
     let socket = socket_path();
     if !containerd_available_at(&socket) {
         eprintln!("SKIP: containerd not available at {socket}");
@@ -729,30 +741,30 @@ async fn supervisor_fast_crash_drains_last_output_before_teardown_ac1() {
     .await
     .unwrap();
 
-    // First reconcile: starts the container.
-    supervisor.reconcile_once().await.unwrap();
-
-    // Wait for the container to terminate (it exits in <1 s).
+    // The first pass starts the container. The task exits at once, so that same
+    // pass or a later one sees the exit, drains the ring, publishes the log
+    // entry, tears down the log path and marks the task stopped.
+    let status_key = subjects::kv_node_task_status(node_id, &task_id);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let state = runtime.state(&task_id).await;
-        if state
-            .as_ref()
-            .map(|s| s.status.is_terminated())
-            .unwrap_or(false)
-        {
+        supervisor.reconcile_once().await.unwrap();
+        let bytes = bus
+            .get_tenant_status(DEFAULT_TENANT_ID, &status_key)
+            .await
+            .unwrap()
+            .expect("a pass must report the assigned task");
+        let report = TaskStatusReport::from_bytes(&bytes).unwrap();
+        // A failed start counts a restart, even with restart policy `none`.
+        assert_eq!(report.restarts, 0, "the first start failed: {report:?}");
+        if report.state == TaskActualState::Stopped {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "container did not terminate within 15 s"
+            "task did not stop within 15 s: {report:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    // Second reconcile: detects the terminated container, drains the ring,
-    // publishes the log entry, then stops and tears down the log path.
-    supervisor.reconcile_once().await.unwrap();
 
     // The marker written to stderr must be in the retained log history.
     let history = bus
