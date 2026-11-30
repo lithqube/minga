@@ -16,7 +16,8 @@
 use std::sync::Arc;
 
 use minga_bus::tls::NatsTlsConfig;
-use minga_bus::EventBus;
+use minga_bus::{BusError, EventBus};
+use minga_state::types::{Tenant, DEFAULT_TENANT_ID};
 
 /// Errors from building a bus connection.
 #[derive(Debug, thiserror::Error)]
@@ -257,9 +258,102 @@ pub async fn connect_worker_bus(
     Ok(bus)
 }
 
+/// Provisions every tenant's bus resources when a manager starts. A tenant that
+/// a delete holds is left unprovisioned and does not stop the manager: only an
+/// API on a running manager can finish or release that delete.
+pub async fn configure_tenants(bus: &dyn EventBus, tenants: &[Tenant]) -> Result<(), String> {
+    for tenant in tenants {
+        let mut provisioned = bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await;
+        if tenant.id == DEFAULT_TENANT_ID && matches!(provisioned, Err(BusError::Fenced(_))) {
+            provisioned = release_default_tenant(bus, tenant).await;
+        }
+        match provisioned {
+            Ok(()) => {}
+            Err(error @ BusError::Fenced(_)) => tracing::warn!(
+                tenant = %tenant.id,
+                %error,
+                "tenant not provisioned; send DELETE /minga/tenants/<id> again: \
+                 a tenant that still owns resources is refused and released, an empty one is removed"
+            ),
+            Err(error) => {
+                return Err(format!(
+                    "cannot configure bus resources for tenant {}: {error}",
+                    tenant.id
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Releases a delete that holds `default`, then provisions it. `default` is never
+/// removed, so such a delete can only be refused, and the API cannot take the
+/// repeat that would release it: it refuses writes it cannot audit.
+async fn release_default_tenant(bus: &dyn EventBus, tenant: &Tenant) -> minga_bus::Result<()> {
+    if let Some(fence) = bus
+        .begin_tenant_delete(&tenant.id, Some(tenant.generation))
+        .await?
+    {
+        bus.abort_tenant_delete(&tenant.id, fence).await?;
+    }
+    bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tenant(id: &str) -> Tenant {
+        Tenant {
+            id: id.into(),
+            name: id.into(),
+            quotas: Default::default(),
+            created_at: 1,
+            generation: 1,
+            nats_revoked_user_public_keys: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_a_delete_holds_does_not_stop_manager_startup() {
+        let bus = minga_bus::MemoryBus::new();
+        bus.begin_tenant_delete("held", Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        configure_tenants(bus.as_ref(), &[tenant("held"), tenant("later")])
+            .await
+            .unwrap();
+        // The one after it was provisioned; the held one was left alone.
+        assert!(bus.tenant_resources_exist("later").await.unwrap());
+        assert!(!bus.tenant_resources_exist("held").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn manager_startup_releases_a_held_default_tenant() {
+        let bus = minga_bus::MemoryBus::new();
+        bus.begin_tenant_delete("default", Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        configure_tenants(bus.as_ref(), &[tenant("default")])
+            .await
+            .unwrap();
+        bus.claim_tenant("default", 1).await.unwrap();
+        assert!(bus.tenant_resources_exist("default").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn any_other_provisioning_failure_still_stops_manager_startup() {
+        let bus = minga_bus::MemoryBus::new();
+        // An ID the bus refuses to provision, which is not a fence.
+        let error = configure_tenants(bus.as_ref(), &[tenant("bad.id")])
+            .await
+            .unwrap_err();
+        assert!(error.contains("bad.id"), "{error}");
+    }
 
     #[test]
     fn tls_url_without_material_is_rejected() {

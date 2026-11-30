@@ -296,6 +296,18 @@ impl EventBus for MemoryBus {
         _quotas: &minga_state::types::TenantQuotas,
     ) -> Result<()> {
         validate_tenant_id(tenant_id)?;
+        // As a manager that has not provisioned the tenant yet sees it on NATS.
+        if self
+            .tenant_markers
+            .lock()
+            .unwrap()
+            .get(tenant_id)
+            .is_some_and(|(marker, _)| marker.deleting)
+        {
+            return Err(BusError::Fenced(format!(
+                "tenant {tenant_id} is being deleted; refusing to provision it"
+            )));
+        }
         self.tenant_resources
             .lock()
             .unwrap()
@@ -388,6 +400,21 @@ impl EventBus for MemoryBus {
                 revision,
             }
         }))
+    }
+    async fn abort_tenant_delete(&self, tenant_id: &str, fence: crate::DeleteFence) -> Result<()> {
+        validate_tenant_id(tenant_id)?;
+        let mut markers = self.tenant_markers.lock().unwrap();
+        match markers.get(tenant_id) {
+            Some((_, revision)) if *revision == fence.revision => {
+                let revision = self.marker_revision.fetch_add(1, Ordering::SeqCst) + 1;
+                markers.insert(
+                    tenant_id.to_owned(),
+                    (marker(fence.generation, false), revision),
+                );
+                Ok(())
+            }
+            _ => Err(fenced(tenant_id)),
+        }
     }
     async fn delete_tenant_incarnation(
         &self,
