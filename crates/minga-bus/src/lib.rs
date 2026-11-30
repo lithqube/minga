@@ -517,6 +517,12 @@ pub trait EventBus: Send + Sync {
     ) -> Result<Option<DeleteFence>> {
         Ok(None)
     }
+    /// Gives the tenant back, live, when the holder of `fence` learns that the
+    /// delete is refused and nothing was removed. A holder that was taken over
+    /// gets [`BusError::Fenced`] and changes nothing.
+    async fn abort_tenant_delete(&self, _tenant_id: &str, _fence: DeleteFence) -> Result<()> {
+        Ok(())
+    }
     /// Deletes what the tenant has on the bus for the holder of `fence`, and
     /// releases the ID. Every step checks the fence first, so a holder that
     /// was taken over stops with [`BusError::Fenced`] instead of deleting the

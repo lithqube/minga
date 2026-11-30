@@ -2095,6 +2095,15 @@ impl EventBus for NatsBus {
         }))
     }
 
+    async fn abort_tenant_delete(&self, tenant_id: &str, fence: crate::DeleteFence) -> Result<()> {
+        validate_tenant_id(tenant_id)?;
+        self.require_manager("abort a tenant delete")?;
+        // Compare-and-set on the fence revision: only the current holder writes.
+        self.write_marker(tenant_id, fence.generation, false, Some(fence.revision))
+            .await
+            .map(drop)
+    }
+
     async fn delete_tenant_incarnation(
         &self,
         tenant_id: &str,

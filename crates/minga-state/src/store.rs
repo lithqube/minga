@@ -121,6 +121,7 @@ pub struct StateStore {
     replay_purge: Option<tokio::task::JoinHandle<()>>,
     /// This manager's `--overlay-supernet`, once set.
     overlay_supernet: std::sync::OnceLock<minga_net::Cidr>,
+    tenant_bind_root: std::sync::OnceLock<std::path::PathBuf>,
     /// The highest apply-rule level this build implements, shared with the RPC
     /// server that answers peers (ADR 0009).
     implemented_apply_rules: Arc<std::sync::atomic::AtomicU32>,
@@ -395,6 +396,7 @@ impl StateStore {
             replay_floor,
             replay_purge: None,
             overlay_supernet: std::sync::OnceLock::new(),
+            tenant_bind_root: std::sync::OnceLock::new(),
             implemented_apply_rules,
         };
         if initialized {
@@ -1104,6 +1106,21 @@ impl StateStore {
     /// The overlay supernet set by `set_overlay_supernet`, if any.
     pub fn overlay_supernet(&self) -> Option<minga_net::Cidr> {
         self.overlay_supernet.get().copied()
+    }
+
+    /// Sets the directory under which tenants other than `default` may bind
+    /// (`--tenant-bind-root`); a later call keeps the first value. Managers
+    /// call it after opening.
+    pub fn set_tenant_bind_root(&self, root: std::path::PathBuf) {
+        let _ = self.tenant_bind_root.set(root);
+    }
+
+    /// [`Service::check_bind_sources`] under this manager's bind root. An
+    /// admission check for the API only: apply must not depend on a flag
+    /// (ADR 0009), and the scheduler must keep writing stored services.
+    pub fn check_tenant_binds(&self, tenant_id: &str, service: &Service) -> Result<(), String> {
+        let root = self.tenant_bind_root.get().map(std::path::PathBuf::as_path);
+        service.check_bind_sources(tenant_id, root)
     }
 
     pub async fn upsert_network(&self, network: Network) -> Result<(), StateError> {

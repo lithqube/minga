@@ -41,7 +41,7 @@ pub use containerd::ContainerdRuntime;
 pub use netns::{system_upstream_resolver, NetworkSetup, TaskNetAttachment};
 pub use registration::{host_capacity, run_node_registration, NodeIdentity, NodeMembership};
 pub use runtime::{
-    shared_runtime, ContainerInfo, ContainerStatus, MockRuntime, Runtime, RuntimeError,
+    shared_runtime, BindPolicy, ContainerInfo, ContainerStatus, MockRuntime, Runtime, RuntimeError,
 };
 #[cfg(target_os = "linux")]
 pub use supervisor::SupervisorNetworking;
