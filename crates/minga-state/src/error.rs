@@ -43,6 +43,9 @@ pub enum StateError {
     /// An import would replace services that already exist.
     #[error("services already exist: {0} (import with overwrite to replace them)")]
     Conflict(String),
+    /// A removal of an object that something still uses.
+    #[error("{0}")]
+    InUse(String),
     /// A service publishes a port that it or another service already holds.
     #[error("{0}")]
     PortConflict(String),

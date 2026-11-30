@@ -552,6 +552,7 @@ mod tests {
             attachable: false,
             subnet: Some(subnet.to_string()),
             wg_port: None,
+            labels: Default::default(),
         }
     }
 

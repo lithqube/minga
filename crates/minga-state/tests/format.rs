@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use minga_state::codec::{
     self, FORMAT_KEY, FORMAT_VERSION, V10_FORMAT_VERSION, V11_FORMAT_VERSION, V12_FORMAT_VERSION,
-    V2_FORMAT_VERSION, V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION,
-    V7_FORMAT_VERSION, V8_FORMAT_VERSION, V9_FORMAT_VERSION,
+    V13_FORMAT_VERSION, V2_FORMAT_VERSION, V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION,
+    V6_FORMAT_VERSION, V7_FORMAT_VERSION, V8_FORMAT_VERSION, V9_FORMAT_VERSION,
 };
 use minga_state::types::{
     AgentCapabilities, AgentDirGrant, AgentGrant, AgentSpec, ChangeKind, ChangeRequest,
@@ -86,7 +86,7 @@ fn a_fixture_accepts_added_fields_and_rejects_changed_ones() {
 
 /// Compares `value` with its fixture, and decodes the fixture back.
 fn check<T: Serialize + DeserializeOwned>(name: &str, value: &T) {
-    for version in V2_FORMAT_VERSION..=V12_FORMAT_VERSION {
+    for version in V2_FORMAT_VERSION..=V13_FORMAT_VERSION {
         let old_path = fixture_path_for_version(version, name);
         if old_path.exists() {
             let old = std::fs::read_to_string(&old_path).unwrap_or_else(|e| {
@@ -531,6 +531,7 @@ fn tenant_owned_resource_fixtures() {
             attachable: true,
             subnet: Some("10.100.0.0/24".into()),
             wg_port: Some(51820),
+            labels: map(&[("com.docker.stack.namespace", "shop")]),
         },
     );
     check(
@@ -548,6 +549,7 @@ fn tenant_owned_resource_fixtures() {
             id: "shop_password".into(),
             tenant_id: "default".into(),
             name: "password".into(),
+            labels: map(&[("com.docker.stack.namespace", "shop")]),
         },
     );
     check(
@@ -556,6 +558,7 @@ fn tenant_owned_resource_fixtures() {
             id: "shop_settings".into(),
             tenant_id: "default".into(),
             name: "settings".into(),
+            labels: map(&[("com.docker.stack.namespace", "shop")]),
         },
     );
 }
@@ -595,6 +598,7 @@ fn legacy_tenant_owned_records_default_to_default_tenant() {
         attachable: true,
         subnet: None,
         wg_port: None,
+        labels: Default::default(),
     };
     let network: Network = serde_json::from_value(legacy_json(&network)).unwrap();
     assert_eq!(network.tenant_id, "default");
@@ -612,6 +616,7 @@ fn legacy_tenant_owned_records_default_to_default_tenant() {
         id: "shop_password".into(),
         tenant_id: "tenant-a".into(),
         name: "password".into(),
+        labels: Default::default(),
     };
     let secret: Secret = serde_json::from_value(legacy_json(&secret)).unwrap();
     assert_eq!(secret.tenant_id, "default");
@@ -620,6 +625,7 @@ fn legacy_tenant_owned_records_default_to_default_tenant() {
         id: "shop_settings".into(),
         tenant_id: "tenant-a".into(),
         name: "settings".into(),
+        labels: Default::default(),
     };
     let config: Config = serde_json::from_value(legacy_json(&config)).unwrap();
     assert_eq!(config.tenant_id, "default");
@@ -770,6 +776,7 @@ async fn v2_dir_with_old_networks(addr: &str) -> (tempfile::TempDir, PathBuf, u6
                 attachable: false,
                 subnet: Some(subnet.into()),
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -908,6 +915,8 @@ async fn the_first_start_on_a_migrated_store_leaves_no_old_entry_in_the_log() {
 const SM_META: TableDefinition<&str, &[u8]> = TableDefinition::new("sm_meta");
 const SM_NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
 const SM_NETWORKS: TableDefinition<&str, &[u8]> = TableDefinition::new("networks");
+const SM_SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
+const SM_CONFIGS: TableDefinition<&str, &[u8]> = TableDefinition::new("configs");
 const SM_SERVICES: TableDefinition<&str, &[u8]> = TableDefinition::new("services");
 const SM_TASKS: TableDefinition<&str, &[u8]> = TableDefinition::new("tasks");
 const SM_TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
@@ -1557,6 +1566,69 @@ async fn a_v12_snapshot_imports_with_tenants_at_generation_zero() {
     assert!(result.is_ok(), "{result:?}");
 }
 
+/// #289: state written before networks, secrets and configs had labels loads,
+/// from disk and from a portable snapshot, and holds none.
+#[tokio::test]
+async fn v13_networks_secrets_and_configs_load_with_no_labels() {
+    let (_dir, path) = written_dir().await;
+    let state_file = path.join("state.redb");
+    let log_file = path.join("raft_log.redb");
+    // Put them in the Raft log too; an empty label map is not written.
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    store
+        .upsert_secret(Secret {
+            id: "shop_password".into(),
+            tenant_id: "default".into(),
+            name: "password".into(),
+            labels: Default::default(),
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    // The records as a v13 build wrote them: the frozen fixtures.
+    {
+        let db = Database::create(&state_file).unwrap();
+        let tx = db.begin_write().unwrap();
+        for (table, name, id) in [
+            (SM_NETWORKS, "network", "shop_default"),
+            (SM_SECRETS, "secret", "shop_password"),
+            (SM_CONFIGS, "config", "shop_settings"),
+        ] {
+            let record = std::fs::read(fixture_path_for_version(V13_FORMAT_VERSION, name)).unwrap();
+            tx.open_table(table)
+                .unwrap()
+                .insert(id, record.as_slice())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    set_marker(state_file.clone(), SM_META, Some(V13_FORMAT_VERSION));
+    set_marker(log_file.clone(), RAFT_META, Some(V13_FORMAT_VERSION));
+
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    let mut snapshot = store.export().await.unwrap();
+    store.shutdown().await.unwrap();
+    assert_eq!(read_marker(&state_file, SM_META), Some(FORMAT_VERSION));
+    assert_eq!(read_marker(&log_file, RAFT_META), Some(FORMAT_VERSION));
+    assert_eq!(snapshot.networks[0].id, "shop_default");
+    assert_eq!(snapshot.secrets[0].id, "shop_password");
+    assert_eq!(snapshot.configs[0].id, "shop_settings");
+    assert!(snapshot.networks[0].labels.is_empty());
+    assert!(snapshot.secrets[0].labels.is_empty());
+    assert!(snapshot.configs[0].labels.is_empty());
+
+    snapshot.format_version = V13_FORMAT_VERSION;
+    let json = serde_json::to_value(snapshot).unwrap();
+    assert!(json["secrets"][0].get("labels").is_none());
+    let (result, _) =
+        import_with_byte_quota(serde_json::from_value(json).unwrap(), u64::MAX / 2).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
 #[tokio::test]
 async fn a_v11_snapshot_imports_with_ports_that_mean_every_address() {
     let (_dir, path) = written_dir().await;
@@ -1795,6 +1867,7 @@ async fn change_requests_are_keyed_by_tenant_and_check_network_ownership() {
             attachable: false,
             subnet: None,
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1869,6 +1942,7 @@ async fn a_network_a_service_or_its_rollback_uses_cannot_be_removed() {
         attachable: false,
         subnet: None,
         wg_port: None,
+        labels: Default::default(),
     };
     store.upsert_network(network("net-live")).await.unwrap();
     store.upsert_network(network("net-old")).await.unwrap();
@@ -1884,7 +1958,7 @@ async fn a_network_a_service_or_its_rollback_uses_cannot_be_removed() {
         assert!(
             matches!(
                 store.remove_network(id.into(), "default").await,
-                Err(minga_state::StateError::Conflict(_))
+                Err(minga_state::StateError::InUse(_))
             ),
             "{id} is still referenced"
         );
@@ -1935,6 +2009,7 @@ async fn approval_rechecks_secrets_the_rollback_restores() {
             id: "kept".into(),
             tenant_id: "default".into(),
             name: "kept".into(),
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1992,6 +2067,7 @@ async fn another_tenants_network_is_refused_in_writes_and_approvals() {
             attachable: false,
             subnet: None,
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();

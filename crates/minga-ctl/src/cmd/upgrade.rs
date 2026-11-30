@@ -16,11 +16,11 @@ use super::report::{self, Finding, Severity, Status};
 
 /// The highest Raft apply-rule level the target release implements (ADR 0009).
 /// Every manager must report at least this before the upgrade is safe to finish.
-const TARGET_APPLY_RULES: u32 = 1;
+const TARGET_APPLY_RULES: u32 = 2;
 
 const TARGET_RELEASE: ReleaseMetadata = ReleaseMetadata {
     version: "1.3.0",
-    state_format: 13,
+    state_format: 14,
     bundled_nats: "2.15.3",
     external_nats_tested: "2.14.10 and 2.15.3",
     min_jetstream_api_level: 4,
@@ -286,7 +286,7 @@ pub async fn run(
             "Only when the release notes name an apply-rule level above the one in force, and every manager runs the candidate, raise it once with `minga-ctl upgrade apply-rules`; the raise cannot be undone.",
         ],
         disruption: "Plan a coordinated Minga control-plane outage. The API and scheduler are unavailable during replacement; workload continuity depends on replica placement and is not guaranteed.",
-        rollback_boundary: "Once the candidate opens the data it is migrated to state format v13, which the previous binary cannot read; do not downgrade in place. Rollback requires restoring the complete pre-upgrade backup with the previous binary across the cluster; NATS downgrade is not a supported rollback path.",
+        rollback_boundary: "Once the candidate opens the data it is migrated to state format v14, which the previous binary cannot read; do not downgrade in place. Rollback requires restoring the complete pre-upgrade backup with the previous binary across the cluster; NATS downgrade is not a supported rollback path.",
         read_only: true,
     };
     let mut state_finding =
@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn target_metadata_fails_closed_for_unknown_versions() {
-        assert_eq!(known_target("v1.3.0").unwrap().state_format, 13);
+        assert_eq!(known_target("v1.3.0").unwrap().state_format, 14);
         assert!(known_target("9.9.9").is_none());
         assert_eq!(known_current("v1.2.0").unwrap().state_format, 10);
         assert!(known_current("1.0.2").is_none());

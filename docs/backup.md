@@ -10,7 +10,7 @@ Minga keeps two kinds of state. **Desired state** (tenants, services, networks, 
 
 | Field | Content |
 |---|---|
-| `format_version` | Persisted-format version of the build that exported it (`minga_state::codec::FORMAT_VERSION`, 13 today) |
+| `format_version` | Persisted-format version of the build that exported it (`minga_state::codec::FORMAT_VERSION`, 14 today) |
 | `exported_at_unix` | Export time |
 | `tenants` | Every tenant's record: id, name, quotas, generation and revoked NATS user keys |
 | `services` | Full service specs: image, replicas, env, ports, mounts, networks, restart and update policy, secret references, labels, healthcheck |
@@ -78,7 +78,7 @@ Import writes through Raft in dependency order: tenants, networks, secrets, conf
 - Each tenant that receives resources gets a `state.import.requested` record in its audit trail. Tenant quotas apply to the imported resources.
 
 - If any service in the file already exists, nothing is written and the API answers **409**. Pass `--overwrite` to replace those services with the file's version. Networks, volumes, secrets and configs are always upserted. Existing tenant records are never changed: a fresh cluster already has `default`, so the file's quotas and revoked NATS user keys for it are not restored ([#255](https://github.com/lithqube/minga/issues/255)).
-- A file with a higher `format_version` than the running build is refused (use the newer binary). The current version 13 imports directly; versions 2 through 12 are migrated on import. Version 11 added the durable agent change-request table, version 12 the port host address and version 13 the tenant generation; portable exports still contain desired resources only. Each service's egress policy, rollback targets included, is checked with the same rules as Compose `x-minga-egress`.
+- A file with a higher `format_version` than the running build is refused (use the newer binary). The current version 14 imports directly; versions 2 through 13 are migrated on import. Version 11 added the durable agent change-request table, version 12 the port host address, version 13 the tenant generation and version 14 the labels of networks, secrets and configs; portable exports still contain desired resources only. Each service's egress policy, rollback targets included, is checked with the same rules as Compose `x-minga-egress`.
 - Tasks are not imported. The scheduler places tasks for the restored specs. Not verified: how running tasks of a service replaced with `--overwrite` are rolled over; test that on a spare cluster first.
 
 ## Restore on a fresh node
@@ -105,7 +105,7 @@ The manager's `--data-dir` holds Raft state (`raft_log.redb` and `state.redb`), 
 2. Copy its data directory with permissions kept (`sudo tar -cpf ...`). Include `secrets`, `volumes` and `nats` if they live under it.
 3. To restore, put the directory back on a host with the same node ID and bind address, then start the manager.
 
-A cold copy restores nodes, tasks, Raft membership and agent change-request history exactly, but only for a `minga` build that reads its data format: a newer format is refused, and formats v2 through v12 are migrated to v13 on open. Do not copy the files of a running process: redb files copied mid-write may be unusable. Use `minga state export` for a desired-state backup without downtime, and the cold copy when you need an exact image or are moving a whole cluster.
+A cold copy restores nodes, tasks, Raft membership and agent change-request history exactly, but only for a `minga` build that reads its data format: a newer format is refused, and formats v2 through v13 are migrated to v14 on open. Do not copy the files of a running process: redb files copied mid-write may be unusable. Use `minga state export` for a desired-state backup without downtime, and the cold copy when you need an exact image or are moving a whole cluster.
 
 **Before an upgrade, this copy is your rollback copy, and the JetStream store is part of it.** Take it from every node with all of them stopped, and check that it holds `<data-dir>/nats` on each manager that runs the bundled sidecar:
 

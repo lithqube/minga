@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use minga_compose::{
-    AgentExtension, CapabilityGrant, DeployMode, DeviceCount, Project, StringOrList,
+    AgentExtension, CapabilityGrant, DeployMode, DeviceCount, ListOrMap, Project, StringOrList,
     DEFAULT_NETWORK,
 };
 use minga_state::types::{
@@ -637,6 +637,7 @@ fn translate_networks(project: &Project, stack: &str) -> Result<Vec<Network>, Tr
             attachable: net.attachable.unwrap_or(false),
             subnet: parse_ipam_subnet(&net.ipam),
             wg_port: None,
+            labels: object_labels(&net.labels, net.external, stack),
         })
         .collect();
 
@@ -652,6 +653,7 @@ fn translate_networks(project: &Project, stack: &str) -> Result<Vec<Network>, Tr
             attachable: false,
             subnet: None,
             wg_port: None,
+            labels: object_labels(&ListOrMap::default(), None, stack),
         });
     }
 
@@ -675,10 +677,11 @@ fn translate_secrets(project: &Project, stack: &str) -> Vec<Secret> {
     project
         .secrets
         .iter()
-        .map(|(name, _)| Secret {
+        .map(|(name, secret)| Secret {
             id: secret_id(stack, name),
             tenant_id: DEFAULT_TENANT_ID.to_owned(),
             name: name.clone(),
+            labels: object_labels(&secret.labels, secret.external, stack),
         })
         .collect()
 }
@@ -687,12 +690,29 @@ fn translate_configs(project: &Project, stack: &str) -> Vec<StateConfig> {
     project
         .configs
         .iter()
-        .map(|(name, _)| StateConfig {
+        .map(|(name, config)| StateConfig {
             id: config_id(stack, name),
             tenant_id: DEFAULT_TENANT_ID.to_owned(),
             name: name.clone(),
+            labels: object_labels(&config.labels, config.external, stack),
         })
         .collect()
+}
+
+/// The labels of a network, secret or config: its own and the stack namespace
+/// label, by which `docker stack rm` finds what to remove. An `external` one
+/// belongs to no stack and gets none.
+fn object_labels(own: &ListOrMap, external: Option<bool>, stack: &str) -> HashMap<String, String> {
+    if external == Some(true) {
+        return HashMap::new();
+    }
+    let mut labels: HashMap<String, String> = own
+        .0
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+        .collect();
+    labels.insert("com.docker.stack.namespace".to_string(), stack.to_string());
+    labels
 }
 
 // --- ID helpers ---------------------------------------------------------------
@@ -1284,6 +1304,61 @@ volumes:
             .expect("compose should load")
             .project;
         translate_project(&project, "shop", None).map(|mut s| s.services.remove(0))
+    }
+
+    /// `docker stack rm` removes what carries the stack label (#289), so an
+    /// `external` object must not get it.
+    #[test]
+    fn only_objects_the_stack_owns_carry_its_namespace_label() {
+        let project = minga_compose::load(
+            r#"
+services:
+  web:
+    image: nginx
+    networks: [own, theirs]
+networks:
+  own:
+    labels:
+      tier: front
+      com.docker.stack.namespace: other
+  theirs:
+    external: true
+secrets:
+  key:
+    external: true
+configs:
+  made:
+    content: x
+  provided:
+    external: true
+"#,
+            &minga_compose::LoadOptions::default(),
+        )
+        .expect("compose should load")
+        .project;
+        let stack = translate_project(&project, "shop", None).unwrap();
+        let labels = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let owned = labels(&[("com.docker.stack.namespace", "shop")]);
+        let by_id: HashMap<&str, &HashMap<String, String>> = stack
+            .networks
+            .iter()
+            .map(|n| (n.id.as_str(), &n.labels))
+            .chain(stack.secrets.iter().map(|s| (s.id.as_str(), &s.labels)))
+            .chain(stack.configs.iter().map(|c| (c.id.as_str(), &c.labels)))
+            .collect();
+        assert_eq!(
+            by_id["shop_own"],
+            &labels(&[("com.docker.stack.namespace", "shop"), ("tier", "front")])
+        );
+        assert_eq!(by_id["shop_made"], &owned);
+        for external in ["shop_theirs", "shop_key", "shop_provided"] {
+            assert!(by_id[external].is_empty(), "{external}");
+        }
     }
 
     #[test]

@@ -629,8 +629,8 @@ async fn raising_apply_rules_is_refused_while_a_manager_implements_a_lower_level
     let stores = [&store1, &store2];
     let _ = leader(&stores).await;
 
-    // Manager 1 runs a build that implements level 2; manager 2 still level 1.
-    store1.pretend_implemented_apply_rules(2);
+    // Manager 1 runs a build that implements level 2; manager 2 an older one.
+    store2.pretend_implemented_apply_rules(1);
     let status = store1.apply_rules_status().await.unwrap();
     assert_eq!(status.level, 1);
     assert_eq!(status.implemented, 2);

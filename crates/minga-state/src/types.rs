@@ -1077,6 +1077,10 @@ pub struct Network {
     /// WireGuard listen port for this network (default 51820).
     #[serde(default)]
     pub wg_port: Option<u16>,
+    /// Docker / Compose labels, the stack namespace label included. Empty is
+    /// not written, so a record without labels keeps its bytes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
 }
 
 /// A task's desired runtime assignment, projected into MINGA_ASSIGN.
@@ -1151,6 +1155,9 @@ pub struct Secret {
     #[serde(default = "default_tenant_id")]
     pub tenant_id: TenantId,
     pub name: String,
+    /// Docker / Compose labels, the stack namespace label included.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
 }
 
 /// A cluster-level config (value is not stored here; this is metadata).
@@ -1161,6 +1168,9 @@ pub struct Config {
     #[serde(default = "default_tenant_id")]
     pub tenant_id: TenantId,
     pub name: String,
+    /// Docker / Compose labels, the stack namespace label included.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub labels: HashMap<String, String>,
 }
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ The `codec.rs` rule asks for a bump and a migration whenever a persisted shape c
 - Replaying a log, or applying it on managers of different builds that share a format, gives the same state for every replica while the level is the same on each. This is shown by a test of the mechanism, not by a live rolling upgrade.
 - A new refusal costs one level, one gate and one replay test. The level goes into the release notes with the operator's step.
 - A rule that is gated keeps its old code path for as long as any log entry written before its raise can still be replayed, which means as long as the log is retained. A later ADR may retire a path after a snapshot proves no older entry remains.
-- The raise is `minga-ctl upgrade apply-rules`, or `POST /minga/apply-rules`, and refuses while any manager implements a lower level or does not report one. No release gates a rule yet, so none needs it.
+- The raise is `minga-ctl upgrade apply-rules`, or `POST /minga/apply-rules`, and refuses while any manager implements a lower level or does not report one. 1.3.0 needs it for level 2.
 - The level is cluster-wide control-plane state. It is not a tenant object, and no tenant identity can read or write it.
 - This ADR does not version 1.2.0's rules. Entries an earlier build wrote are not replayed instead ([#242](https://github.com/lithqube/minga/issues/242)):
   - The first time a build opens a Raft log without a `replay_floor` key in `raft_meta`, it records the last log id. The key is local to one log, is never replicated and changes no apply result, so it needs no level and, like section 7, no format bump.
@@ -118,6 +118,6 @@ Implemented for [#188](https://github.com/lithqube/minga/issues/188):
 
 Not implemented:
 
-- No apply rule is gated yet, because level 1 is everything through v1.3.0-rc.1. The replay test uses a stand-in level-2 rule, not a real one, and no real manager can yet implement a level above 1, so the raise itself is only exercised with a test knob (`StateStore::pretend_implemented_apply_rules`) that makes a manager report a higher level.
+- Level 2 is the first gated rule ([#289](https://github.com/lithqube/minga/issues/289)): `RemoveOwned` of a secret that a service of its tenant names, rollback revisions included, answers `Conflict`. Below level 2 it answers `Ok`, as before, and `StateStore::remove_secret` refuses it from the serving manager's replica instead; from level 2 the store leaves the decision to the apply. `removing_a_used_secret_is_refused_only_from_apply_rule_level_2` replays one log on two replicas. The mixed-build tests still make one manager report another level with a test knob (`StateStore::pretend_implemented_apply_rules`).
 - `add_manager` does not check the level, so a manager added with an older build after a raise stops when it replays the log.
 - No live rolling-upgrade run has exercised the mechanism.

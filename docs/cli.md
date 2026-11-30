@@ -336,7 +336,7 @@ response bodies are not copied into findings.
 The upgrade preflight uses the server's reported state format or known release
 metadata, and says when the format was inferred. Any error-severity finding,
 including a check that could not run, makes it exit non-zero. Its current v1.3.0 target metadata is planned, not release approval.
-The v1.2.0 format-v10 to v1.3.0 format-v13 path is supported by checked-in
+The v1.2.0 format-v10 to v1.3.0 format-v14 path is supported by checked-in
 migrations, but all Minga roles must move together because peer and worker
 wire frames are versioned. External NATS must meet JetStream API level 4; its
 version is not inferred from readiness.
@@ -345,14 +345,14 @@ token/transport configuration without exposing peer addresses or credential
 details. This is not proof of each manager's Raft TLS configuration; verify
 Raft and NATS TLS independently on every node.
 
-A later release that adds a Raft apply refusal needs one more step after every
+A release that adds a Raft apply refusal needs one more step after every
 manager is upgraded: raising the replicated apply-rule level
 ([ADR 0009](adr/0009-raft-apply-rule-versions.md)) with
 `minga-ctl upgrade apply-rules`. `info` shows the level in force and the level
 each manager implements. Preflight fails when a manager implements less than the
 target needs, or does not report a level, and when the levels cannot be read at
-all, which includes a server from before the route existed. Nothing in v1.3.0
-needs the raise: it starts at level 1, which v1.3.0 implements.
+all, which includes a server from before the route existed. v1.3.0 needs level
+2, the refusal to remove a secret in use; a cluster starts at level 1.
 
 The raise is one-way and cannot be undone. A manager on a build that implements
 fewer levels stops applying at that log entry, so run it only after every

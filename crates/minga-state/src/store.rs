@@ -18,7 +18,7 @@ use crate::log_store::RedbLogStore;
 use crate::network::{
     fetch_apply_rules_version, forward_write, serve_raft_rpc, RaftTlsConfig, TcpNetworkFactory,
 };
-use crate::state_machine::RedbStateMachine;
+use crate::state_machine::{secret_in_use, RedbStateMachine, SECRET_IN_USE_RULES};
 use crate::types::{
     AgentCapabilities, ChangeRequest, ClusterNode, Config as StateConfig, ConfigId, Network,
     NetworkId, NodeId, Secret, SecretId, Service, ServiceId, Task, TaskId, Tenant, TenantQuotas,
@@ -1077,7 +1077,7 @@ impl StateStore {
             })
             .await?
         {
-            StateResponse::Conflict(message) => Err(StateError::Conflict(message)),
+            StateResponse::Conflict(message) => Err(StateError::InUse(message)),
             _ => Ok(()),
         }
     }
@@ -1167,8 +1167,19 @@ impl StateStore {
     }
 
     /// Removes the secret only while it still belongs to `tenant_id`;
-    /// one that is gone or owned by another tenant is left alone.
+    /// one that is gone or owned by another tenant is left alone. A secret
+    /// that a service of the tenant names, in its spec or a rollback revision,
+    /// is refused with [`StateError::InUse`].
     pub async fn remove_secret(&self, id: SecretId, tenant_id: &str) -> Result<(), StateError> {
+        // The apply refuses this only from its rule level (ADR 0009). Below
+        // it, this read of the local replica is the only check. From it on the
+        // apply alone decides, so a follower that lags cannot refuse a secret
+        // whose service is already gone.
+        if self.apply_rules().await? < SECRET_IN_USE_RULES {
+            if let Some(refusal) = secret_in_use(&id, tenant_id, &self.list_services().await?) {
+                return Err(StateError::InUse(refusal));
+            }
+        }
         self.remove_owned(ObjectKind::Secret, id, tenant_id).await
     }
 
@@ -1343,6 +1354,7 @@ impl StateStore {
         match snapshot.format_version {
             crate::codec::FORMAT_VERSION
             | crate::codec::V9_FORMAT_VERSION
+            | crate::codec::V13_FORMAT_VERSION
             | crate::codec::V12_FORMAT_VERSION
             | crate::codec::V11_FORMAT_VERSION
             | crate::codec::V10_FORMAT_VERSION

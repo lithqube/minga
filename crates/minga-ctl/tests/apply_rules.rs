@@ -39,7 +39,7 @@ async fn info_reports_the_level_in_force_and_what_each_manager_implements() {
     let info: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
         info["apply_rules"],
-        json!({"level": 1, "implemented": 1, "managers": [{"id": 1, "implemented": 1}]})
+        json!({"level": 1, "implemented": 2, "managers": [{"id": 1, "implemented": 2}]})
     );
 
     let (_cluster, (code, out, err)) = one_manager(home.path(), &["info"]).await;
@@ -71,7 +71,7 @@ async fn preflight_reports_the_apply_rule_levels() {
         finding["evidence"]
             .as_str()
             .unwrap()
-            .contains("manager 1: 1"),
+            .contains("manager 1: 2"),
         "{finding}"
     );
 }
@@ -79,8 +79,11 @@ async fn preflight_reports_the_apply_rule_levels() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_rules_at_the_level_in_force_changes_nothing() {
     let home = tempfile::tempdir().unwrap();
-    let (cluster, (code, out, err)) =
-        one_manager(home.path(), &["upgrade", "apply-rules", "--yes"]).await;
+    let (cluster, (code, out, err)) = one_manager(
+        home.path(),
+        &["upgrade", "apply-rules", "--to", "1", "--yes"],
+    )
+    .await;
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("already at level 1"), "{out}");
     assert_eq!(cluster.store.apply_rules().await.unwrap(), 1);
@@ -91,11 +94,11 @@ async fn apply_rules_to_a_level_no_manager_implements_is_refused() {
     let home = tempfile::tempdir().unwrap();
     let (cluster, (code, _out, err)) = one_manager(
         home.path(),
-        &["upgrade", "apply-rules", "--to", "2", "--yes"],
+        &["upgrade", "apply-rules", "--to", "3", "--yes"],
     )
     .await;
     assert_ne!(code, 0);
-    assert!(err.contains("manager 1 (level 1)"), "{err}");
+    assert!(err.contains("manager 1 (level 2)"), "{err}");
     assert_eq!(cluster.store.apply_rules().await.unwrap(), 1);
 }
 
@@ -113,8 +116,8 @@ async fn apply_rules_is_refused_while_a_manager_implements_a_lower_level() {
     drop(listener);
     let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
     store1.add_manager(2, addr2).await.unwrap();
-    // Manager 1 runs a build that implements level 2; manager 2 still level 1.
-    store1.pretend_implemented_apply_rules(2);
+    // Manager 2 runs an older build, which implements level 1 only.
+    store2.pretend_implemented_apply_rules(1);
     let server = minga_api::ApiServer::start_with_bus_and_auth(
         store1.clone(),
         MemoryBus::new(),

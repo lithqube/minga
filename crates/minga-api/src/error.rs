@@ -65,6 +65,7 @@ impl From<minga_state::StateError> for ApiError {
                 "published port conflicts with another cluster service".to_owned(),
             ),
             E::Conflict(_)
+            | E::InUse(_)
             | E::NameInUse
             | E::SubnetOverlap
             | E::Membership(_)

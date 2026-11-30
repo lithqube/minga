@@ -526,6 +526,7 @@ mod tests {
             attachable: false,
             subnet: Some("10.100.1.0/24".to_string()),
             wg_port: None,
+            labels: Default::default(),
         };
         let gateway = minga_net::Cidr::parse("10.100.1.0/24")
             .unwrap()

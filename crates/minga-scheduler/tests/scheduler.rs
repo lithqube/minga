@@ -205,6 +205,7 @@ async fn multi_tenant_placement_and_wireguard_routes_stay_tenant_scoped() {
             attachable: false,
             subnet: Some("10.100.70.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -313,6 +314,7 @@ async fn two_legacy_networks_on_one_subnet_end_up_on_two_subnets() {
                 attachable: false,
                 subnet: None,
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -388,6 +390,7 @@ async fn no_task_is_created_while_its_network_has_no_subnet() {
                 attachable: false,
                 subnet: None,
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -463,6 +466,7 @@ async fn network_is_projected_only_to_nodes_running_its_tasks() {
                 attachable: false,
                 subnet: None,
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -639,6 +643,7 @@ async fn reconcile_projects_wireguard_peer_sets_from_live_placement() {
                 attachable: false,
                 subnet: Some(subnet.into()),
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -998,6 +1003,7 @@ async fn ingress_backend_and_backendless_workers_peer_both_ways() {
             attachable: false,
             subnet: Some("10.100.3.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1079,6 +1085,7 @@ async fn ingress_assignment_carries_the_ports_host_ip() {
             attachable: false,
             subnet: Some("10.100.9.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1148,6 +1155,7 @@ async fn ingress_backend_projection_tracks_task_movement() {
             attachable: false,
             subnet: Some("10.100.9.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1518,6 +1526,7 @@ async fn nat_workers_relay_through_the_lowest_manager_and_fail_over_after_lease_
             attachable: false,
             subnet: Some("10.100.1.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1653,6 +1662,7 @@ async fn relay_manager_carries_only_unique_addresses_inside_each_network() {
             attachable: false,
             subnet: Some("10.100.1.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1667,6 +1677,7 @@ async fn relay_manager_carries_only_unique_addresses_inside_each_network() {
             attachable: false,
             subnet: Some("192.168.5.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -1709,6 +1720,7 @@ async fn relay_manager_carries_only_unique_addresses_inside_each_network() {
             attachable: false,
             subnet: Some("10.100.7.0/24".into()),
             wg_port: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
