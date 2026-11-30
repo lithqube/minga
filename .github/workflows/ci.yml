@@ -231,7 +231,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Daemon-backed suites (fail closed when the daemon is absent)
-        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_CONTAINERD=1 cargo test -p minga-node --test containerd --test containerd_client --test containerd_pull
+        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_CONTAINERD=1 cargo test -p minga-node --test containerd --test containerd_client --test containerd_pull --test containerd_stall
 
   netns:
     name: Overlay network paths on a real kernel (never silently skipped)
