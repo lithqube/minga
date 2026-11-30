@@ -1,6 +1,6 @@
 # Backup and restore
 
-Minga keeps two kinds of state. **Desired state** (services, networks, volumes, secret and config names) lives in Raft and can be exported to one JSON file with `minga state export`. **Everything else** (secret values, volume data, TLS files, the event bus) is on disk and you copy it yourself. A full restore needs both.
+Minga keeps two kinds of state. **Desired state** (tenants, services, networks, volumes, secret and config names) lives in Raft and can be exported to one JSON file with `minga state export`. **Everything else** (secret values, volume data, TLS files, the event bus) is on disk and you copy it yourself. A full restore needs both.
 
 > **The export file is sensitive.** Service specs carry environment values, and people put passwords and API keys there. `minga state export -o FILE` writes the file with mode 0600. Keep it that way, store it encrypted, and do not paste it into tickets or chat. Without `-o` it goes to stdout, so redirecting it yourself (`> file`) gives the file your umask, not 0600.
 
@@ -10,8 +10,9 @@ Minga keeps two kinds of state. **Desired state** (services, networks, volumes, 
 
 | Field | Content |
 |---|---|
-| `format_version` | Persisted-format version of the build that exported it (`minga_state::codec::FORMAT_VERSION`, 12 today) |
+| `format_version` | Persisted-format version of the build that exported it (`minga_state::codec::FORMAT_VERSION`, 13 today) |
 | `exported_at_unix` | Export time |
+| `tenants` | Tenant records: id, name, quotas, generation and revoked NATS user keys. Only the caller's own tenant, and the export is refused once a second tenant exists ([#251](https://github.com/lithqube/minga/issues/251)) |
 | `services` | Full service specs: image, replicas, env, ports, mounts, networks, restart and update policy, secret references, labels, healthcheck |
 | `networks` | Overlay networks (name, driver, subnet) |
 | `volumes` | Named volume records (name, driver), **not their data** |
@@ -53,10 +54,10 @@ It refuses to replace an existing file unless you pass `--force`. Run it from a 
 minga state import minga-state.json --api-url http://127.0.0.1:2375
 ```
 
-Import writes through Raft in dependency order: networks, secrets, configs, volumes, then services.
+Import writes through Raft in dependency order: tenants, networks, secrets, configs, volumes, then services.
 
-- If any service in the file already exists, nothing is written and the API answers **409**. Pass `--overwrite` to replace those services with the file's version. Networks, volumes, secrets and configs are always upserted.
-- A file with a higher `format_version` than the running build is refused (use the newer binary). The current version 12 imports directly; versions 2 through 11 are migrated on import. Version 11 added the durable agent change-request table and version 12 the port host address; portable exports still contain desired resources only. Each service's egress policy, rollback targets included, is checked with the same rules as Compose `x-minga-egress`.
+- If any service in the file already exists, nothing is written and the API answers **409**. Pass `--overwrite` to replace those services with the file's version. Networks, volumes, secrets and configs are always upserted. Existing tenant records are never changed: a fresh cluster already has `default`, so the file's quotas and revoked NATS user keys for it are not restored ([#255](https://github.com/lithqube/minga/issues/255)).
+- A file with a higher `format_version` than the running build is refused (use the newer binary). The current version 13 imports directly; versions 2 through 12 are migrated on import. Version 11 added the durable agent change-request table, version 12 the port host address and version 13 the tenant generation; portable exports still contain desired resources only. Each service's egress policy, rollback targets included, is checked with the same rules as Compose `x-minga-egress`.
 - Tasks are not imported. The scheduler places tasks for the restored specs. Not verified: how running tasks of a service replaced with `--overwrite` are rolled over; test that on a spare cluster first.
 
 `GET` and `POST /v1.41/state` require the configured cluster-operator API token. Tenant client certificates do not grant access to this cluster-wide resource export.
