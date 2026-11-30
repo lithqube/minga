@@ -346,10 +346,11 @@ pub struct Supervisor {
     finished: Arc<Mutex<HashSet<TaskId>>>,
     task_assignments: Arc<Mutex<HashMap<TaskId, TaskAssignment>>>,
     health: Arc<Mutex<HashMap<TaskId, Health>>>,
-    /// Routed-egress containers from a previous process whose stop failed,
-    /// by container ID. Retried every pass, even after their assignment is
-    /// gone; their task does not start again until they are.
-    stale_routed: Mutex<HashMap<String, TaskId>>,
+    /// Containers that must not be adopted ([`Supervisor::must_replace`]) and
+    /// whose stop failed, by container ID. Retried every pass, even after
+    /// their assignment is gone; their task does not start again until they
+    /// are.
+    unadoptable: Mutex<HashMap<String, TaskId>>,
     #[cfg(target_os = "linux")]
     networking: Option<SupervisorNetworking>,
 }
@@ -438,7 +439,7 @@ impl Supervisor {
             finished: Arc::new(Mutex::new(HashSet::new())),
             task_assignments: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
-            stale_routed: Mutex::new(HashMap::new()),
+            unadoptable: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             networking: None,
         }
@@ -1434,12 +1435,12 @@ impl Supervisor {
         let mut agents = self.running_agents.lock().await;
         if running.is_empty() && agents.is_empty() {
             for container in self.runtime.list().await {
-                let routed = current
+                let replace = current
                     .get(&container.task_id)
-                    .is_some_and(|assignment| assignment.spec.uses_egress_proxy());
+                    .is_some_and(|assignment| self.must_replace(&assignment.spec));
                 if desired.contains(&container.task_id)
                     && container.status == ContainerStatus::Running
-                    && !routed
+                    && !replace
                 {
                     running.insert(container.task_id, container.id);
                 } else if self.runtime.stop(&container.id).await.is_ok() {
@@ -1448,26 +1449,27 @@ impl Supervisor {
                 }
             }
         }
-        // A routed-egress container this process did not start holds a token
-        // that died with the previous process (startup recovery may have
-        // missed it, or its stop failed). Stop it before starting a fresh
-        // one; if the stop fails or the inventory is unknown, retry next pass
-        // instead of starting.
-        let mut stale_routed = self.stale_routed.lock().await;
+        // A container this process did not start and must not adopt (startup
+        // recovery may have missed it, or its stop failed) is stopped before a
+        // fresh one starts; if the stop fails or the inventory is unknown,
+        // retry next pass instead of starting.
+        let mut unadoptable = self.unadoptable.lock().await;
         let mut blocked: HashSet<TaskId> = HashSet::new();
-        let unstarted_routed = || {
-            current.values().filter(|assignment| {
-                assignment.spec.uses_egress_proxy()
-                    && !running.contains_key(&assignment.task_id)
+        let unstarted: Vec<&TaskAssignment> = current
+            .values()
+            .filter(|assignment| {
+                !running.contains_key(&assignment.task_id)
                     && !agents.contains(&assignment.task_id)
+                    && self.must_replace(&assignment.spec)
             })
-        };
-        if !stale_routed.is_empty() || unstarted_routed().next().is_some() {
+            .collect();
+        if !unadoptable.is_empty() || !unstarted.is_empty() {
             match self.runtime.try_list().await {
                 Err(error) => {
-                    tracing::warn!(%error, "container inventory unavailable; not starting routed-egress tasks this pass");
+                    tracing::warn!(%error, "container inventory unavailable; not starting tasks that may have a stale container this pass");
                     blocked.extend(
-                        unstarted_routed()
+                        unstarted
+                            .iter()
                             .filter(|assignment| {
                                 matches!(assignment.spec.kind, WorkloadKind::Container)
                             })
@@ -1476,29 +1478,33 @@ impl Supervisor {
                 }
                 Ok(containers) => {
                     // A tracked container missing from the inventory is gone.
-                    stale_routed.retain(|id, _| containers.iter().any(|c| &c.id == id));
+                    unadoptable.retain(|id, _| containers.iter().any(|c| &c.id == id));
                     for container in containers {
-                        let tracked = stale_routed.contains_key(&container.id);
-                        let routed = current
-                            .get(&container.task_id)
-                            .is_some_and(|assignment| assignment.spec.uses_egress_proxy());
-                        if !tracked && (!routed || running.contains_key(&container.task_id)) {
+                        let tracked = unadoptable.contains_key(&container.id);
+                        let assignment = current.get(&container.task_id);
+                        let replace = assignment
+                            .is_some_and(|assignment| self.must_replace(&assignment.spec));
+                        if !tracked && (!replace || running.contains_key(&container.task_id)) {
                             continue;
                         }
+                        if let Some(assignment) = assignment {
+                            self.record_refused_mounts(&container.task_id, &assignment.spec)
+                                .await;
+                        }
                         if self.runtime.stop(&container.id).await.is_ok() {
-                            stale_routed.remove(&container.id);
+                            unadoptable.remove(&container.id);
                             actions += 1;
                             minga_telemetry::METRICS.task_stops_total.inc();
                         } else {
-                            tracing::warn!(task = %container.task_id, container = %container.id, "cannot stop a stale routed-egress container; retrying next pass");
-                            stale_routed.insert(container.id, container.task_id);
+                            tracing::warn!(task = %container.task_id, container = %container.id, "cannot stop a stale container; retrying next pass");
+                            unadoptable.insert(container.id, container.task_id);
                         }
                     }
                 }
             }
         }
-        blocked.extend(stale_routed.values().cloned());
-        drop(stale_routed);
+        blocked.extend(unadoptable.values().cloned());
+        drop(unadoptable);
         for assignment in current.values() {
             let task_id = &assignment.task_id;
             if self.finished.lock().await.contains(task_id) {
@@ -1592,6 +1598,24 @@ impl Supervisor {
         actions
     }
 
+    /// Whether a container this process did not start must be stopped instead
+    /// of adopted: its egress token died with the previous process, or this
+    /// node refuses its bind mounts.
+    fn must_replace(&self, spec: &TaskSpec) -> bool {
+        spec.uses_egress_proxy() || self.runtime.check_mounts(spec).is_err()
+    }
+
+    /// Puts why the node refuses `spec`'s bind mounts, if it does, on the
+    /// status of a task whose container is being stopped for it.
+    async fn record_refused_mounts(&self, task_id: &TaskId, spec: &TaskSpec) {
+        if let Err(error) = self.runtime.check_mounts(spec) {
+            tracing::warn!(task = %task_id, %error, "stopping a container whose bind mount is refused");
+            let failure = failure::start_error(&error, &[]);
+            self.mark_task(task_id, TaskState::Failed, Some(failure))
+                .await;
+        }
+    }
+
     /// Adopt existing containers present in a successful assignment snapshot;
     /// without that snapshot leave every container untouched.
     async fn recover_running_containers(&self) -> usize {
@@ -1611,11 +1635,8 @@ impl Supervisor {
         let mut stopped = 0;
         for container in containers {
             if let Some(assignment) = assigned.get(&container.task_id) {
-                // A routed-egress token lives only in memory, so the old one
-                // is gone: stop the task and let reconcile restart it.
-                if container.status == ContainerStatus::Running
-                    && !assignment.spec.uses_egress_proxy()
-                {
+                let replace = self.must_replace(&assignment.spec);
+                if container.status == ContainerStatus::Running && !replace {
                     tracing::info!(task = %container.task_id, container = %container.id, "adopted running container");
                     // Re-open log FIFOs so output written after the restart
                     // reaches the retained log stream (AC3).
@@ -1624,15 +1645,19 @@ impl Supervisor {
                         .lock()
                         .await
                         .insert(container.task_id, container.id);
-                } else if self.runtime.stop(&container.id).await.is_ok() {
-                    // Reconcile will start its current assignment after cleanup.
-                    stopped += 1;
-                    minga_telemetry::METRICS.task_stops_total.inc();
-                } else if assignment.spec.uses_egress_proxy() {
-                    self.stale_routed
-                        .lock()
-                        .await
-                        .insert(container.id, container.task_id);
+                } else {
+                    self.record_refused_mounts(&container.task_id, &assignment.spec)
+                        .await;
+                    if self.runtime.stop(&container.id).await.is_ok() {
+                        // Reconcile will start its current assignment after cleanup.
+                        stopped += 1;
+                        minga_telemetry::METRICS.task_stops_total.inc();
+                    } else if replace {
+                        self.unadoptable
+                            .lock()
+                            .await
+                            .insert(container.id, container.task_id);
+                    }
                 }
                 continue;
             }
@@ -2303,6 +2328,128 @@ mod assignment_tests {
         let now = container_of(&runtime, "routed").await;
         assert_eq!(now.len(), 1);
         assert_ne!(now[0], old, "the stale-token container must not be adopted");
+    }
+
+    /// A node of tenant `acme` with `--tenant-bind-root`, and the sources of
+    /// one bind it allows and one it refuses.
+    async fn setup_binds() -> (
+        Supervisor,
+        Arc<MockRuntime>,
+        Arc<MemoryBus>,
+        tempfile::TempDir,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("acme/data")).unwrap();
+        let policy = crate::runtime::BindPolicy::new("acme", Some(root.path().to_path_buf()));
+        let runtime = Arc::new(MockRuntime::new().with_bind_policy(policy));
+        let bus = MemoryBus::new();
+        let supervisor = Supervisor::with_tenant_bus(runtime.clone(), bus.clone(), 7, "acme");
+        (supervisor, runtime, bus, root)
+    }
+
+    /// Assigns `task_id` with a bind of `source` on the `acme` node.
+    async fn assign_bind(bus: &MemoryBus, task_id: &str, source: &str) {
+        let mut assignment = assignment(task_id);
+        assignment.spec.mounts = vec![minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Bind,
+            source: source.to_string(),
+            target: "/s".to_string(),
+            read_only: true,
+        }];
+        bus.put_assignment(
+            &subjects::kv_assignment_task("acme", 7, task_id),
+            &minga_state::codec::encode_wire(&assignment).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn acme_status(bus: &MemoryBus, task_id: &str) -> TaskStatusReport {
+        let key = subjects::kv_node_task_status(7, task_id);
+        let bytes = bus.get_tenant_status("acme", &key).await.unwrap().unwrap();
+        TaskStatusReport::from_bytes(&bytes).unwrap()
+    }
+
+    /// A container left by a process that did not apply the bind rule.
+    async fn leftover(runtime: &MockRuntime, task_id: &str) -> String {
+        runtime
+            .start(&task_id.to_string(), &TaskSpec::default())
+            .await
+            .unwrap()
+    }
+
+    fn assert_refused(report: &TaskStatusReport) {
+        let error = report.last_error.as_deref().unwrap_or_default();
+        assert!(error.contains("bind mount source `/etc`"), "{error}");
+        assert_ne!(report.state, TaskActualState::Running);
+    }
+
+    #[tokio::test]
+    async fn startup_stops_a_running_container_whose_bind_is_refused() {
+        let (supervisor, runtime, bus, root) = setup_binds().await;
+        let allowed = root.path().join("acme/data").display().to_string();
+        let kept = leftover(&runtime, "kept").await;
+        leftover(&runtime, "refused").await;
+        assign_bind(&bus, "kept", &allowed).await;
+        assign_bind(&bus, "refused", "/etc").await;
+
+        assert_eq!(supervisor.recover_running_containers().await, 1);
+        assert_eq!(supervisor.running_tasks().await, vec!["kept".to_string()]);
+        assert_eq!(container_of(&runtime, "kept").await, vec![kept]);
+        assert!(container_of(&runtime, "refused").await.is_empty());
+        assert_refused(&acme_status(&bus, "refused").await);
+
+        // The restart is refused for the same reason.
+        supervisor.reconcile_once().await.unwrap();
+        assert!(container_of(&runtime, "refused").await.is_empty());
+        assert_refused(&acme_status(&bus, "refused").await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_container_that_will_not_stop_is_not_adopted_and_is_retried() {
+        let (supervisor, runtime, bus, _root) = setup_binds().await;
+        let old = leftover(&runtime, "refused").await;
+        assign_bind(&bus, "refused", "/etc").await;
+
+        *runtime.fail_stops.lock().unwrap() = true;
+        supervisor.recover_running_containers().await;
+        supervisor.reconcile_once().await.unwrap();
+        assert!(supervisor.running_tasks().await.is_empty());
+        assert_eq!(container_of(&runtime, "refused").await, vec![old]);
+        assert_refused(&acme_status(&bus, "refused").await);
+
+        *runtime.fail_stops.lock().unwrap() = false;
+        supervisor.reconcile_once().await.unwrap();
+        assert!(container_of(&runtime, "refused").await.is_empty());
+        assert_refused(&acme_status(&bus, "refused").await);
+    }
+
+    #[tokio::test]
+    async fn reconcile_stops_a_refused_container_that_startup_recovery_missed() {
+        let (supervisor, runtime, bus, root) = setup_binds().await;
+        let allowed = root.path().join("acme/data").display().to_string();
+        // Another task already runs, so the first-pass adoption is not taken.
+        assign_bind(&bus, "kept", &allowed).await;
+        supervisor.reconcile_once().await.unwrap();
+        leftover(&runtime, "refused").await;
+        assign_bind(&bus, "refused", "/etc").await;
+
+        supervisor.reconcile_once().await.unwrap();
+        assert!(container_of(&runtime, "refused").await.is_empty());
+        assert_eq!(supervisor.running_tasks().await, vec!["kept".to_string()]);
+        assert_refused(&acme_status(&bus, "refused").await);
+    }
+
+    #[tokio::test]
+    async fn first_pass_adoption_refuses_a_refused_bind() {
+        let (supervisor, runtime, bus, _root) = setup_binds().await;
+        leftover(&runtime, "refused").await;
+        assign_bind(&bus, "refused", "/etc").await;
+
+        supervisor.reconcile_once().await.unwrap();
+        assert!(supervisor.running_tasks().await.is_empty());
+        assert!(container_of(&runtime, "refused").await.is_empty());
+        assert_refused(&acme_status(&bus, "refused").await);
     }
 
     #[tokio::test]

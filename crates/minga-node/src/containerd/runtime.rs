@@ -38,7 +38,8 @@ use super::image;
 use super::oci;
 use super::proto::{Container, Image, Process, ProcessStatus, Runtime as ProtoRuntime};
 use crate::runtime::{
-    ContainerInfo, ContainerLog, ContainerState, ContainerStatus, LogStream, Runtime, RuntimeError,
+    BindPolicy, ContainerInfo, ContainerLog, ContainerState, ContainerStatus, LogStream, Runtime,
+    RuntimeError,
 };
 use crate::secrets::SecretStore;
 
@@ -425,6 +426,8 @@ pub struct ContainerdRuntime {
     /// (`<data_dir>/volumes`). Required to start tasks with named-volume
     /// mounts.
     volume_dir: Option<PathBuf>,
+    /// Which bind mounts this node's tenant may have.
+    bind_policy: BindPolicy,
     /// Directory for log FIFOs (`<data_dir>/logs`). When set, container
     /// stdout/stderr are captured into bounded per-task rings.
     logs_dir: Option<PathBuf>,
@@ -621,6 +624,7 @@ impl ContainerdRuntime {
             runtime_name: DEFAULT_RUNTIME_NAME.to_string(),
             secret_store: None,
             volume_dir: None,
+            bind_policy: BindPolicy::default(),
             logs_dir: None,
             log_rings: Arc::new(Mutex::new(HashMap::new())),
             log_readers: Arc::new(Mutex::new(HashMap::new())),
@@ -632,6 +636,13 @@ impl ContainerdRuntime {
             egress_budgets: None,
             active_egress_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Restricts bind mounts to what the node's tenant may mount. Without it
+    /// the node is the `default` tenant's.
+    pub fn with_bind_policy(mut self, policy: BindPolicy) -> Self {
+        self.bind_policy = policy;
+        self
     }
 
     /// Attach a node-local secret store.
@@ -904,6 +915,8 @@ impl ContainerdRuntime {
                     m.source = dir.display().to_string();
                 }
                 minga_state::types::MountKind::Bind => {
+                    // Mount what was checked, not the path as written.
+                    m.source = self.bind_policy.resolve(&m.source)?;
                     // Skip mkdir if the source already exists (file bind mounts).
                     // Only create a directory when the path is absent entirely.
                     let path = std::path::Path::new(&m.source);
@@ -1218,6 +1231,10 @@ impl Runtime for ContainerdRuntime {
 
     async fn start(&self, task_id: &TaskId, spec: &TaskSpec) -> Result<String, RuntimeError> {
         self.start_assigned(task_id, spec, &[]).await
+    }
+
+    fn check_mounts(&self, spec: &TaskSpec) -> Result<(), RuntimeError> {
+        self.bind_policy.check(spec)
     }
 
     // The span names the task in timeout logs of calls that carry no task ID

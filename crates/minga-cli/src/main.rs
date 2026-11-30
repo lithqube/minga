@@ -377,6 +377,11 @@ struct CommonNodeArgs {
     /// read-only to this node's agent sandboxes.
     #[arg(long = "agent-dir-root", value_name = "DIR")]
     agent_dir_roots: Vec<PathBuf>,
+    /// Lets a tenant other than `default` bind-mount `<DIR>/<tenant-id>/<name>`
+    /// and nothing else; without it those tenants get no bind mounts. Set the
+    /// same absolute path on every manager and on that tenant's workers.
+    #[arg(long, value_name = "DIR", value_parser = absolute_dir)]
+    tenant_bind_root: Option<PathBuf>,
     /// Runs the egress proxy on this address (opt-in, e.g. 0.0.0.0:8080;
     /// the port must be fixed and nonzero). With a wildcard bind tasks reach
     /// it on their bridge gateway at this port; on Linux an nft rule closes
@@ -865,6 +870,17 @@ async fn main() -> ExitCode {
         Command::Image { cmd } => return run_image(cmd).await,
     }
     ExitCode::SUCCESS
+}
+
+/// Parses `--tenant-bind-root`. A relative path would mean a different
+/// directory on each node.
+fn absolute_dir(raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(format!("`{raw}` is not an absolute path"))
+    }
 }
 
 /// Parses `--overlay-supernet`, refusing one that overlaps this host's
@@ -1835,6 +1851,9 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
         {
             Ok(store) => {
                 store.set_overlay_supernet(supernet);
+                if let Some(root) = &args.tenant_bind_root {
+                    store.set_tenant_bind_root(root.clone());
+                }
                 Some(store)
             }
             Err(error) => {
@@ -2299,11 +2318,13 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
     // Shared by container workloads, agents and the egress proxy.
     let egress_tokens = Arc::new(minga_egress::SandboxTokens::new());
     let egress_budgets = Arc::new(minga_egress::BudgetTracker::new());
+    let bind_policy =
+        minga_node::BindPolicy::new(args.tenant_id.clone(), args.tenant_bind_root.clone());
     // Construct the container runtime based on --runtime flag.
     let runtime: Arc<dyn minga_node::Runtime> = match args.runtime.as_str() {
         "mock" => {
             tracing::warn!("using MockRuntime: tasks are reported running but no container exists");
-            Arc::new(minga_node::MockRuntime::new())
+            Arc::new(minga_node::MockRuntime::new().with_bind_policy(bind_policy))
         }
         "containerd" => {
             tracing::info!(socket = %args.containerd_socket, "connecting to containerd");
@@ -2324,6 +2345,7 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
                             .expect("containerd runtime has networking"),
                     );
                     let mut rt = rt
+                        .with_bind_policy(bind_policy)
                         .with_volume_dir(format!("{}/volumes", args.data_dir))
                         .with_logs_dir(format!("{}/logs", args.data_dir));
                     if routed_egress {
@@ -3372,6 +3394,32 @@ mod tests {
                 std::path::PathBuf::from("/mnt/datasets"),
             ]
         );
+    }
+    #[test]
+    fn both_roles_take_an_absolute_tenant_bind_root() {
+        for role in ["manager", "worker"] {
+            let parse = |dir: &str| {
+                Cli::try_parse_from([
+                    "minga",
+                    role,
+                    "--node-id",
+                    "7",
+                    "--runtime",
+                    "mock",
+                    "--tenant-bind-root",
+                    dir,
+                ])
+            };
+            let common = match parse("/srv/binds").unwrap().command {
+                Command::Manager(args) => args.common,
+                Command::Worker(args) => args.common,
+                _ => panic!("expected a node command"),
+            };
+            assert_eq!(common.tenant_bind_root, Some("/srv/binds".into()));
+            for relative in ["binds", "./binds", ""] {
+                assert!(parse(relative).is_err(), "{role} {relative:?}");
+            }
+        }
     }
     #[test]
     fn managers_require_wireguard_endpoint_when_joining_or_multi_node() {

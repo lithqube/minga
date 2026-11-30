@@ -2869,6 +2869,236 @@ mod tests {
         assert!(authorize(&caller, Source::Token, &get, "/minga/change-requests").is_ok());
     }
 
+    fn bind_mount(source: &str) -> minga_state::types::ServiceMount {
+        minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Bind,
+            source: source.into(),
+            target: "/s".into(),
+            read_only: true,
+        }
+    }
+
+    fn bind_spec(name: &str, source: &str) -> String {
+        serde_json::json!({
+            "Name": name,
+            "TaskTemplate": {"ContainerSpec": {
+                "Image": "nginx:latest",
+                "Mounts": [{"Type": "bind", "Source": source, "Target": "/s"}],
+            }},
+        })
+        .to_string()
+    }
+
+    /// A 400 for the bind rule, not for some other admission check.
+    fn assert_bind_refused(status: StatusCode, body: &serde_json::Value) {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("`/var/lib/minga/secrets` is refused"),
+            "{message}"
+        );
+    }
+
+    async fn add_tenant(store: &StateStore, id: &str, node_id: u64) {
+        store
+            .upsert_tenant(minga_state::types::Tenant {
+                nats_revoked_user_public_keys: Vec::new(),
+                id: id.into(),
+                name: id.into(),
+                quotas: Default::default(),
+                created_at: 1,
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        // Create and approval run placement admission.
+        store.upsert_node(node_record(node_id, id)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_tenant_binds_any_path_with_or_without_a_bind_root() {
+        let (router, store, _dir) = admin_router().await;
+        store.upsert_node(node_record(1, "default")).await.unwrap();
+        let create = |name: &str| {
+            identity_request(
+                "POST",
+                "/v1.41/services/create",
+                &bind_spec(name, "/var/lib/anything"),
+                "ops",
+                ApiRole::Deployer,
+                "default",
+            )
+        };
+        let (status, body) = send_request(router.clone(), create("before")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        store.set_tenant_bind_root("/srv/binds".into());
+        let (status, body) = send_request(router, create("after")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_tenant_has_no_bind_mounts_without_a_bind_root() {
+        let (router, store, _dir) = admin_router().await;
+        add_tenant(&store, "acme", 2).await;
+        for source in ["/var/lib/minga/secrets", "/srv/binds/acme/data", "/"] {
+            let request = identity_request(
+                "POST",
+                "/v1.41/services/create",
+                &bind_spec("web", source),
+                "dev",
+                ApiRole::Deployer,
+                "acme",
+            );
+            let (status, body) = send_request(router.clone(), request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{source}: {body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&format!("`{source}`")), "{message}");
+        }
+        assert!(store.list_services().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tenant_binds_only_direct_children_of_its_own_directory() {
+        let (router, store, _dir) = admin_router().await;
+        add_tenant(&store, "acme", 2).await;
+        add_tenant(&store, "other", 3).await;
+        store.set_tenant_bind_root("/srv/binds".into());
+        let create = |source: &str| {
+            identity_request(
+                "POST",
+                "/v1.41/services/create",
+                &bind_spec("web", source),
+                "dev",
+                ApiRole::Deployer,
+                "acme",
+            )
+        };
+        for source in [
+            "/",
+            "/srv/binds",
+            "/srv/binds/acme",
+            "/srv/binds/acme/",
+            "/srv/binds/acme/.",
+            "/srv/binds/acme/..",
+            "/srv/binds/acme/data/..",
+            "/srv/binds/other",
+            "/srv/binds/other/data",
+            "/srv/binds/acme/app/data",
+            "/srv/binds/other/../acme/data",
+            "/srv/binds/acme-evil/data",
+        ] {
+            let (status, body) = send_request(router.clone(), create(source)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{source}: {body}");
+            assert!(body["message"].as_str().unwrap().contains(source), "{body}");
+        }
+        assert!(store.list_services().await.unwrap().is_empty());
+        let (status, body) = send_request(router, create("/srv/binds/acme/data")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[tokio::test]
+    async fn stored_refused_binds_are_refused_by_updates_and_proposals_until_removed() {
+        let (router, store, _dir) = admin_router().await;
+        add_tenant(&store, "acme", 2).await;
+        add_tenant(&store, "other", 3).await;
+        // Stored before the rule: the state store takes it as it is.
+        let mut legacy = service_record("acme.web", "acme");
+        legacy.name = "web".into();
+        legacy.mounts = vec![bind_mount("/var/lib/minga/secrets")];
+        store.upsert_service(legacy.clone()).await.unwrap();
+        let update = |tenant: &str, spec: String| {
+            identity_request(
+                "POST",
+                "/v1.41/services/acme.web/update?version=1",
+                &spec,
+                "dev",
+                ApiRole::Deployer,
+                tenant,
+            )
+        };
+        let propose = |body: serde_json::Value| {
+            identity_request(
+                "POST",
+                "/minga/change-requests",
+                &body.to_string(),
+                "agent",
+                ApiRole::Agent,
+                "acme",
+            )
+        };
+
+        // Another tenant learns nothing about the service.
+        let spec = bind_spec("web", "/var/lib/minga/secrets");
+        let (status, _) = send_request(router.clone(), update("other", spec.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send_request(router.clone(), update("acme", spec)).await;
+        assert_bind_refused(status, &body);
+        for body in [
+            serde_json::json!({"action": "deploy", "service_id": "acme.web", "image": "nginx:2"}),
+            serde_json::json!({"action": "scale", "service_id": "acme.web", "replicas": 2}),
+            serde_json::json!({"action": "stop", "service_id": "acme.web"}),
+        ] {
+            let (status, reply) = send_request(router.clone(), propose(body)).await;
+            assert_bind_refused(status, &reply);
+        }
+
+        // A proposal pending from before the rule cannot be approved.
+        let mut after = legacy.clone();
+        after.replicas = 2;
+        let now = minga_state::types::unix_now();
+        store
+            .create_change_request(minga_state::types::ChangeRequest {
+                id: "cr-pending".into(),
+                tenant_id: "acme".into(),
+                service_id: "acme.web".into(),
+                requester: "agent".into(),
+                created_at_unix: now,
+                expires_at_unix: now + 600,
+                kind: minga_state::types::ChangeKind::Scale,
+                before: legacy.clone(),
+                after,
+                status: minga_state::types::ChangeRequestStatus::Pending,
+                reviewer: None,
+                decided_at_unix: None,
+                audit: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let approve = identity_request(
+            "POST",
+            "/minga/change-requests/cr-pending/approve",
+            "",
+            "reviewer",
+            ApiRole::Deployer,
+            "acme",
+        );
+        let (status, body) = send_request(router.clone(), approve).await;
+        assert_bind_refused(status, &body);
+        let stored = store.get_service("acme.web").await.unwrap().unwrap();
+        assert_eq!(stored, legacy);
+
+        // Removing the bind is accepted, and the refused spec is not kept as
+        // the rollback target.
+        let spec = serde_json::json!({
+            "Name": "web",
+            "TaskTemplate": {"ContainerSpec": {"Image": "nginx:latest"}},
+        });
+        let (status, body) = send_request(router.clone(), update("acme", spec.to_string())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = store.get_service("acme.web").await.unwrap().unwrap();
+        assert!(stored.mounts.is_empty());
+        assert!(stored.previous.is_none());
+
+        // A rollback onto a stored refused revision is refused too.
+        let mut current = stored;
+        current.previous = Some(Box::new(legacy));
+        store.upsert_service(current).await.unwrap();
+        let rollback = serde_json::json!({"action": "rollback", "service_id": "acme.web"});
+        let (status, body) = send_request(router, propose(rollback)).await;
+        assert_bind_refused(status, &body);
+    }
+
     #[tokio::test]
     async fn change_requests_are_tenant_scoped_and_maker_checker_enforced() {
         let dir = tempfile::tempdir().unwrap();
