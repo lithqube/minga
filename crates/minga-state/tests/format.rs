@@ -847,7 +847,14 @@ async fn a_manager_added_after_an_upgrade_holds_the_same_networks() {
     assert_eq!(subnets(&store1).await, kept);
 
     let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
-    store1.add_manager(2, addr2.clone()).await.unwrap();
+    // Refused until the old log is purged; retry as an operator would.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = store1.add_manager(2, addr2.clone()).await {
+        let error = error.to_string();
+        assert!(error.contains("cannot add a manager yet"), "{error}");
+        assert!(tokio::time::Instant::now() < deadline, "{error}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     // Wait for the newcomer to apply a write made after it joined.
     store1.upsert_service(service("after.join")).await.unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -870,8 +877,12 @@ async fn the_first_start_on_a_migrated_store_leaves_no_old_entry_in_the_log() {
     let store = StateStore::open(1, &addr, &path, BTreeMap::new())
         .await
         .unwrap();
-    // Purged by the time open returns, so before a manager can be added.
-    assert!(store.last_purged_index() >= Some(last));
+    // Purged in the background, shortly after open returns.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while store.last_purged_index() < Some(last) {
+        assert!(tokio::time::Instant::now() < deadline, "never purged");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     store.shutdown().await.unwrap();
     let indices: Vec<_> = read_log_values(&log_file)
         .into_iter()

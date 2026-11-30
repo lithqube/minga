@@ -22,6 +22,15 @@ pub enum StateError {
     #[error("serialization error: {0}")]
     Serde(String),
 
+    /// No manager can be added until this leader has purged the log an older
+    /// build wrote. Retryable.
+    #[error(
+        "cannot add a manager yet: this leader's Raft log still holds entries an earlier build \
+         wrote (up to index {floor}), and a new manager that replayed them could end up with \
+         different state. Retry once this manager logs \"purged the Raft log an older build \
+         wrote\"; that happens by itself, usually within seconds of its start"
+    )]
+    LogPurgePending { floor: u64 },
     /// A manager membership operation was refused or conflicted.
     #[error("{0}")]
     Membership(String),

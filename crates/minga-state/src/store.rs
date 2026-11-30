@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::error::{ClientWriteError, Fatal, RaftError};
+use openraft::error::{ClientWriteError, RaftError};
 use openraft::{BasicNode, LogId, Raft};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
@@ -115,6 +115,10 @@ pub struct StateStore {
     tls_client: Option<std::sync::Arc<rustls::ClientConfig>>,
     /// Serializes membership changes initiated through this store.
     membership_change: tokio::sync::Mutex<()>,
+    /// The last entry an older build may have written to this log, if any.
+    replay_floor: Option<LogId<NodeId>>,
+    /// Purges the log up to `replay_floor` in the background.
+    replay_purge: Option<tokio::task::JoinHandle<()>>,
     /// This manager's `--overlay-supernet`, once set.
     overlay_supernet: std::sync::OnceLock<minga_net::Cidr>,
     /// The highest apply-rule level this build implements, shared with the RPC
@@ -142,6 +146,49 @@ fn check_network_subnet_rules(
     };
     let subnet = minga_net::Cidr::parse(raw).map_err(|error| error.to_string())?;
     minga_net::overlay::check_network_subnet(&subnet, supernet)
+}
+
+/// Snapshots and purges the log up to `floor`, so a manager added later
+/// installs the snapshot instead of replaying entries an older build wrote:
+/// this build's apply rules may refuse what that build stored (#242). Waits for
+/// as long as that takes, and returns at once when an earlier start did it.
+async fn purge_replay_floor(raft: Raft<TypeConfig>, node_id: NodeId, floor: LogId<NodeId>) {
+    let mut warn_at = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
+    let mut waited = false;
+    loop {
+        let metrics = raft.metrics().borrow().clone();
+        if metrics.purged >= Some(floor) {
+            if waited {
+                tracing::info!(node_id, "purged the Raft log an older build wrote");
+            }
+            return;
+        }
+        // openraft purges only what a snapshot holds, and a snapshot holds
+        // only what is applied.
+        let triggered = if metrics.snapshot >= Some(floor) {
+            raft.trigger().purge_log(floor.index).await
+        } else if metrics.last_applied >= Some(floor) {
+            raft.trigger().snapshot().await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = metrics.running_state.and(triggered) {
+            tracing::error!(node_id, %error, "cannot purge the Raft log an older build wrote");
+            return;
+        }
+        if tokio::time::Instant::now() >= warn_at {
+            tracing::warn!(
+                node_id,
+                floor = floor.index,
+                applied = ?metrics.last_applied.map(|l| l.index),
+                "still purging the Raft log an older build wrote; no manager can be added yet"
+            );
+            warn_at += DEFAULT_TIMEOUT;
+        }
+        waited = true;
+        // openraft logs every trigger, so do not poll tighter than this.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn command_error(message: String) -> StateError {
@@ -338,13 +385,15 @@ impl StateStore {
             }
         }
 
-        let store = Self {
+        let mut store = Self {
             raft,
             reader,
             node_id,
             rpc_server,
             tls_client: client_tls,
             membership_change: tokio::sync::Mutex::new(()),
+            replay_floor,
+            replay_purge: None,
             overlay_supernet: std::sync::OnceLock::new(),
             implemented_apply_rules,
         };
@@ -362,49 +411,10 @@ impl StateStore {
                 Err(error) => return Err(error),
             }
         }
-        // Before the caller gets the store, so before it can add a manager.
-        if let Some(floor) = replay_floor {
-            store.purge_replay_floor(floor).await?;
-        }
+        // Not awaited: a manager no leader replicates to can never finish it.
+        store.replay_purge = replay_floor
+            .map(|floor| tokio::spawn(purge_replay_floor(store.raft.clone(), node_id, floor)));
         Ok(store)
-    }
-
-    /// Snapshots and purges the log up to `floor`, so a manager added later
-    /// installs the snapshot instead of replaying entries an older build wrote:
-    /// this build's apply rules may refuse what that build stored (#242).
-    /// Returns at once when an earlier start already did it.
-    async fn purge_replay_floor(&self, floor: LogId<NodeId>) -> Result<(), StateError> {
-        let fatal = |e: Fatal<NodeId>| StateError::Fatal(e.to_string());
-        let mut warn_at = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
-        loop {
-            let metrics = self.raft.metrics().borrow().clone();
-            metrics.running_state.map_err(fatal)?;
-            if metrics.purged >= Some(floor) {
-                return Ok(());
-            }
-            // openraft purges only what a snapshot holds, and a snapshot holds
-            // only what is applied.
-            if metrics.snapshot >= Some(floor) {
-                self.raft
-                    .trigger()
-                    .purge_log(floor.index)
-                    .await
-                    .map_err(fatal)?;
-            } else if metrics.last_applied >= Some(floor) {
-                self.raft.trigger().snapshot().await.map_err(fatal)?;
-            }
-            if tokio::time::Instant::now() >= warn_at {
-                tracing::warn!(
-                    node_id = self.node_id,
-                    floor = floor.index,
-                    applied = ?metrics.last_applied.map(|l| l.index),
-                    "still purging the Raft log an older build wrote"
-                );
-                warn_at += DEFAULT_TIMEOUT;
-            }
-            // openraft logs every trigger, so do not poll tighter than this.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
     }
 
     /// This node's Raft ID.
@@ -491,6 +501,18 @@ impl StateStore {
         }
     }
 
+    /// A manager added while this log holds entries an older build wrote
+    /// could replay them, so adding one waits for the purge (#242).
+    fn require_purged_log(&self) -> Result<(), StateError> {
+        let purged = self.raft.metrics().borrow().purged;
+        match self.replay_floor {
+            Some(floor) if purged < Some(floor) => {
+                Err(StateError::LogPurgePending { floor: floor.index })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Adds a manager as a learner, waits for it to catch up, then promotes it.
     pub async fn add_manager(&self, id: NodeId, raft_addr: String) -> Result<(), StateError> {
         let _guard = self.membership_change.lock().await;
@@ -520,6 +542,11 @@ impl StateStore {
                 "manager {id} already has a different Raft address"
             )));
         }
+
+        // Covers a new learner, a retry and the promotion below: openraft
+        // changes membership only while this node leads, and a purge is never
+        // undone.
+        self.require_purged_log()?;
 
         // Re-adding a learner that a timed-out call left behind keeps the
         // same members but commits a new membership entry; wait until the
@@ -673,6 +700,11 @@ impl StateStore {
 
     /// Shuts down the Raft instance and the RPC server.
     pub async fn shutdown(self) -> Result<(), StateError> {
+        if let Some(purge) = self.replay_purge {
+            purge.abort();
+            // Cancelled or already done; either way it has let go of Raft.
+            let _ = purge.await;
+        }
         self.rpc_server.abort();
         self.raft
             .shutdown()
@@ -1556,6 +1588,106 @@ mod tests {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "never promoted: {error}"
+            );
+        }
+        assert_eq!(voters(&store1).await, BTreeSet::from([1, 2]));
+
+        store1.shutdown().await.unwrap();
+        store2.shutdown().await.unwrap();
+    }
+
+    /// Records a replay floor `ahead` entries past the log's end, so the purge
+    /// stays pending until that many more entries are applied.
+    fn put_replay_floor_ahead(dir: &std::path::Path, ahead: u64) -> u64 {
+        use redb::{ReadableTable, TableDefinition};
+        // A stopped store's tasks drop the file a moment after `shutdown`.
+        let db = loop {
+            match redb::Database::create(dir.join("raft_log.redb")) {
+                Ok(db) => break db,
+                Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        let tx = db.begin_write().unwrap();
+        let index = {
+            let logs = tx
+                .open_table(TableDefinition::<u64, &[u8]>::new("raft_logs"))
+                .unwrap();
+            let (_, last) = logs.last().unwrap().unwrap();
+            let last: openraft::Entry<crate::TypeConfig> =
+                crate::codec::decode(last.value()).unwrap();
+            let mut floor = last.log_id;
+            floor.index += ahead;
+            tx.open_table(TableDefinition::<&str, &[u8]>::new("raft_meta"))
+                .unwrap()
+                .insert(
+                    "replay_floor",
+                    crate::codec::encode(&Some(floor)).unwrap().as_slice(),
+                )
+                .unwrap();
+            floor.index
+        };
+        tx.commit().unwrap();
+        index
+    }
+
+    #[tokio::test]
+    async fn no_manager_is_added_until_the_old_log_is_purged() {
+        let free = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let (addr1, addr2, addr3) = (free(), free(), free());
+        let (dir1, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let open1 = || StateStore::open(1, &addr1, dir1.path(), BTreeMap::new());
+        let store1 = open1().await.unwrap();
+        // Leaves 2 behind as a learner: nothing listens there yet.
+        store1.add_manager(2, addr2.clone()).await.unwrap_err();
+        store1.shutdown().await.unwrap();
+        let floor = put_replay_floor_ahead(dir1.path(), 20);
+
+        let store1 = tokio::time::timeout(std::time::Duration::from_secs(20), open1())
+            .await
+            .expect("open waited for the purge")
+            .unwrap();
+        for (id, addr, what) in [(2, &addr2, "existing learner"), (3, &addr3, "new")] {
+            let error = store1
+                .add_manager(id, addr.clone())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot add a manager yet"),
+                "{what}: {error}"
+            );
+            assert!(error.contains(&format!("index {floor}")), "{what}: {error}");
+        }
+        let members = store1.raft_diagnostics().await.members;
+        assert_eq!(
+            members.iter().map(|m| (m.id, m.voter)).collect::<Vec<_>>(),
+            vec![(1, true), (2, false)]
+        );
+
+        for i in 0..20 {
+            store1
+                .remove_volume(format!("none-{i}"), "default")
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while store1.last_purged_index() < Some(floor) {
+            assert!(tokio::time::Instant::now() < deadline, "never purged");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let store2 = StateStore::open_join(2, &addr2, dir2.path()).await.unwrap();
+        while let Err(error) = store1.add_manager(2, addr2.clone()).await {
+            let error = error.to_string();
+            assert!(error.contains("still catching up"), "{error}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never added: {error}"
             );
         }
         assert_eq!(voters(&store1).await, BTreeSet::from([1, 2]));

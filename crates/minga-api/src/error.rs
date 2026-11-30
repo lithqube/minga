@@ -27,7 +27,8 @@ pub enum ApiError {
     #[error("{0}")]
     Internal(String),
 
-    /// A feature this manager was not configured for (not a server fault).
+    /// A feature this manager was not configured for, or a request to retry
+    /// later (not a server fault).
     #[error("{0}")]
     Unavailable(String),
 
@@ -69,6 +70,7 @@ impl From<minga_state::StateError> for ApiError {
             | E::Membership(_)
             | E::ApplyRules(_)
             | E::NotLeader(_) => ApiError::Conflict(e.to_string()),
+            E::LogPurgePending { .. } => ApiError::Unavailable(e.to_string()),
             E::NotFound(_) => ApiError::NotFound(e.to_string()),
             E::InvalidTenant(_) | E::BadSnapshot(_) => ApiError::BadRequest(e.to_string()),
             E::QuotaExceeded(_) => ApiError::QuotaExceeded(e.to_string()),
@@ -181,6 +183,14 @@ mod tests {
         let api_err: ApiError = state_err.into();
         assert!(matches!(api_err, ApiError::State(_)));
     }
+    #[test]
+    fn a_pending_log_purge_asks_the_caller_to_retry() {
+        let error: ApiError = minga_state::StateError::LogPurgePending { floor: 14 }.into();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.to_string().starts_with("cannot add a manager yet"));
+        assert!(error.to_string().contains("index 14"));
+    }
+
     #[test]
     fn quota_errors_map_to_rate_limit_or_storage_status() {
         let resource_quota: ApiError =

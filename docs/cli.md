@@ -64,7 +64,10 @@ With the manager API token configured, add a running joiner with
 The API promotes it only after it has replicated the log, waiting up to
 60 seconds. If it has not caught up by then, the call fails with
 `still catching up`, the joiner stays a learner and the voter set is
-unchanged; send the same call again to keep waiting. Remove it with
+unchanged; send the same call again to keep waiting. For a few seconds after
+the first start on a build that has to purge an older Raft log
+([#242](https://github.com/lithqube/minga/issues/242)), the call answers 503
+`cannot add a manager yet`; send it again. Remove a manager with
 `DELETE /minga/managers/ID`; the last manager cannot be removed.
 
 **Raft flags (managers only)**
