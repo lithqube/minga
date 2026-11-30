@@ -902,17 +902,24 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
         })
     };
 
+    // `<tenant>.` off a qualified ID. The `default` tenant's IDs are bare.
+    let name = (svc.tenant_id != DEFAULT_TENANT_ID)
+        .then(|| svc.id.strip_prefix(&svc.tenant_id)?.strip_prefix('.'))
+        .flatten()
+        .unwrap_or(&svc.id);
+
     models::Service {
         ID: svc.id.clone(),
         Version: models::Version { Index: Some(1) },
         CreatedAt: Some(Utc::now()),
         UpdatedAt: Some(Utc::now()),
         Spec: models::ServiceSpec {
-            // Docker's `Name` is the unique service identifier. Minga's
-            // `svc.name` is the bare Compose name and collides across
-            // stacks; the state ID (`stack.service`) is the unique one —
-            // and posting this spec back re-derives the same service.
-            Name: Some(svc.id.clone()),
+            // Docker's `Name` is unique to the caller, and `docker stack
+            // deploy` finds existing services by it. Minga's `svc.name` can
+            // be the bare Compose name, which collides across stacks, so
+            // report the ID as the tenant would post it: posting this spec
+            // back re-derives the same service.
+            Name: Some(name.to_owned()),
             Labels: labels,
             TaskTemplate: models::TaskTemplate {
                 ContainerSpec: Some(container_spec),
