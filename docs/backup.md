@@ -34,7 +34,7 @@ separate operational log.
 | Secret **values** | `--secret-store` on each node (default `/var/lib/minga/secrets`) | Copy the directory with permissions kept, e.g. `sudo tar -C /var/lib/minga -cpf secrets.tar secrets`. Same sensitivity as the export file, more so. |
 | Named volume **data** | `<data-dir>/volumes` on the node that runs the container (default `/var/lib/minga/volumes`) | Stop the workload or snapshot the filesystem, then `tar` the directory. Databases need their own dump or a quiesced copy. |
 | TLS material | Files you passed to `--raft-tls-ca/-cert/-key`, and `MINGA_NATS_TLS_*` | Copy the files. The CA key from `minga tls init-ca` is the one to keep offline. |
-| NATS/JetStream data | `<data-dir>/nats` on the manager (or your external NATS cluster) | Not needed to restore desired state. Heartbeats and task status rebuild themselves; command and event history and queued commands are lost if you skip it. |
+| NATS/JetStream data | `<data-dir>/nats` on the manager (or your external NATS cluster) | Not needed to restore desired state into a new cluster. Heartbeats and task status rebuild themselves; command and event history and queued commands are lost if you skip it. It **is** part of the [rollback copy](#cold-copy-the-alternative) taken before an upgrade. |
 | Task logs | `<data-dir>/logs` | Copy if you need the history. |
 | The API token, `/etc/minga/minga.env`, systemd units | Your host config | Back up with the rest of your host configuration. |
 | Pending and completed agent change requests | Raft state (`raft_log.redb`, `state.redb`) | Cold-copy the full data directory. Portable export/import does not preserve proposals or their decision history. |
@@ -106,3 +106,11 @@ The manager's `--data-dir` holds Raft state (`raft_log.redb` and `state.redb`), 
 3. To restore, put the directory back on a host with the same node ID and bind address, then start the manager.
 
 A cold copy restores nodes, tasks, Raft membership and agent change-request history exactly, but only for a `minga` build that reads its data format: a newer format is refused, and formats v2 through v12 are migrated to v13 on open. Do not copy the files of a running process: redb files copied mid-write may be unusable. Use `minga state export` for a desired-state backup without downtime, and the cold copy when you need an exact image or are moving a whole cluster.
+
+**Before an upgrade, this copy is your rollback copy, and the JetStream store is part of it.** Take it from every node with all of them stopped, and check that it holds `<data-dir>/nats` on each manager that runs the bundled sidecar:
+
+```bash
+sudo tar -cpf /root/minga-1.2.0-data.tar /var/lib/minga
+```
+
+A newer build changes the streams in that store, and an older one does not change them back. An external NATS cluster is not in the data directory; for 1.3.0 to 1.2.0, [rolling back](release-1.3.0.md#rolling-back-to-120) gives the commands that restore its streams.
