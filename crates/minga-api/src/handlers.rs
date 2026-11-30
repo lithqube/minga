@@ -678,6 +678,7 @@ pub async fn create_change_request(
         }
         ChangeProposal::Stop { .. } => after.replicas = 0,
     }
+    check_tenant_binds(&app, tenant_id, &after)?;
     let created_at_unix = unix_now();
     let request = ChangeRequest {
         id: new_change_request_id(),
@@ -780,6 +781,7 @@ async fn decide_change_request(
         && request.status == ChangeRequestStatus::Pending
         && unix_now() < request.expires_at_unix
     {
+        check_tenant_binds(app, tenant_id, &request.after)?;
         check_service_secrets(app, tenant_id, &request.after).await?;
         ensure_placeable(app, &request.after, Some(&request.service_id)).await?;
     }
@@ -1264,6 +1266,7 @@ pub async fn import_state(
             current
                 .check_agent_egress()
                 .map_err(|e| bad_request(format!("service '{}': {e}", service.id)))?;
+            check_tenant_binds(&app, tenant_id, current)?;
             if let Some(policy) = &current.egress {
                 crate::translate::check_egress_policy(policy).map_err(|e| {
                     bad_request(format!(
@@ -2092,6 +2095,17 @@ pub async fn list_services(
     Ok(Json(result))
 }
 
+/// Every API write that carries a service passes the bind rule (ADR 0008 §8).
+fn check_tenant_binds(
+    app: &AppState,
+    tenant_id: &str,
+    service: &minga_state::types::Service,
+) -> ApiResult<()> {
+    app.store
+        .check_tenant_binds(tenant_id, service)
+        .map_err(|e| bad_request(format!("service '{}': {e}", service.name)))
+}
+
 /// `POST /v{version}/services/create` — create a service.
 pub async fn create_service(
     State(app): State<Arc<AppState>>,
@@ -2102,6 +2116,7 @@ pub async fn create_service(
     let mut svc = translate::service_spec_to_state(&spec).map_err(ApiError::BadRequest)?;
     svc.tenant_id = tenant_id.to_owned();
     Tenant::validate_object_name(tenant_id, &svc.name).map_err(bad_request)?;
+    check_tenant_binds(&app, tenant_id, &svc)?;
     if find_service(&app, tenant_id, &svc.name).await?.is_some() {
         return Err(conflict("service ID already exists"));
     }
@@ -2235,6 +2250,7 @@ pub async fn update_service(
     }
     svc.check_agent_egress()
         .map_err(|e| bad_request(format!("service '{id}': {e}")))?;
+    check_tenant_binds(&app, tenant_id, &svc)?;
     resolve_service_references(&app, tenant_id, &mut svc).await?;
     svc.id = existing.id.clone();
     svc.name = existing.name.clone();
@@ -2254,11 +2270,10 @@ pub async fn update_service(
         }))
     };
     // A spec this update would refuse cannot become its rollback target.
-    if svc
-        .previous
-        .as_deref()
-        .is_some_and(|previous| previous.check_agent_egress().is_err())
-    {
+    if svc.previous.as_deref().is_some_and(|previous| {
+        previous.check_agent_egress().is_err()
+            || check_tenant_binds(&app, tenant_id, previous).is_err()
+    }) {
         svc.previous = None;
     }
 
@@ -2878,6 +2893,60 @@ mod tests {
 
     fn version_path(id: &str) -> Path<(String, String)> {
         Path(("v1.41".to_string(), id.to_string()))
+    }
+
+    // Only the default tenant reaches this route today (#251), so the handler
+    // is called directly.
+    #[tokio::test]
+    async fn a_state_import_carrying_a_refused_bind_writes_nothing() {
+        let (app, _dir) = app_with_node(1.0).await;
+        add_tenant(&app, "acme").await;
+        let service = serde_json::json!({
+            "Name": "web",
+            "TaskTemplate": {"ContainerSpec": {"Image": "nginx:latest"}},
+        });
+        let mut service =
+            translate::service_spec_to_state(&serde_json::from_value(service).unwrap()).unwrap();
+        service.id = "acme.web".into();
+        service.tenant_id = "acme".into();
+        let mut refused = service.clone();
+        refused.mounts = vec![minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Bind,
+            source: "/var/lib/minga/secrets".into(),
+            target: "/s".into(),
+            read_only: true,
+        }];
+        let mut with_previous = service.clone();
+        with_previous.previous = Some(Box::new(refused.clone()));
+        // A rollback revision cannot name `default` to escape the rule.
+        let mut forged = with_previous.clone();
+        forged.previous.as_mut().unwrap().tenant_id = "default".into();
+        let import = |service: &minga_state::types::Service| {
+            import_state(
+                State(app.clone()),
+                caller_in("acme"),
+                Query(ImportQuery { overwrite: false }),
+                body(serde_json::json!({
+                    "format_version": minga_state::codec::FORMAT_VERSION,
+                    "exported_at_unix": 1,
+                    "tenants": [],
+                    "services": [service],
+                    "networks": [],
+                    "volumes": [],
+                    "secrets": [],
+                    "configs": [],
+                })),
+            )
+        };
+        for carried in [&refused, &with_previous, &forged] {
+            let error = import(carried).await.unwrap_err();
+            assert!(
+                matches!(&error, ApiError::BadRequest(m) if m.contains("`/var/lib/minga/secrets` is refused")),
+                "{error:?}"
+            );
+        }
+        assert!(app.store.list_services().await.unwrap().is_empty());
+        assert!(import(&service).await.is_ok());
     }
 
     #[tokio::test]

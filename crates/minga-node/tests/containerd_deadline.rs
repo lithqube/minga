@@ -9,7 +9,7 @@ use std::time::Duration;
 use minga_node::containerd::client::{ClientError, ContainerdClient, TRANSFER_TIMEOUT};
 use minga_node::containerd::credentials::Credential;
 use minga_node::containerd::image::BlobDescriptor;
-use minga_node::{ContainerdRuntime, Runtime};
+use minga_node::{BindPolicy, ContainerdRuntime, Runtime};
 use minga_state::types::TaskSpec;
 use tokio::time::{timeout, Instant};
 
@@ -99,6 +99,30 @@ async fn a_hung_call_does_not_hold_up_another_tasks_call() {
         .expect("the second call waited for the first");
     assert!(killed.is_err());
     assert_eq!(state, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_bind_stops_a_start_before_any_containerd_call() {
+    let (_dir, client) = silent_daemon().await;
+    let runtime =
+        ContainerdRuntime::with_client(client).with_bind_policy(BindPolicy::new("acme", None));
+    let spec = TaskSpec {
+        image: "registry.invalid/app:1".into(),
+        mounts: vec![minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Bind,
+            source: "/etc".into(),
+            target: "/s".into(),
+            read_only: true,
+        }],
+        ..Default::default()
+    };
+    assert!(runtime.check_mounts(&spec).is_err());
+    // The daemon never answers, so any call to it would time out instead.
+    let error = runtime.start(&"t".to_string(), &spec).await.unwrap_err();
+    assert!(
+        error.to_string().contains("bind mount source `/etc`"),
+        "{error}"
+    );
 }
 
 #[derive(Clone, Default)]

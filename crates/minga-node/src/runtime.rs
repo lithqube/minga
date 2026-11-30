@@ -9,10 +9,12 @@
 //! in memory. A containerd-backed implementation comes in a later phase.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use minga_state::types::{TaskId, TaskSpec};
+use minga_state::types::{MountKind, TaskId, TaskSpec, DEFAULT_TENANT_ID};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -25,6 +27,101 @@ pub enum RuntimeError {
     Stop(String),
     #[error("runtime error: {0}")]
     Other(String),
+}
+
+/// The node's half of the bind rule (ADR 0008 §8). A node only gets tasks of
+/// its own tenant, so one policy covers every start. The default policy is the
+/// `default` tenant's, which is not restricted.
+#[derive(Debug, Clone)]
+pub struct BindPolicy {
+    tenant_id: String,
+    root: Option<PathBuf>,
+}
+
+impl Default for BindPolicy {
+    fn default() -> Self {
+        Self::new(DEFAULT_TENANT_ID, None)
+    }
+}
+
+impl BindPolicy {
+    /// `root` is the node's `--tenant-bind-root`.
+    pub fn new(tenant_id: impl Into<String>, root: Option<PathBuf>) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            root,
+        }
+    }
+
+    /// The path to mount for a bind `source`. For a tenant other than
+    /// `default` it must resolve, after symlinks, to a direct child of
+    /// `<root>/<tenant>/`, and the resolved path is returned. Creates nothing.
+    ///
+    /// Direct children only: no container ever mounts the tenant directory, so
+    /// none can swap a component of the returned path for a symlink before the
+    /// runtime mounts it. A deeper path could be swapped by a container that
+    /// holds one of its parents.
+    pub fn resolve(&self, source: &str) -> Result<String, RuntimeError> {
+        if self.tenant_id == DEFAULT_TENANT_ID {
+            return Ok(source.to_owned());
+        }
+        let refused = |why: String| {
+            RuntimeError::Start(format!("bind mount source `{source}` is refused: {why}"))
+        };
+        let Some(root) = &self.root else {
+            return Err(refused(format!(
+                "this node has no --tenant-bind-root, so tenant `{}` has no bind mounts",
+                self.tenant_id
+            )));
+        };
+        // One message for every other cause: where a symlink leads, or whether
+        // it exists, is not the tenant's to learn.
+        self.direct_child(root, Path::new(source)).ok_or_else(|| {
+            refused(format!(
+                "it does not resolve to a direct child of `{}` on this node",
+                root.join(&self.tenant_id).display()
+            ))
+        })
+    }
+
+    fn direct_child(&self, root: &Path, source: &Path) -> Option<String> {
+        if !source.is_absolute() {
+            return None;
+        }
+        // The tenant directory itself is not resolved: a symlinked one points
+        // elsewhere and matches nothing.
+        let dir = root.canonicalize().ok()?.join(&self.tenant_id);
+        let resolved = match source.canonicalize() {
+            Ok(resolved) => resolved,
+            // A missing source is created at start, as for any bind.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let path = source
+                    .parent()?
+                    .canonicalize()
+                    .ok()?
+                    .join(source.file_name()?);
+                // A dangling symlink is "not found" too, and creating through
+                // it would leave the directory.
+                match path.symlink_metadata() {
+                    Err(error) if error.kind() == ErrorKind::NotFound => path,
+                    _ => return None,
+                }
+            }
+            Err(_) => return None,
+        };
+        if resolved.parent() != Some(dir.as_path()) {
+            return None;
+        }
+        resolved.into_os_string().into_string().ok()
+    }
+
+    /// Whether every bind mount of `spec` passes [`Self::resolve`].
+    pub fn check(&self, spec: &TaskSpec) -> Result<(), RuntimeError> {
+        spec.mounts
+            .iter()
+            .filter(|mount| mount.kind == MountKind::Bind)
+            .try_for_each(|mount| self.resolve(&mount.source).map(drop))
+    }
 }
 
 /// Status of a running (or stopped) container.
@@ -105,6 +202,12 @@ pub trait Runtime: Send + Sync {
         Ok(self.list().await)
     }
 
+    /// Whether this node may mount `spec`'s bind sources, without side
+    /// effects. The supervisor does not adopt a container that fails it.
+    fn check_mounts(&self, _spec: &TaskSpec) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     /// Establish runtime safeguards before startup cleanup or task recovery.
     async fn prepare_startup(&self) -> Result<(), RuntimeError> {
         Ok(())
@@ -158,6 +261,7 @@ pub trait Runtime: Send + Sync {
 /// marks it as running. `stop()` marks it as stopped and removes it.
 #[derive(Debug, Default)]
 pub struct MockRuntime {
+    bind_policy: BindPolicy,
     containers: Mutex<HashMap<String, MockContainer>>,
     counter: Mutex<u64>,
     /// If true, `start()` returns an error (to test failure handling).
@@ -188,6 +292,12 @@ struct MockContainer {
 impl MockRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Refuses the bind mounts `policy` refuses, as a real runtime does.
+    pub fn with_bind_policy(mut self, policy: BindPolicy) -> Self {
+        self.bind_policy = policy;
+        self
     }
 
     /// Returns the number of currently tracked containers.
@@ -232,6 +342,7 @@ impl Runtime for MockRuntime {
         if *self.fail_starts.lock().unwrap() {
             return Err(RuntimeError::Start("mock runtime: starts disabled".into()));
         }
+        self.check_mounts(spec)?;
 
         let mut counter = self.counter.lock().unwrap();
         *counter += 1;
@@ -272,6 +383,10 @@ impl Runtime for MockRuntime {
 
     async fn list(&self) -> Vec<ContainerInfo> {
         self.try_list().await.unwrap_or_default()
+    }
+
+    fn check_mounts(&self, spec: &TaskSpec) -> Result<(), RuntimeError> {
+        self.bind_policy.check(spec)
     }
 
     async fn try_list(&self) -> Result<Vec<ContainerInfo>, RuntimeError> {
@@ -397,6 +512,117 @@ pub fn shared_runtime<R: Runtime + 'static>(runtime: R) -> Arc<dyn Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `root/{acme/{data,file,app/data},other/data}` and `outside/secrets`,
+    /// with symlinks in acme's directory that stay in it or leave it.
+    #[cfg(unix)]
+    fn bind_tree() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for sub in [
+            "root/acme/data",
+            "root/acme/app/data",
+            "root/other/data",
+            "outside/secrets",
+        ] {
+            std::fs::create_dir_all(base.join(sub)).unwrap();
+        }
+        std::fs::write(base.join("root/acme/file"), b"x").unwrap();
+        for (link, target) in [
+            ("root/acme/alias", "root/acme/data"),
+            ("root/acme/escape", "outside/secrets"),
+            ("root/acme/neighbour", "root/other/data"),
+            ("root/acme/deeper", "root/acme/app/data"),
+            ("root/acme/up", "root/acme"),
+            ("root/acme/dangling", "outside/missing"),
+            ("root/linked", "outside"),
+            ("rootlink", "root"),
+        ] {
+            symlink(base.join(target), base.join(link)).unwrap();
+        }
+        (dir, base)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tenant_node_mounts_only_direct_children_after_symlinks() {
+        let (_dir, base) = bind_tree();
+        let at = |sub: &str| base.join(sub).display().to_string();
+        // The root may itself be reached through a symlink.
+        for root in ["root", "rootlink"] {
+            let policy = BindPolicy::new("acme", Some(base.join(root)));
+            for (source, mounted) in [
+                ("data", "root/acme/data"),
+                ("file", "root/acme/file"),
+                ("alias", "root/acme/data"),
+                ("new", "root/acme/new"),
+            ] {
+                let source = at(&format!("{root}/acme/{source}"));
+                assert_eq!(policy.resolve(&source).unwrap(), at(mounted), "{source}");
+            }
+            for source in [
+                "/".to_string(),
+                "relative/path".to_string(),
+                at(root),
+                at(&format!("{root}/acme")),
+                at(&format!("{root}/acme/app/data")),
+                at(&format!("{root}/acme/app/new")),
+                at(&format!("{root}/other/data")),
+                at(&format!("{root}/acme/escape")),
+                at(&format!("{root}/acme/neighbour")),
+                at(&format!("{root}/acme/deeper")),
+                at(&format!("{root}/acme/up")),
+                at(&format!("{root}/acme/up/new/x")),
+                at(&format!("{root}/acme/dangling")),
+                at(&format!("{root}/acme/data/..")),
+                at("outside/secrets"),
+                at("outside/missing"),
+            ] {
+                let error = policy.resolve(&source).unwrap_err().to_string();
+                assert!(error.contains(&format!("`{source}`")), "{error}");
+                // Where a symlink leads is not the tenant's to learn.
+                assert!(
+                    source.contains("outside") || !error.contains("outside"),
+                    "{error}"
+                );
+            }
+        }
+        // Checking creates nothing.
+        assert!(!base.join("root/acme/new").exists());
+        assert!(!base.join("outside/missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tenant_node_refuses_every_bind_without_a_usable_directory() {
+        let (_dir, base) = bind_tree();
+        let source = base.join("root/acme/data").display().to_string();
+        let error = BindPolicy::new("acme", None).resolve(&source).unwrap_err();
+        assert!(error.to_string().contains("--tenant-bind-root"), "{error}");
+        for (tenant, root, source) in [
+            ("acme", "missing-root", "root/acme/data"),
+            ("nobody", "root", "root/nobody/data"),
+            // A symlinked tenant directory is refused, not followed.
+            ("linked", "root", "root/linked/secrets"),
+        ] {
+            let policy = BindPolicy::new(tenant, Some(base.join(root)));
+            let source = base.join(source).display().to_string();
+            assert!(policy.resolve(&source).is_err(), "{tenant} {source}");
+        }
+    }
+
+    #[test]
+    fn the_default_tenant_node_passes_bind_sources_through() {
+        for policy in [
+            BindPolicy::default(),
+            BindPolicy::new("default", Some("/srv/binds".into())),
+        ] {
+            for source in ["/", "/var/lib/minga/secrets", "/does/not/exist"] {
+                assert_eq!(policy.resolve(source).unwrap(), source);
+            }
+        }
+    }
 
     fn spec(image: &str) -> TaskSpec {
         TaskSpec {

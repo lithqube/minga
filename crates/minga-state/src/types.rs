@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -592,6 +593,43 @@ impl Service {
             return Err(AGENT_EGRESS_UNSUPPORTED);
         }
         Ok(())
+    }
+
+    /// The manager's half of the bind rule (ADR 0008 §8): a tenant other than
+    /// `default` may only write `<root>/<tenant>/<name>` as a bind source, and
+    /// nothing without a `root`. This judges the path text; only the node sees
+    /// the files, so it resolves symlinks.
+    ///
+    /// `tenant_id` is the tenant writing the spec, which an imported rollback
+    /// revision need not name.
+    pub fn check_bind_sources(&self, tenant_id: &str, root: Option<&Path>) -> Result<(), String> {
+        if tenant_id == DEFAULT_TENANT_ID {
+            return Ok(());
+        }
+        let allowed = root.map(|root| root.join(tenant_id));
+        let refused = self.mounts.iter().find(|mount| {
+            let path = Path::new(&mount.source);
+            mount.kind == MountKind::Bind
+                && !allowed
+                    .as_deref()
+                    .is_some_and(|dir| path.file_name().is_some() && path.parent() == Some(dir))
+        });
+        let Some(mount) = refused else {
+            return Ok(());
+        };
+        let why = match &allowed {
+            Some(dir) => format!(
+                "tenant `{tenant_id}` may bind only a direct child of `{}`",
+                dir.display()
+            ),
+            None => format!(
+                "tenant `{tenant_id}` has no bind mounts unless the operator sets --tenant-bind-root"
+            ),
+        };
+        Err(format!(
+            "bind mount source `{}` is refused: {why}",
+            mount.source
+        ))
     }
 }
 
