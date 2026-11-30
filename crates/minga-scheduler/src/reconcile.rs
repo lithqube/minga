@@ -17,7 +17,7 @@ use minga_state::types::{
     UpdateOrder,
 };
 
-use crate::placement::{is_eligible, place_service, slot_of};
+use crate::placement::{is_eligible, place_around, slot_of, Claimed};
 
 /// An action the reconcile loop should take to converge the cluster.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,9 +82,13 @@ pub fn plan(
 
     let service_ids: HashSet<&str> = services.iter().map(|s| s.id.as_str()).collect();
 
+    // Every service is placed against the same stored tasks, so the addresses
+    // this pass hands out are carried from one service to the next.
+    let mut claimed = Claimed::new();
+
     // --- per-service: create missing, remove stale ----------------------------
     for service in services {
-        let mut desired = place_service(service, nodes, tasks, networks, now_unix);
+        let mut desired = place_around(service, nodes, tasks, networks, &claimed);
         let existing = existing_by_service
             .get(service.id.as_str())
             .map(|v| v.as_slice())
@@ -164,6 +168,7 @@ pub fn plan(
             n => (n as usize).saturating_sub(busy),
         };
 
+        let first_new = actions.len();
         for task in &desired {
             let old = outgoing
                 .get(slot_of(&task.id))
@@ -203,6 +208,22 @@ pub fn plan(
             }
         }
 
+        // Only tasks written in this pass claim an address: a replacement held
+        // back by the update budget takes none from a later service.
+        for action in &actions[first_new..] {
+            let ReconcileAction::CreateTask(task) = action else {
+                continue;
+            };
+            for (network, ip) in &task.spec.ips {
+                if let Ok(ip) = ip.parse() {
+                    claimed
+                        .entry(network.clone())
+                        .or_default()
+                        .push((task.id.clone(), ip));
+                }
+            }
+        }
+
         let settled = desired.iter().all(|t| {
             current(t).is_some_and(|task| {
                 task.state == TaskState::Running
@@ -231,6 +252,7 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement::place_service;
     use minga_state::types::{
         NodeStatus, PortMapping, ResourceSpec, ServiceMode, TaskSpec, UpdatePolicy,
     };
@@ -577,29 +599,116 @@ mod tests {
         assert_ne!(moved.spec.ips["default"], "10.100.1.1");
     }
 
+    fn on_address(mut task: Task, host: u8) -> Task {
+        let ip = format!("10.100.1.{host}");
+        task.spec.ips.insert("default".into(), ip);
+        task
+    }
+
+    /// The slot and `default` address of every task the actions write.
+    fn created(actions: &[ReconcileAction]) -> Vec<(&str, Option<&str>)> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                ReconcileAction::CreateTask(t) => Some((
+                    slot_of(&t.id),
+                    t.spec.ips.get("default").map(String::as_str),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_retained_gateway_task_leaves_the_last_address_to_a_new_replica() {
         // A /29 has five task addresses: other tasks hold four of them.
         let networks = [network("10.100.1.0/29")];
-        let on_address = |mut task: Task, host: u8| {
-            let ip = format!("10.100.1.{host}");
-            task.spec.ips.insert("default".into(), ip);
-            task
-        };
         let mut tasks: Vec<Task> = (2..=5)
             .map(|host| on_address(task(&format!("other.{host}"), "other", 1), host))
             .collect();
         tasks.push(on_address(task("web.1", "web", 1), 1));
 
         let actions = plan(&[svc("web", 2)], &tasks, &[node(1)], &networks, 0);
-        let created: Vec<_> = actions
-            .iter()
-            .filter_map(|action| match action {
-                ReconcileAction::CreateTask(t) => Some((slot_of(&t.id), t.spec.ips.get("default"))),
-                _ => None,
-            })
+        assert_eq!(created(&actions), [("web.2", Some("10.100.1.6"))]);
+    }
+
+    #[test]
+    fn services_gaining_tasks_in_one_pass_get_distinct_addresses() {
+        // Five tasks on the five task addresses of a /29.
+        let networks = [network("10.100.1.0/29")];
+        let nodes = [node(1), node(2), node(3)];
+        let mut agent = svc("agent", 0);
+        agent.mode = ServiceMode::Global;
+
+        let actions = plan(&[agent, svc("web", 2)], &[], &nodes, &networks, 0);
+        let addresses: Vec<_> = created(&actions).iter().map(|(_, ip)| *ip).collect();
+        let distinct: std::collections::HashSet<_> = addresses.iter().flatten().collect();
+        assert_eq!((addresses.len(), distinct.len()), (5, 5), "{addresses:?}");
+    }
+
+    #[test]
+    fn a_later_service_gets_no_address_once_the_pass_used_the_last_one() {
+        let networks = [network("10.100.1.0/29")];
+        let tasks: Vec<Task> = (2..=5)
+            .map(|host| on_address(task(&format!("other.{host}"), "other", 1), host))
             .collect();
-        assert_eq!(created, [("web.2", Some(&"10.100.1.6".to_string()))]);
+        let services = [svc("api", 1), svc("web", 1)];
+
+        let actions = plan(&services, &tasks, &[node(1)], &networks, 0);
+        assert_eq!(
+            created(&actions),
+            [("api.1", Some("10.100.1.6")), ("web.1", None)]
+        );
+    }
+
+    #[test]
+    fn a_task_that_keeps_its_node_or_moves_keeps_its_address() {
+        // Two free addresses: `api` is planned first and must take neither
+        // of the stored ones.
+        let networks = [network("10.100.1.0/29")];
+        let kept = on_address(task("web.1", "web", 1), 2);
+        let moved = on_address(task("web.2", "web", 9), 3);
+        let tasks = [kept, moved];
+        let services = [svc("api", 3), svc("web", 2)];
+
+        let actions = plan(&services, &tasks, &[node(1)], &networks, 0);
+        let written = created(&actions);
+        // `web.1` is not written, so its record stays as stored.
+        assert_eq!(written.last(), Some(&("web.2", Some("10.100.1.3"))));
+        let mut new: Vec<_> = written[..written.len() - 1]
+            .iter()
+            .map(|(_, ip)| *ip)
+            .collect();
+        new.sort();
+        assert_eq!(
+            new,
+            [Some("10.100.1.4"), Some("10.100.1.5"), Some("10.100.1.6")]
+        );
+    }
+
+    #[test]
+    fn a_replacement_not_created_yet_reserves_no_address() {
+        // `web` replaces one task per pass: two old and one held address
+        // leave two, one for the replacement and one for `zed`.
+        let networks = [network("10.100.1.0/29")];
+        let old = svc("web", 2);
+        let mut tasks = place_service(&old, &[node(1)], &[], &networks, 0);
+        tasks.iter_mut().for_each(|t| t.state = TaskState::Running);
+        let taken: Vec<&String> = tasks.iter().map(|t| &t.spec.ips["default"]).collect();
+        let free: Vec<u8> = (2..=6)
+            .filter(|host| !taken.contains(&&format!("10.100.1.{host}")))
+            .collect();
+        tasks.push(on_address(task("other.1", "other", 1), free[0]));
+        let services = [updated(UpdateOrder::StartFirst, 1, 2), svc("zed", 1)];
+
+        let actions = plan(&services, &tasks, &[node(1)], &networks, 0);
+        let written = created(&actions);
+        assert_eq!(
+            written.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            ["web.1", "zed.1"]
+        );
+        assert!(written.iter().all(|(_, ip)| ip.is_some()), "{written:?}");
+        assert_ne!(written[0].1, written[1].1);
     }
 
     #[test]
