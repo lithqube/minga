@@ -1,0 +1,40 @@
+   Compiling rand_core v0.6.4
+   Compiling signal-hook-registry v1.4.8
+   Compiling parking_lot v0.12.5
+   Compiling tempfile v3.27.0
+   Compiling serde_derive v1.0.229
+   Compiling tokio-macros v2.7.2
+   Compiling thiserror-impl v2.0.21
+   Compiling ppv-lite86 v0.2.21
+   Compiling tokio v1.53.2
+   Compiling rand_chacha v0.3.1
+   Compiling rand v0.8.8
+   Compiling zeroize_derive v1.5.0
+   Compiling tracing-attributes v0.1.31
+   Compiling zeroize v1.9.1
+   Compiling tracing v0.1.44
+   Compiling x25519-dalek v2.0.1
+   Compiling minga-net v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-262-qa/crates/minga-net)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.12s
+     Running unittests src/lib.rs (target/debug/deps/minga_net-0f286c05e592ca3a)
+
+running 16 tests
+test dns_server::tests::encode_decode_round_trip ... ok
+test dns_server::tests::non_minga_without_upstream_refused ... ok
+test dns_server::tests::non_a_minga_query_returns_noerror_empty ... ok
+test dns_server::tests::a_query_known_name_returns_ips ... ok
+test dns_server::tests::tcp_maximum_length_query_is_answered ... ok
+test dns_server::tests::a_source_leaving_the_set_is_proxied_again ... ok
+test dns_server::tests::answers_are_scoped_to_the_querying_clients_networks ... ok
+test dns_server::tests::unknown_minga_name_returns_noerror_empty ... ok
+test dns_server::tests::tcp_oversized_prefix_is_rejected_without_a_body ... ok
+test dns_server::tests::upstream_proxy_relays_response ... ok
+test dns_server::tests::tcp_connections_over_cap_are_closed ... ok
+test dns_server::tests::tcp_shutdown_closes_open_connections ... ok
+test dns_server::tests::a_local_name_answers_while_capped_upstream_queries_wait ... ok
+test dns_server::tests::a_confined_source_gets_local_names_but_no_upstream ... ok
+test dns_server::tests::tcp_idle_connection_is_closed ... ok
+test dns_server::tests::tcp_partial_prefix_and_body_time_out ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 5.00s
+
