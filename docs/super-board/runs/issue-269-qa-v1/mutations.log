@@ -1,0 +1,10 @@
+M1 skip-set ignores start backoff:
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 191 filtered out; finished in 0.01s
+thread 'supervisor::assignment_tests::crashed_task_restarts_while_a_failed_start_backs_off' (3250933) panicked at crates/minga-node/src/supervisor.rs:2184:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 192 filtered out; finished in 0.00s
+M2 success does not reset:
+thread 'supervisor::assignment_tests::failed_start_backs_off_and_a_success_resets_it' (3251849) panicked at crates/minga-node/src/supervisor.rs:2159:9:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 191 filtered out; finished in 0.01s
+M3 no cap:
+thread 'supervisor::assignment_tests::start_backoff_doubles_from_two_seconds_and_caps_at_five_minutes' (3253327) panicked at crates/minga-node/src/supervisor.rs:2131:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 192 filtered out; finished in 0.00s
