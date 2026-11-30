@@ -685,6 +685,7 @@ pub async fn create_change_request(
         }
         ChangeProposal::Stop { .. } => after.replicas = 0,
     }
+    check_tenant_binds(&app, tenant_id, &after)?;
     let created_at_unix = unix_now();
     let request = ChangeRequest {
         id: new_change_request_id(),
@@ -787,6 +788,7 @@ async fn decide_change_request(
         && request.status == ChangeRequestStatus::Pending
         && unix_now() < request.expires_at_unix
     {
+        check_tenant_binds(app, tenant_id, &request.after)?;
         check_service_secrets(app, tenant_id, &request.after).await?;
         ensure_placeable(app, &request.after, Some(&request.service_id)).await?;
     }
@@ -923,7 +925,27 @@ pub async fn delete_tenant(
         .map_err(|error| lifecycle_error("cannot start the tenant delete on the bus", error))?;
     match (&tenant, &fence) {
         (None, None) => return Err(not_found("tenant", &id)),
-        (Some(_), _) => app.store.remove_tenant(&id).await?,
+        (Some(record), _) => {
+            if let Err(error) = app.store.remove_tenant(&id).await {
+                // Only a refusal proves the tenant stays. After any other
+                // error the record may be gone, so the delete keeps the tenant.
+                if let (minga_state::StateError::Conflict(_), Some(fence)) = (&error, fence) {
+                    match bus.abort_tenant_delete(&id, fence).await {
+                        // A manager that started while the tenant was held
+                        // skipped its quotas.
+                        Ok(()) => {
+                            if let Err(error) = configure_tenant_bus(&app, record).await {
+                                tracing::warn!(tenant = %id, %error, "released a refused tenant delete, but cannot apply the tenant's quotas");
+                            }
+                        }
+                        Err(abort) => {
+                            tracing::warn!(tenant = %id, error = %abort, "cannot release a refused tenant delete on the bus; delete the tenant again to retry");
+                        }
+                    }
+                }
+                return Err(error.into());
+            }
+        }
         (None, Some(_)) => {}
     }
     if let Some(fence) = fence {
@@ -1223,6 +1245,8 @@ pub async fn import_state(
             current
                 .check_agent_egress()
                 .map_err(|e| bad_request(format!("service '{}': {e}", service.id)))?;
+            // Under the owner: a rollback revision's own tenant is the file's word.
+            check_tenant_binds(&app, &service.tenant_id, current)?;
             if let Some(policy) = &current.egress {
                 crate::translate::check_egress_policy(policy).map_err(|e| {
                     bad_request(format!(
@@ -2082,6 +2106,17 @@ pub async fn list_services(
     Ok(Json(result))
 }
 
+/// Every API write that carries a service passes the bind rule (ADR 0008 §8).
+fn check_tenant_binds(
+    app: &AppState,
+    tenant_id: &str,
+    service: &minga_state::types::Service,
+) -> ApiResult<()> {
+    app.store
+        .check_tenant_binds(tenant_id, service)
+        .map_err(|e| bad_request(format!("service '{}': {e}", service.name)))
+}
+
 /// `POST /v{version}/services/create` — create a service.
 pub async fn create_service(
     State(app): State<Arc<AppState>>,
@@ -2092,6 +2127,7 @@ pub async fn create_service(
     let mut svc = translate::service_spec_to_state(&spec).map_err(ApiError::BadRequest)?;
     svc.tenant_id = tenant_id.to_owned();
     Tenant::validate_object_name(tenant_id, &svc.name).map_err(bad_request)?;
+    check_tenant_binds(&app, tenant_id, &svc)?;
     if find_service(&app, tenant_id, &svc.name).await?.is_some() {
         return Err(conflict("service ID already exists"));
     }
@@ -2225,6 +2261,7 @@ pub async fn update_service(
     }
     svc.check_agent_egress()
         .map_err(|e| bad_request(format!("service '{id}': {e}")))?;
+    check_tenant_binds(&app, tenant_id, &svc)?;
     resolve_service_references(&app, tenant_id, &mut svc).await?;
     svc.id = existing.id.clone();
     svc.name = existing.name.clone();
@@ -2244,11 +2281,10 @@ pub async fn update_service(
         }))
     };
     // A spec this update would refuse cannot become its rollback target.
-    if svc
-        .previous
-        .as_deref()
-        .is_some_and(|previous| previous.check_agent_egress().is_err())
-    {
+    if svc.previous.as_deref().is_some_and(|previous| {
+        previous.check_agent_egress().is_err()
+            || check_tenant_binds(&app, tenant_id, previous).is_err()
+    }) {
         svc.previous = None;
     }
 
@@ -2870,6 +2906,59 @@ mod tests {
         Path(("v1.41".to_string(), id.to_string()))
     }
 
+    // Each service is judged under its own tenant, whoever imports it.
+    #[tokio::test]
+    async fn a_state_import_carrying_a_refused_bind_writes_nothing() {
+        let (app, _dir) = app_with_node(1.0).await;
+        add_tenant(&app, "acme").await;
+        let service = serde_json::json!({
+            "Name": "web",
+            "TaskTemplate": {"ContainerSpec": {"Image": "nginx:latest"}},
+        });
+        let mut service =
+            translate::service_spec_to_state(&serde_json::from_value(service).unwrap()).unwrap();
+        service.id = "acme.web".into();
+        service.tenant_id = "acme".into();
+        let mut refused = service.clone();
+        refused.mounts = vec![minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Bind,
+            source: "/var/lib/minga/secrets".into(),
+            target: "/s".into(),
+            read_only: true,
+        }];
+        let mut with_previous = service.clone();
+        with_previous.previous = Some(Box::new(refused.clone()));
+        // A rollback revision cannot name `default` to escape the rule.
+        let mut forged = with_previous.clone();
+        forged.previous.as_mut().unwrap().tenant_id = "default".into();
+        let import = |service: &minga_state::types::Service| {
+            import_state(
+                State(app.clone()),
+                caller_in("acme"),
+                Query(ImportQuery { overwrite: false }),
+                body(serde_json::json!({
+                    "format_version": minga_state::codec::FORMAT_VERSION,
+                    "exported_at_unix": 1,
+                    "tenants": [],
+                    "services": [service],
+                    "networks": [],
+                    "volumes": [],
+                    "secrets": [],
+                    "configs": [],
+                })),
+            )
+        };
+        for carried in [&refused, &with_previous, &forged] {
+            let error = import(carried).await.unwrap_err();
+            assert!(
+                matches!(&error, ApiError::BadRequest(m) if m.contains("`/var/lib/minga/secrets` is refused")),
+                "{error:?}"
+            );
+        }
+        assert!(app.store.list_services().await.unwrap().is_empty());
+        assert!(import(&service).await.is_ok());
+    }
+
     #[tokio::test]
     async fn two_tenants_can_each_create_the_same_names() {
         let (app, _dir) = app_with_node(1.0).await;
@@ -3303,6 +3392,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(app.store.get_tenant("acme").await.unwrap().is_none());
         assert!(!bus.tenant_resources_exist("acme").await.unwrap());
         assert!(bus.list_audit("acme", 10).await.unwrap().is_empty());
 
@@ -3346,6 +3436,113 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// `acme`, created through the API, owning one service.
+    async fn app_with_a_busy_tenant() -> (Arc<AppState>, tempfile::TempDir) {
+        let (app, dir) = app_with_node(1.0).await;
+        let _ = create_tenant(State(app.clone()), default_caller(), tenant_request("acme"))
+            .await
+            .unwrap();
+        let mut service = translate::service_spec_to_state(&spec("app.web", 0)).unwrap();
+        service.tenant_id = "acme".into();
+        app.store.upsert_service(service).await.unwrap();
+        (app, dir)
+    }
+
+    /// The bus holds the tenant as live: its generation, and no delete.
+    async fn assert_tenant_released(app: &AppState, id: &str) {
+        let bus = app.bus.as_ref().unwrap();
+        let tenant = app.store.get_tenant(id).await.unwrap().unwrap();
+        bus.claim_tenant(id, tenant.generation).await.unwrap();
+        bus.configure_tenant_quota(id, &tenant.quotas)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_tenant_delete_releases_the_tenant_on_the_bus() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "acme").await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_of_the_default_tenant_releases_it() {
+        let (app, _dir) = app_with_node(1.0).await;
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("default".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "default").await;
+    }
+
+    #[tokio::test]
+    async fn repeating_the_delete_releases_a_busy_tenant_an_unfinished_delete_holds() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+        let bus = app.bus.clone().unwrap();
+        let generation = app
+            .store
+            .get_tenant("acme")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        // What a delete leaves when it stops before the record: an older
+        // build refused with 409, or a manager that crashed.
+        bus.begin_tenant_delete("acme", Some(generation))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bus
+            .configure_tenant_quota("acme", &Default::default())
+            .await
+            .is_err());
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert_tenant_released(&app, "acme").await;
+    }
+
+    #[tokio::test]
+    async fn releasing_a_refused_delete_applies_the_tenants_saved_quotas() {
+        let (app, _dir) = app_with_a_busy_tenant().await;
+        let quotas = minga_state::types::TenantQuotas {
+            jetstream_age_secs: Some(60),
+            ..Default::default()
+        };
+        app.store
+            .update_tenant("acme", "acme".into(), quotas)
+            .await
+            .unwrap();
+        let generation = app
+            .store
+            .get_tenant("acme")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        // A manager that started while the tenant was held: nothing applied.
+        let bus = MemoryBus::new();
+        let app = Arc::new(AppState::with_bus(app.store.clone(), bus.clone()));
+        bus.begin_tenant_delete("acme", Some(generation))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = delete_tenant(State(app), default_caller(), Path("acme".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        let applied = bus.configured_quotas("acme").expect("quotas applied");
+        assert_eq!(applied.jetstream_age_secs, Some(60));
     }
 
     #[tokio::test]
