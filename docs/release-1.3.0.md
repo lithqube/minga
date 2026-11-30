@@ -1,10 +1,11 @@
-# Release notes: v1.3.0 (candidate v1.3.0-rc.2)
+# Release notes: v1.3.0 (candidate v1.3.0-rc.3)
 
 The authoritative change list is the [changelog](../CHANGELOG.md); this page
 records what 1.3.0 contains, what was checked, what was not, and how to
 upgrade from 1.2.0. The release workflow checks that the tag matches
 `[workspace.package] version` in `Cargo.toml`, so the candidate is tagged
-`v1.3.0-rc.2` and the final release `v1.3.0` after the version is bumped.
+`v1.3.0-rc.3` and the final release `v1.3.0`, each after the version is bumped.
+The earlier candidate was `v1.3.0-rc.2`.
 
 **This is a release candidate.** It exists so the checks that need real
 machines can run against one exact build. Those checks are listed under
@@ -43,7 +44,7 @@ fails closed when it cannot check something. Its diagnostics endpoints are new
 in 1.3.0, so run it against an upgraded manager, not a 1.2.0 one.
 
 **State migrates in place, one way.** 1.2.0 state is format 2; 1.3.0 is format
-12. Opening a store migrates state and Raft logs from v2 through v11, and a
+13. Opening a store migrates state and Raft logs from v2 through v12, and a
 binary of an older format refuses a store of a newer one. Nodes of different
 formats refuse each other's Raft messages, so every node must change together.
 Take the backup in [docs/backup.md](backup.md) first, including the Raft data
@@ -188,78 +189,138 @@ this path has not been run as a live upgrade.
 The v1.2.0 quick-start runs `minga manager` and `minga api` as separate
 processes, both started with `--peer`. That adds `minga api` as a Raft voter
 and leaves `--peer` flags in systemd units or start scripts. This section
-gives numbered steps for that layout. It is a subset of the export and import
-path, not the in-place path: treat the host as a cluster whose voter set is
-unknown until step 3 proves otherwise.
+gives numbered steps for that layout. It is the export and import path on one
+host, not the in-place path: 1.3.0 starts on a new data directory with no
+Raft state and never opens the old ones, so the old voter set does not matter
+and minga's own state in the old directories stays untouched for rollback. A
+writable bind mount keeps its host path, so 1.3.0 containers write to it even
+when it lies inside an old directory; step 3 covers it. The paths below
+are the quick-start ones (`/var/lib/minga` for the manager,
+`/var/lib/minga-api` for `minga api`); use yours. These steps **have not been
+run as a live upgrade**.
 
 Before you start: read [Before you start](#before-you-start) above. Certificate
-and NATS reissuance applies here too.
+and NATS reissuance applies here too. Run the steps as root. Workloads are
+down from step 2 until step 8.
 
 **Steps:**
 
 1. **Export desired state from the running 1.2.0 cluster.**
    ```bash
+   export MINGA_API_TOKEN=...   # if the API requires a token
    minga state export -o /root/minga-state.json --api-url http://127.0.0.1:2375
    ```
    The file holds service specs including environment values; store it
    encrypted and keep its mode 0600. See [backup.md](backup.md) for what the
-   export does and does not cover.
+   export does and does not cover. Make no changes after the export.
 
-2. **Back up all state from the data directory while both processes are still running.**
-   Follow [backup.md](backup.md): cold-copy the full data directory
-   (`raft_log.redb`, `state.redb`, `nats/`, `volumes/`, `logs/`, TLS files)
-   and the secret store (default `/var/lib/minga/secrets`). Stop `minga api`
-   and `minga manager` only after the backup is complete.
-
-3. **Stop the old processes and remove the `--peer` flags and the `minga api` unit.**
-   Remove or disable the `minga api` systemd unit
-   (`systemctl disable --now <unit>`); left enabled, it restarts in a loop
-   under 1.3.0. Remove `--peer` from the
-   `minga manager` unit; in 1.3.0 the API is served by `minga manager --api-bind`.
-
-4. **Install the 1.3.0 binary.**
-
-5. **Start the manager without `--peer`, with `--api-bind`.**
+2. **Stop both processes and the task containers.**
+   Stop `minga api` and `minga manager`, and disable their units
+   (`systemctl disable --now <unit>`) so neither comes back on a reboot.
+   Containers keep running without them and can still write to volumes, so
+   stop those too:
    ```bash
-   minga manager \
+   sudo ctr -n minga tasks ls
+   sudo ctr -n minga tasks kill <id>   # each RUNNING task; add --signal SIGKILL if it stays
+   ```
+   Continue only when `tasks ls` shows nothing `RUNNING`.
+
+3. **Take a cold copy while everything is stopped.**
+   ```bash
+   sudo tar -cpf /root/minga-1.2.0-data.tar /var/lib/minga /var/lib/minga-api
+   ```
+   Add the secret store, TLS files, `/etc/minga`, unit files and the source of
+   every writable bind mount in your services if they live elsewhere
+   ([backup.md](backup.md)). Also keep copies of the 1.2.0 `minga`
+   and `nats-server` binaries and the unit files: `install.sh` replaces the
+   binaries, and `--with-systemd` the shipped unit.
+
+4. **Create the new data directory.**
+   It starts with no `raft_log.redb`, `state.redb` or `nats/`. Copy in only
+   what the export does not carry:
+   ```bash
+   sudo mkdir -m 0700 /var/lib/minga-1.3
+   sudo cp -a /var/lib/minga/secrets /var/lib/minga/volumes /var/lib/minga-1.3/
+   ```
+   Skip a directory that does not exist. If 1.2.0 ran with another
+   `--secret-store`, copy that directory to `/var/lib/minga-1.3/secrets`
+   instead of `/var/lib/minga/secrets`. If you run agents, copy `modules` too
+   and pass `--module-dir`.
+
+5. **Install the 1.3.0 binary.**
+   Leave the `minga api` unit disabled: under 1.3.0 it restarts in a loop.
+   Remove `--peer` from the `minga manager` unit or start script; in 1.3.0 the
+   API is served by `minga manager --api-bind`.
+
+6. **Start the manager on the new directory, without `--peer`.**
+   The import and the checks after it need an API token. If 1.2.0 had none,
+   `export MINGA_API_TOKEN=...` now.
+   ```bash
+   sudo MINGA_API_TOKEN="$MINGA_API_TOKEN" minga manager \
      --node-id <YOUR_NODE_ID> \
      --bind 127.0.0.1:50051 \
-     --api-bind 0.0.0.0:2375 \
-     --api-token <YOUR_TOKEN> \
-     --data-dir /var/lib/minga
+     --api-bind 127.0.0.1:2375 \
+     --data-dir /var/lib/minga-1.3 \
+     --secret-store /var/lib/minga-1.3/secrets \
+     --runtime containerd
    ```
-   A single-host manager does not need `--wg-endpoint` and must not have
-   `--peer` (that flag told 1.2.0 about other voters; 1.3.0 reads membership
-   from the existing store, and passing `--peer` makes the manager expect a
-   multi-node overlay).
+   A single-host manager does not need `--wg-endpoint`. Add
+   `--overlay-supernet` if your networks need it. From now on, give
+   `minga secret put` the new `--secret-store` too.
 
-6. **Confirm the manager becomes leader and accepts a Raft write.**
-   Wait for `/readyz` to return 200, then deploy a test service:
+   With systemd, use the unit instead of the command above. In the shipped
+   unit, edit `--data-dir` in `ExecStart` and pass the other flags in
+   `MINGA_EXTRA_ARGS`. A token exported in your shell does not reach the
+   service: set `MINGA_API_TOKEN` in `/etc/minga/minga.env` (or your unit's
+   environment) and export the same value in your shell for steps 7 to 9.
+   Step 2 disabled the unit, so enable it again, and leave the `minga api` unit
+   disabled:
    ```bash
-   curl -s http://127.0.0.1:2375/readyz
-   MINGA_CTL_ENDPOINT=http://127.0.0.1:2375 minga-ctl upgrade preflight --to v1.3.0
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now minga   # your manager unit's name
    ```
-   `upgrade preflight` reports the Raft membership and quorum. If the
-   manager does not become leader within about 30 seconds, stop it and
-   restore the backup as described under
-   [If the conversion stalls or a step fails](#if-the-conversion-stalls-or-a-step-fails).
 
-7. **Import the desired state into the fresh 1.3.0 store.**
+7. **Wait until the API is ready and the node has registered.**
+   ```bash
+   curl -sf -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/readyz
+   curl -sf -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/nodes
+   ```
+
+8. **Import the desired state into the empty store.**
    ```bash
    minga state import /root/minga-state.json --api-url http://127.0.0.1:2375
    ```
-   Services, networks, volumes and secret names are restored. Secret values
-   must be re-provisioned in `--secret-store` (default `/var/lib/minga/secrets`)
-   if the backup was not restored directly; see [backup.md](backup.md).
-
-8. **Verify the result.**
-   Check that your services are listed and tasks are placed:
+   A 409 that lists services means the store already holds them: check that
+   step 6 used the new directory. A `published port conflicts` 409 means two
+   services publish the same port; services written before it stay, so fix the
+   file and run the import again with `--overwrite`. `--overwrite` removes
+   nothing: if you took an already imported service out of the file, delete it
+   first, or it still holds its port:
    ```bash
-   MINGA_CTL_ENDPOINT=http://127.0.0.1:2375 minga-ctl stack ls
+   curl -sf -X DELETE -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/services/<service-id>
    ```
-   Task status and restart counts reset once after the upgrade; this is
-   expected (see [What changes after](#what-changes-after)).
+   A 400 that names a network
+   writes nothing: widen `--overlay-supernet` or fix that subnet
+   ([Before you start](#before-you-start)).
 
+9. **Verify the result.**
+   Check that your services are listed, tasks are placed and the volume data is
+   there:
+   ```bash
+   curl -sf -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/services
+   curl -sf -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/tasks
+   ```
+   Task status and restart counts start from zero (see
+   [What changes after](#what-changes-after)).
+
+**To roll back,** stop the 1.3.0 manager and its task containers, put back the
+1.2.0 binaries and units, and start them on the old directories. Volume writes
+made under 1.3.0 stay in `/var/lib/minga-1.3`. Writable bind mounts do not:
+before you start 1.2.0, move each bind-mount source aside and restore it from
+the step 3 copy. 1.3.0 also leaves firewall DROP
+rules on the host, and changes the streams of an external NATS cluster, that
+1.2.0 does not undo ([#237](https://github.com/lithqube/minga/issues/237)).
+The rollback has not been rehearsed.
 
 ### What changes after
 
@@ -327,19 +388,40 @@ No live rolling upgrade has exercised it, and no rule is gated yet.
 
 ## Known issues and limits in this candidate
 
-Open against the 1.3.0 milestone when this was cut. Each needs a decision
-before 1.3.0: fix, or document and defer.
+Open on 2026-11-30: the high-priority issues and the medium ones that affect an
+upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
+[issue tracker](https://github.com/lithqube/minga/issues) has every open issue.
 
 | Issue | Summary |
 | --- | --- |
-| #128 | Secret references reveal other tenants' names. #182 makes a foreign and an absent name answer alike; confirm that closes it |
-| #134 | `change approve` does not show the proposed values (a fix is open as #179) |
-| #137 | The DNS TCP listener has no connection cap or timeout (a fix is open as #183) |
-| #138 | An unbounded replica count runs placement inline in the API |
-| #139 | `migrate-v1` sends the admin token through `HTTP_PROXY` |
-| #142 | Compose hardening keys are parsed, then dropped |
-| #150 | The NATS cluster test flakes on meta-group formation (CI only) |
-| #153 | A cross-tenant service-versus-service ingress collision is blocked cluster-wide |
+| #235 | A Compose service without `restart_policy` never restarts |
+| #237 | Rolling back to 1.2.0 leaves broken NATS streams and DROP rules |
+| #238 | A containerd `UNKNOWN` status is read as a clean exit |
+| #239 | A task missing from containerd is reported Running |
+| #240 | Security: tenant services can bind-mount any host path |
+| #242 | A manager added after an in-place 1.2.0 upgrade diverges |
+| #243 | An apply refusal changed without a level gate (#210) |
+| #244 | One failed DNS bind takes node DNS down for every network |
+| #245 | The metrics-port `/readyz` reports ready without quorum |
+| #247 | Bridge firewall rules are lost after a firewall reload |
+| #248 | Archives and image are not signed; no provenance or SBOM |
+| #249 | Releases are not gated on CI and `main` is not protected |
+| #251 | State export and import are refused once a second tenant exists |
+| #252 | Tenants that existed before the upgrade have no generation fencing |
+| #255 | Import drops `default` tenant quotas and NATS revocations |
+| #268 | The 1.3.0 release gates have not been run on rc.3 |
+| #269 | A failed task start is retried every 2 s with no backoff |
+| #275 | containerd calls have no timeout and can hang the supervisor |
+| #276 | Log shipping waits on JetStream before restarts run |
+| #287 | Losing 2 of 5 managers is not proven |
+| #288 | Security: a volume mount name can point at any host path |
+| #289 | `docker stack rm` deletes all secrets and configs |
+| #290 | `docker stack deploy` fails to redeploy for non-default tenants |
+| #291 | A refused tenant delete stops managers from restarting |
+| #292 | A task can get its network's gateway address |
+| #293 | A replica kept on its node skips capacity checks |
+| #294 | Streamed completions are cut off after 60 seconds |
+| #295 | Compose service configs are accepted but never mounted |
 
 Limits that are documented rather than open issues:
 
@@ -402,13 +484,13 @@ These are what the candidate is for. 1.3.0 waits for them.
 
 ## Publishing the candidate
 
-1. Merge the pull request that carries this page and the version bump.
-2. Tag the merge commit: `git tag v1.3.0-rc.2 <commit> && git push origin
-   v1.3.0-rc.2`. The workflow refuses a tag that does not match the workspace
+1. Merge the pull request that bumps the version to `1.3.0-rc.3`.
+2. Tag the merge commit: `git tag v1.3.0-rc.3 <commit> && git push origin
+   v1.3.0-rc.3`. The workflow refuses a tag that does not match the workspace
    version, builds the archives and the image, and marks any tag containing a
    `-` as a pre-release, so `releases/latest` stays on 1.2.0.
 3. Run the checks above against that build. Fix what they find on the release
-   branch and cut `-rc.2` if needed.
+   branch and cut `-rc.4` if needed.
 4. For 1.3.0: bump the version to `1.3.0`, turn the changelog section into
    `[1.3.0]`, update the README, site data, `install.sh` and
    `scripts/setup-talos-minga.sh` as the 1.2.0 release did, and tag `v1.3.0`.

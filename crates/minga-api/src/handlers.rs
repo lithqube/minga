@@ -3006,6 +3006,107 @@ mod tests {
         );
     }
 
+    /// `docker stack deploy` lists the stack's services by label and keys them
+    /// by `Spec.Name`: it updates the ones it finds and creates the rest (#290).
+    #[tokio::test]
+    async fn a_service_is_reported_under_the_name_its_tenant_gave_it() {
+        let (app, _dir) = app_with_node(1.0).await;
+        for tenant in ["acme", "beta"] {
+            add_tenant(&app, tenant).await;
+        }
+        let spec = |name: &str, image: &str| {
+            body::<models::ServiceSpec>(serde_json::json!({
+                "Name": name,
+                "Labels": {"com.docker.stack.namespace": "shop"},
+                "TaskTemplate": {"ContainerSpec": {"Image": image}},
+                "Mode": {"Replicated": {"Replicas": 0}}
+            }))
+        };
+        for tenant in ["acme", "beta"] {
+            let _ = create_service(
+                State(app.clone()),
+                caller_in(tenant),
+                spec("shop_web", "a:1"),
+            )
+            .await
+            .unwrap();
+        }
+        let listed = |tenant: &'static str| {
+            let app = app.clone();
+            async move {
+                let query = serde_json::from_value(serde_json::json!({
+                    "filters": r#"{"label":["com.docker.stack.namespace=shop"]}"#
+                }))
+                .unwrap();
+                let Json(services) = list_services(State(app), caller_in(tenant), Query(query))
+                    .await
+                    .unwrap();
+                services
+                    .into_iter()
+                    .map(|service| (service.ID, service.Spec.Name.unwrap()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        for tenant in ["acme", "beta"] {
+            let id = format!("{tenant}.shop_web");
+            let own = [(id.clone(), "shop_web".to_string())];
+            assert_eq!(listed(tenant).await, own);
+            for given in ["shop_web", id.as_str()] {
+                let Json(service) =
+                    get_service(State(app.clone()), caller_in(tenant), version_path(given))
+                        .await
+                        .unwrap();
+                assert_eq!(service.ID, id);
+                assert_eq!(service.Spec.Name.as_deref(), Some("shop_web"));
+            }
+        }
+        let foreign = get_service(
+            State(app.clone()),
+            caller_in("beta"),
+            version_path("acme.shop_web"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(foreign, ApiError::NotFound(_)), "{foreign:?}");
+
+        // The redeploy: the CLI found the name, so it posts an update to its ID.
+        let _ = update_service(
+            State(app.clone()),
+            caller_in("acme"),
+            version_path("acme.shop_web"),
+            Query(serde_json::from_value(serde_json::json!({"version": 1})).unwrap()),
+            spec("shop_web", "a:2"),
+        )
+        .await
+        .unwrap();
+        let stored = app.store.list_services().await.unwrap();
+        let mut stored: Vec<_> = stored
+            .iter()
+            .map(|s| (s.id.as_str(), s.name.as_str(), s.image.as_str()))
+            .collect();
+        stored.sort_unstable();
+        assert_eq!(
+            stored,
+            [
+                ("acme.shop_web", "shop_web", "a:2"),
+                ("beta.shop_web", "shop_web", "a:1"),
+            ]
+        );
+
+        // The default tenant's IDs are not qualified, so nothing is removed,
+        // even from one that looks qualified.
+        for (id, name) in [("shop.web", "web"), ("default.web", "default.web")] {
+            let mut legacy = translate::service_spec_to_state(&spec(id, "a:1")).unwrap();
+            legacy.name = name.to_string();
+            app.store.upsert_service(legacy).await.unwrap();
+            let Json(service) =
+                get_service(State(app.clone()), caller_in("default"), version_path(id))
+                    .await
+                    .unwrap();
+            assert_eq!(service.Spec.Name.as_deref(), Some(id));
+        }
+    }
+
     #[tokio::test]
     async fn objects_stored_with_a_bare_id_are_still_found_by_name_by_their_tenant_only() {
         let (app, _dir) = app_with_node(1.0).await;

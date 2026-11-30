@@ -245,7 +245,7 @@ pub fn mesh_node_ip(node_id: u64) -> Result<Ipv4Addr, OverlayError> {
         .ok_or(OverlayError::NodeIdOutOfRange(node_id))
 }
 
-/// Longest prefix an explicit network subnet may have: a /28 still holds 14 tasks.
+/// Longest prefix an explicit network subnet may have: a /28 still holds 13 tasks.
 pub const MAX_NETWORK_PREFIX_LEN: u8 = 28;
 
 /// Refuses a network subnet the overlay must not route: smaller than a /28,

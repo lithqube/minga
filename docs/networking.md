@@ -11,7 +11,7 @@ Every Compose network gets its own `/24` subnet, allocated from the overlay supe
 pub const DEFAULT_SUPERNET: &str = "10.100.0.0/16";
 ```
 
-A `/24` holds 254 usable task addresses. If the supernet runs out (`--overlay-supernet` not widened and all 256 `/24`s are taken) the leader rejects new networks with `supernet exhausted`.
+A `/24` holds 253 task addresses: its 254 usable hosts less the first one, which is the [gateway](#bridges). If the supernet runs out (`--overlay-supernet` not widened and all 256 `/24`s are taken) the leader rejects new networks with `supernet exhausted`.
 
 ## Bridges
 
