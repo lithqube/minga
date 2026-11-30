@@ -274,9 +274,11 @@ down from step 2 until step 8.
    ```bash
    minga state import /root/minga-state.json --api-url http://127.0.0.1:2375
    ```
-   A 409 means the store already holds those services: check that step 6 used
-   the new directory. A 400 that names a network writes nothing: widen
-   `--overlay-supernet` or fix that subnet
+   A 409 that lists services means the store already holds them: check that
+   step 6 used the new directory. A `published port conflicts` 409 means two
+   services publish the same port; services written before it stay, so fix the
+   file and run the import again with `--overwrite`. A 400 that names a network
+   writes nothing: widen `--overlay-supernet` or fix that subnet
    ([Before you start](#before-you-start)).
 
 9. **Verify the result.**
