@@ -1333,12 +1333,12 @@ impl StateStore {
         })
     }
 
-    /// Writes a snapshot through Raft, tenants before their resources.
-    /// Nothing is written when the snapshot is refused. Existing tenant,
-    /// network, volume, secret and config records are upserted; existing
-    /// services make this fail with [`StateError::Conflict`] unless
-    /// `overwrite` is set.
-    pub async fn import(&self, snapshot: StateSnapshot, overwrite: bool) -> Result<(), StateError> {
+    /// Every refusal [`Self::import`] makes before its first write.
+    pub async fn check_import(
+        &self,
+        snapshot: &StateSnapshot,
+        overwrite: bool,
+    ) -> Result<(), StateError> {
         let want = crate::codec::FORMAT_VERSION;
         match snapshot.format_version {
             crate::codec::FORMAT_VERSION
@@ -1364,8 +1364,7 @@ impl StateStore {
                 )));
             }
         }
-        let legacy = snapshot.format_version < want;
-        if legacy {
+        if snapshot.format_version < want {
             for s in &snapshot.services {
                 check_legacy_shape(s, snapshot.format_version)?;
             }
@@ -1394,6 +1393,17 @@ impl StateStore {
         // concurrently after this check can still make the apply refuse one.
         check_import_subnet_overlaps(&self.list_networks().await?, &snapshot.networks)
             .map_err(StateError::BadSnapshot)?;
+        Ok(())
+    }
+
+    /// Writes a snapshot through Raft, tenants before their resources.
+    /// Nothing is written when the snapshot is refused. Existing tenant,
+    /// network, volume, secret and config records are upserted; existing
+    /// services make this fail with [`StateError::Conflict`] unless
+    /// `overwrite` is set.
+    pub async fn import(&self, snapshot: StateSnapshot, overwrite: bool) -> Result<(), StateError> {
+        self.check_import(&snapshot, overwrite).await?;
+        let legacy = snapshot.format_version < crate::codec::FORMAT_VERSION;
         let mut tenants = snapshot.tenants;
         if !tenants.iter().any(|tenant| tenant.id == DEFAULT_TENANT_ID) {
             tenants.push(Tenant {

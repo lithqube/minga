@@ -2,7 +2,7 @@
 
 Minga keeps two kinds of state. **Desired state** (tenants, services, networks, volumes, secret and config names) lives in Raft and can be exported to one JSON file with `minga state export`. **Everything else** (secret values, volume data, TLS files, the event bus) is on disk and you copy it yourself. A full restore needs both.
 
-> **The export file is sensitive.** Service specs carry environment values, and people put passwords and API keys there. `minga state export -o FILE` writes the file with mode 0600. Keep it that way, store it encrypted, and do not paste it into tickets or chat. Without `-o` it goes to stdout, so redirecting it yourself (`> file`) gives the file your umask, not 0600.
+> **The export file is sensitive.** It holds every tenant's service specs, which carry environment values, and people put passwords and API keys there. `minga state export -o FILE` writes the file with mode 0600. Keep it that way, store it encrypted, and do not paste it into tickets or chat. Without `-o` it goes to stdout, so redirecting it yourself (`> file`) gives the file your umask, not 0600.
 
 ## What the export holds
 
@@ -12,11 +12,13 @@ Minga keeps two kinds of state. **Desired state** (tenants, services, networks, 
 |---|---|
 | `format_version` | Persisted-format version of the build that exported it (`minga_state::codec::FORMAT_VERSION`, 13 today) |
 | `exported_at_unix` | Export time |
-| `tenants` | Tenant records: id, name, quotas, generation and revoked NATS user keys. Only the caller's own tenant, and the export is refused once a second tenant exists ([#251](https://github.com/lithqube/minga/issues/251)) |
+| `tenants` | Every tenant's record: id, name, quotas, generation and revoked NATS user keys |
 | `services` | Full service specs: image, replicas, env, ports, mounts, networks, restart and update policy, secret references, labels, healthcheck |
 | `networks` | Overlay networks (name, driver, subnet) |
 | `volumes` | Named volume records (name, driver), **not their data** |
 | `secrets`, `configs` | Names and ids only |
+
+The file covers the whole cluster: it holds every tenant's resources, each with its `tenant_id`.
 
 Nodes and tasks are left out on purpose. Nodes register themselves when they start, and the scheduler places tasks for the restored services.
 
@@ -39,6 +41,21 @@ separate operational log.
 
 The export refers to secrets by id. Restore the values into `--secret-store` on the nodes that run those services.
 
+## Who may export and import
+
+`GET` and `POST /v1.41/state` read and write every tenant's desired state, so only a cluster operator may call them. Two identities qualify: the configured API token, and a cluster operator client certificate with the admin role (organization `*`, organizational unit `admin`).
+
+| Caller | Export and import |
+|---|---|
+| The configured API token | Allowed |
+| A cluster operator certificate with the admin role | Allowed |
+| A cluster operator certificate with any other role | 403 |
+| A tenant certificate of any role, `admin` and the `default` tenant included | 403 |
+| No certificate and no valid token, on an API with a token configured | 401 |
+| No identity, on an API with neither a token nor mutual TLS | 403 |
+
+An API that requires mutual TLS also refuses any connection without a client certificate, token or not. The `minga state` commands send the token but cannot present a client certificate, so against such an API use an HTTPS client that can, signed in as the cluster operator admin.
+
 ## Export
 
 ```bash
@@ -56,11 +73,13 @@ minga state import minga-state.json --api-url http://127.0.0.1:2375
 
 Import writes through Raft in dependency order: tenants, networks, secrets, configs, volumes, then services.
 
+- A tenant in the file that the cluster lacks is created as `POST /minga/tenants` creates one, with its bus resources. It keeps the file's record (name, quotas, revoked NATS user keys) but gets a new generation. If the bus still holds resources under that ID, for example on an external NATS that outlived the old cluster, the import answers **409**. `DELETE /minga/tenants/ID` removes them, that tenant's audit trail, logs and usage included; then import again.
+- A resource of a tenant that is neither in the file nor in the cluster, or a service that names a secret or network its own tenant does not have, answers **404**.
+- Each tenant that receives resources gets a `state.import.requested` record in its audit trail. Tenant quotas apply to the imported resources.
+
 - If any service in the file already exists, nothing is written and the API answers **409**. Pass `--overwrite` to replace those services with the file's version. Networks, volumes, secrets and configs are always upserted. Existing tenant records are never changed: a fresh cluster already has `default`, so the file's quotas and revoked NATS user keys for it are not restored ([#255](https://github.com/lithqube/minga/issues/255)).
 - A file with a higher `format_version` than the running build is refused (use the newer binary). The current version 13 imports directly; versions 2 through 12 are migrated on import. Version 11 added the durable agent change-request table, version 12 the port host address and version 13 the tenant generation; portable exports still contain desired resources only. Each service's egress policy, rollback targets included, is checked with the same rules as Compose `x-minga-egress`.
 - Tasks are not imported. The scheduler places tasks for the restored specs. Not verified: how running tasks of a service replaced with `--overwrite` are rolled over; test that on a spare cluster first.
-
-`GET` and `POST /v1.41/state` require the configured cluster-operator API token. Tenant client certificates do not grant access to this cluster-wide resource export.
 
 ## Restore on a fresh node
 
@@ -73,6 +92,8 @@ Import writes through Raft in dependency order: tenants, networks, secrets, conf
    minga state import minga-state.json --api-url http://127.0.0.1:2375
    ```
 6. Check that tasks get placed: `curl -H "Authorization: Bearer $MINGA_API_TOKEN" http://127.0.0.1:2375/v1.41/tasks`.
+
+With more than one tenant, managers run no workloads, so each tenant needs its own worker nodes. Add the nodes of a tenant other than `default` after the import, once the tenant exists: pre-register each one and give it a new join token. Tasks stay pending until their tenant has a node. The API token cannot list tasks on such a cluster, so run step 6 with each tenant's own identity.
 
 A node that was in the old cluster and comes back with a stale `--data-dir` keeps its old Raft state. Restore into a fresh cluster, or clear the data directories on every voter first.
 
