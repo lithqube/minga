@@ -355,14 +355,16 @@ async fn a_secret_a_service_names_cannot_be_removed_at_either_rule_level() {
         .await
         .unwrap();
     let mut service = sample_service("web");
-    service.secrets = vec![minga_state::types::SecretRef::new(
-        "key",
-        "/run/secrets/key",
-    )];
+    service.secrets = vec![
+        minga_state::types::SecretRef::new("key", "/run/secrets/key"),
+        minga_state::types::SecretRef::new("gone", "/run/secrets/gone"),
+    ];
     store.upsert_service(service).await.unwrap();
 
     for level in [1, 2] {
         store.set_apply_rules(level).await.unwrap();
+        // A secret that does not exist is left alone, named or not.
+        store.remove_secret("gone".into(), "default").await.unwrap();
         let error = store
             .remove_secret("key".into(), "default")
             .await

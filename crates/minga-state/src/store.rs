@@ -1175,7 +1175,13 @@ impl StateStore {
         // it, this read of the local replica is the only check. From it on the
         // apply alone decides, so a follower that lags cannot refuse a secret
         // whose service is already gone.
-        if self.apply_rules().await? < SECRET_IN_USE_RULES {
+        // Only a secret the tenant owns is refused, as in the apply.
+        if self.apply_rules().await? < SECRET_IN_USE_RULES
+            && self
+                .get_secret(&id)
+                .await?
+                .is_some_and(|secret| secret.tenant_id == tenant_id)
+        {
             if let Some(refusal) = secret_in_use(&id, tenant_id, &self.list_services().await?) {
                 return Err(StateError::InUse(refusal));
             }
