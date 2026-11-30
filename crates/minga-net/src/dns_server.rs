@@ -57,11 +57,14 @@ const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// TCP connections served at once; further ones are dropped on accept.
 const MAX_TCP_CONNECTIONS: usize = 128;
 
-/// UDP queries answered at once; further ones are dropped on receipt.
+/// UDP queries proxied upstream at once; further ones are dropped on receipt.
 ///
-/// Every query gets its own task, so the cap is what keeps a burst of
-/// queries from spawning unbounded work.
-const MAX_UDP_QUERIES: usize = 256;
+/// Every proxied query gets its own task, so the cap is what keeps a burst
+/// of external lookups from spawning unbounded work.
+const MAX_UPSTREAM_QUERIES: usize = 256;
+
+/// Pause after a UDP receive error before reading again.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// A DNS server answering overlay queries on one or more bind addresses.
 ///
@@ -134,10 +137,10 @@ async fn udp_loop<R: Records>(
     upstream: Option<SocketAddr>,
     local_only: LocalOnlySources,
 ) {
-    // Each query is answered in its own task: one query waiting on the
-    // upstream resolver must not delay the next one.
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_UDP_QUERIES));
-    // The set owns the query tasks: dropping it, when the listener task is
+    // Local answers are sent inline; only a query proxied upstream gets its
+    // own task, so one waiting on the upstream never delays the next query.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_UPSTREAM_QUERIES));
+    // The set owns the proxy tasks: dropping it, when the listener task is
     // aborted, aborts every in-flight query with it.
     let mut queries = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; MAX_DATAGRAM];
@@ -152,33 +155,40 @@ async fn udp_loop<R: Records>(
         let (n, peer) = match socket.recv_from(&mut buf).await {
             Ok(received) => received,
             Err(e) => {
-                warn!(error = %e, "DNS UDP recv error; stopping listener");
-                return;
-            }
-        };
-        // Over the cap: drop the query instead of spawning unbounded work.
-        let permit = match slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                debug!("DNS UDP query over cap; dropping");
+                warn!(error = %e, "DNS UDP recv error; still serving");
+                // A persistent error must not spin the loop on a core.
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
                 continue;
             }
         };
-        // The datagram is copied out: the buffer is reused by the next read.
-        let datagram = buf[..n].to_vec();
-        let socket = Arc::clone(&socket);
-        let store = Arc::clone(&store);
-        let local_only = local_only.clone();
-        queries.spawn(async move {
-            let _permit = permit;
-            if let Some(resp) =
-                handle_query(&datagram, &store, upstream, peer.ip(), &local_only).await
-            {
-                if let Err(e) = socket.send_to(&resp, peer).await {
-                    debug!(error = %e, %peer, "failed to send DNS response");
-                }
+        let datagram = &buf[..n];
+        let resp = match route_query(datagram, &store, upstream, peer.ip(), &local_only) {
+            Route::Answer(resp) => resp,
+            Route::Drop => continue,
+            Route::Upstream(upstream) => {
+                // Over the cap: drop the query instead of spawning unbounded
+                // work. Local names are answered whatever the upstream load.
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    debug!("DNS upstream queries over cap; dropping");
+                    continue;
+                };
+                // The datagram is copied out: the buffer is reused by the next read.
+                let datagram = datagram.to_vec();
+                let socket = Arc::clone(&socket);
+                queries.spawn(async move {
+                    let _permit = permit;
+                    if let Some(resp) = proxy_udp(&datagram, upstream).await {
+                        if let Err(e) = socket.send_to(&resp, peer).await {
+                            debug!(error = %e, %peer, "failed to send DNS response");
+                        }
+                    }
+                });
+                continue;
             }
-        });
+        };
+        if let Err(e) = socket.send_to(&resp, peer).await {
+            debug!(error = %e, %peer, "failed to send DNS response");
+        }
     }
 }
 
@@ -285,6 +295,16 @@ async fn write_with_timeout(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()
 // Query handling
 // ---------------------------------------------------------------------------
 
+/// What to do with one query datagram.
+enum Route {
+    /// Send this response.
+    Answer(Vec<u8>),
+    /// Malformed: drop it silently.
+    Drop,
+    /// Proxy the raw datagram to this upstream resolver.
+    Upstream(SocketAddr),
+}
+
 /// Produces a response datagram for `datagram`, or `None` if the query is
 /// malformed (dropped silently) or an upstream proxy attempt failed.
 async fn handle_query<R: Records>(
@@ -294,11 +314,27 @@ async fn handle_query<R: Records>(
     source: IpAddr,
     local_only: &LocalOnlySources,
 ) -> Option<Vec<u8>> {
+    match route_query(datagram, store, upstream, source, local_only) {
+        Route::Answer(resp) => Some(resp),
+        Route::Drop => None,
+        Route::Upstream(upstream) => proxy_udp(datagram, upstream).await,
+    }
+}
+
+/// Answers `datagram` from the store without waiting on anything, or says
+/// it goes upstream.
+fn route_query<R: Records>(
+    datagram: &[u8],
+    store: &Arc<RwLock<R>>,
+    upstream: Option<SocketAddr>,
+    source: IpAddr,
+    local_only: &LocalOnlySources,
+) -> Route {
     let q = match Question::parse(datagram) {
         Ok(q) => q,
         Err(()) => {
             debug!("dropping malformed DNS datagram");
-            return None;
+            return Route::Drop;
         }
     };
     // Local names are answered locally for every query type — never
@@ -316,7 +352,7 @@ async fn handle_query<R: Records>(
         debug!(name = %q.name, found = ips.len(), "dns: overlay query");
         // NOERROR even when empty: never NXDOMAIN for overlay names, so
         // containers don't retry search domains (Docker DNS semantics).
-        return Some(build_response(datagram, &q, &ips, RCODE_NOERROR));
+        return Route::Answer(build_response(datagram, &q, &ips, RCODE_NOERROR));
     }
     // A source that is not a plain IPv4 address cannot be a listed task, and
     // a poisoned set must fail closed: REFUSED, never an upstream query.
@@ -329,12 +365,11 @@ async fn handle_query<R: Records>(
     };
     if confined {
         debug!(name = %q.name, %source, "dns: non-local query refused under a required egress policy");
-        return Some(build_response(datagram, &q, &[], RCODE_REFUSED));
+        return Route::Answer(build_response(datagram, &q, &[], RCODE_REFUSED));
     }
-    if let Some(upstream) = upstream {
-        proxy_udp(datagram, upstream).await
-    } else {
-        Some(build_response(datagram, &q, &[], RCODE_REFUSED))
+    match upstream {
+        Some(upstream) => Route::Upstream(upstream),
+        None => Route::Answer(build_response(datagram, &q, &[], RCODE_REFUSED)),
     }
 }
 
@@ -978,20 +1013,25 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// A query waiting on a silent upstream must not hold up the next one.
+    /// Upstream queries waiting on a silent upstream are capped, and they
+    /// never hold up a local name.
     ///
-    /// The upstream socket below never answers, so the proxied query waits
-    /// out `UPSTREAM_TIMEOUT` (3 s). The overlay query that follows it must
-    /// be answered from the store straight away: a server that answered one
-    /// query at a time would hold the overlay query behind the slow one.
+    /// The upstream below receives but never answers, so every proxied query
+    /// waits out `UPSTREAM_TIMEOUT` (3 s). More than the cap are sent; only
+    /// the cap reach the upstream, and a local name still answers at once.
     #[tokio::test]
-    async fn a_slow_query_does_not_hold_up_the_next_one() {
-        // An upstream that receives but never answers.
+    async fn a_local_name_answers_while_capped_upstream_queries_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let silent_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = silent_upstream.local_addr().unwrap();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let reached_upstream = Arc::clone(&reached);
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
-            while silent_upstream.recv_from(&mut buf).await.is_ok() {}
+            while silent_upstream.recv_from(&mut buf).await.is_ok() {
+                reached_upstream.fetch_add(1, Ordering::SeqCst);
+            }
         });
 
         let mut store = DnsStore::new();
@@ -1009,37 +1049,46 @@ mod tests {
         .unwrap();
         let addr = server.local_addrs()[0];
 
-        // The slow query: a name outside the overlay goes to the upstream
-        // that never answers.
-        let slow = tokio::spawn(async move {
-            query_udp(addr, &encode_query(0x11, "slow.example.com", QTYPE_A)).await
-        });
-        // Give the server time to pick the slow query up and start waiting.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // More external lookups than the cap, none of them ever answered.
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for id in 0..(MAX_UPSTREAM_QUERIES + 40) as u16 {
+            client
+                .send_to(&encode_query(id, "slow.example.com", QTYPE_A), addr)
+                .await
+                .unwrap();
+        }
+        // Wait for the proxied queries to reach the upstream, then a little
+        // longer for any over the cap that would wrongly follow.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while reached.load(Ordering::SeqCst) < MAX_UPSTREAM_QUERIES
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reached.load(Ordering::SeqCst), MAX_UPSTREAM_QUERIES);
 
-        // The overlay query that follows must not wait for the slow one.
+        // Every upstream slot is taken; the local name must not wait.
         let started = std::time::Instant::now();
         let fast = tokio::time::timeout(
             Duration::from_secs(1),
             query_udp(
                 addr,
-                &encode_query(0x12, "web.plant-7.minga.local", QTYPE_A),
+                &encode_query(0xbeef, "web.plant-7.minga.local", QTYPE_A),
             ),
         )
         .await
-        .expect("the overlay query waited behind the slow one");
+        .expect("the local query waited behind the upstream ones");
+        let elapsed = started.elapsed();
         let parsed = parse_response(&fast);
-        assert_eq!(parsed.id, 0x12);
+        assert_eq!(parsed.id, 0xbeef);
         assert_eq!(parsed.rcode, RCODE_NOERROR);
         assert_eq!(parsed.ips, vec![Ipv4Addr::new(10, 100, 1, 10)]);
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the overlay query took {:?}",
-            started.elapsed()
+            elapsed < Duration::from_millis(50),
+            "the local query took {elapsed:?}"
         );
 
         server.shutdown().await;
-        // The slow query gives up on its own; the server is gone either way.
-        let _ = slow.await;
     }
 }
