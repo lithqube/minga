@@ -206,6 +206,37 @@ async fn export_then_import_restores_desired_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_then_import_covers_every_tenant() {
+    let (a, a_url, _a_dir) = cluster().await;
+    deploy(&a_url);
+    a.create_tenant(minga_state::types::Tenant {
+        nats_revoked_user_public_keys: Vec::new(),
+        id: "acme".into(),
+        name: "Acme".into(),
+        quotas: Default::default(),
+        created_at: 1,
+        generation: 1,
+    })
+    .await
+    .unwrap();
+    let mut theirs = sorted_services(&a).await.remove(0);
+    theirs.id = "acme.web".into();
+    theirs.tenant_id = "acme".into();
+    theirs.networks.clear();
+    a.upsert_service(theirs).await.unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let file = export(&a_url, &out_dir);
+
+    let (b, b_url, _b_dir) = cluster().await;
+    let (ok, out, err) = import(&b_url, &file, &[]);
+    assert!(ok, "import failed:\n{out}{err}");
+    assert!(b.get_tenant("acme").await.unwrap().is_some());
+    let a_services = sorted_services(&a).await;
+    assert_eq!(a_services.len(), 3);
+    assert_eq!(sorted_services(&b).await, a_services);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_conflicts_without_overwrite_and_replaces_with_it() {
     let (a, a_url, _a_dir) = cluster().await;
     deploy(&a_url);
