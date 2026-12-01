@@ -400,7 +400,23 @@ impl StateStore {
             implemented_apply_rules,
         };
         if initialized {
-            let default_tenant = Tenant {
+            store.ensure_default_tenant().await?;
+        }
+        // Not awaited: a manager no leader replicates to can never finish it.
+        store.replay_purge = replay_floor
+            .map(|floor| tokio::spawn(purge_replay_floor(store.raft.clone(), node_id, floor)));
+        Ok(store)
+    }
+
+    /// Creates the `default` tenant unless this node already holds it.
+    ///
+    /// A restart must not depend on reaching a leader: the one openraft reports
+    /// comes from the vote on disk and may be down, and electing the next may
+    /// need this node (#341). So a write that does not get through is retried,
+    /// and only the state machine's answer or a stopped Raft ends the open.
+    async fn ensure_default_tenant(&self) -> Result<(), StateError> {
+        while self.get_tenant(DEFAULT_TENANT_ID).await?.is_none() {
+            let tenant = Tenant {
                 nats_revoked_user_public_keys: Vec::new(),
                 id: DEFAULT_TENANT_ID.to_owned(),
                 name: DEFAULT_TENANT_ID.to_owned(),
@@ -408,15 +424,23 @@ impl StateStore {
                 created_at: crate::types::unix_now(),
                 generation: 0,
             };
-            match store.create_tenant(default_tenant).await {
-                Ok(()) | Err(StateError::Conflict(_)) => {}
-                Err(error) => return Err(error),
+            match self.propose(StateCommand::CreateTenant(tenant)).await {
+                Ok(StateResponse::Error(message)) => return Err(command_error(message)),
+                // Created, or another manager created it first.
+                Ok(_) => break,
+                Err(error) => {
+                    let running = self.raft.metrics().borrow().running_state.clone();
+                    running.map_err(|fatal| StateError::Fatal(fatal.to_string()))?;
+                    tracing::warn!(
+                        node_id = self.node_id,
+                        %error,
+                        "cannot create the default tenant yet; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
         }
-        // Not awaited: a manager no leader replicates to can never finish it.
-        store.replay_purge = replay_floor
-            .map(|floor| tokio::spawn(purge_replay_floor(store.raft.clone(), node_id, floor)));
-        Ok(store)
+        Ok(())
     }
 
     /// This node's Raft ID.

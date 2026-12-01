@@ -724,6 +724,7 @@ async fn managers_behind_the_purged_log_catch_up_by_snapshot() {
 
 const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
 const RAFT_LOGS: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_logs");
+const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
 
 /// A stopped manager's Raft log file. Its tasks drop the file a moment after
 /// `shutdown` returns.
@@ -1023,4 +1024,125 @@ fn hold_purge_pending(dir: &Path) {
             .unwrap();
     }
     tx.commit().unwrap();
+}
+
+/// Stops a manager and waits until it has let go of its files and its address.
+async fn stop(store: StateStore, dir: &Path, addr: &str) {
+    store.shutdown().await.unwrap();
+    for file in ["raft_log.redb", "state.redb"] {
+        let path = dir.join(file);
+        eventually("a stopped manager closes its databases", || async {
+            redb::Database::open(&path).is_ok()
+        })
+        .await;
+    }
+    eventually("a stopped manager closes its listener", || async {
+        std::net::TcpListener::bind(addr).is_ok()
+    })
+    .await;
+}
+
+/// Stops a follower out of `N` managers, then leaders until quorum is gone, and
+/// restarts the follower. The leader saved on its disk is still down, yet it
+/// must start and give the cluster its quorum back (#341).
+async fn restart_while_the_saved_leader_is_down<const N: usize>(forget_default_tenant: bool) {
+    let addrs = free_addrs::<N>();
+    let dirs: [_; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let mut stores: Vec<Option<StateStore>> = Vec::with_capacity(N);
+    stores.push(Some(
+        StateStore::open(1, &addrs[0], dirs[0].path(), BTreeMap::new())
+            .await
+            .unwrap(),
+    ));
+    for i in 1..N {
+        let id = i as u64 + 1;
+        let joiner = StateStore::open_join(id, &addrs[i], dirs[i].path())
+            .await
+            .unwrap();
+        let running: Vec<&StateStore> = stores.iter().flatten().collect();
+        let leading = leader(&running).await;
+        leading.add_manager(id, addrs[i].clone()).await.unwrap();
+        stores.push(Some(joiner));
+    }
+    for store in stores.iter().flatten() {
+        eventually("every manager knows all voters", || async {
+            store.manager_voters().await.len() == N
+                && store.get_tenant("default").await.unwrap().is_some()
+        })
+        .await;
+    }
+
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    let follower = leader(&running).await.node_id() as usize % N;
+    let store = stores[follower].take().unwrap();
+    stop(store, dirs[follower].path(), &addrs[follower]).await;
+    while stores.iter().flatten().count() > N / 2 {
+        let running: Vec<&StateStore> = stores.iter().flatten().collect();
+        let leading = leader(&running).await.node_id() as usize - 1;
+        let store = stores[leading].take().unwrap();
+        stop(store, dirs[leading].path(), &addrs[leading]).await;
+    }
+
+    if forget_default_tenant {
+        // As on a manager that stopped before it applied the tenant.
+        let db = redb::Database::open(dirs[follower].path().join("state.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        let removed = tx
+            .open_table(TENANTS)
+            .unwrap()
+            .remove("default")
+            .unwrap()
+            .is_some();
+        assert!(removed);
+        tx.commit().unwrap();
+    }
+    let id = follower as u64 + 1;
+    let open = StateStore::open_join(id, &addrs[follower], dirs[follower].path());
+    let restarted = tokio::time::timeout(WAIT, open)
+        .await
+        .expect("the restarted manager did not start in time")
+        .expect("the restarted manager failed to start");
+    stores[follower] = Some(restarted);
+
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    leader(&running)
+        .await
+        .upsert_service(sample_service("recovered"))
+        .await
+        .unwrap();
+    for store in running {
+        eventually("every running manager applies the write", || async {
+            store.get_service("recovered").await.unwrap().is_some()
+        })
+        .await;
+    }
+    for store in stores.into_iter().flatten() {
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_among_three_managers_restores_quorum_without_the_old_leader() {
+    restart_while_the_saved_leader_is_down::<3>(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_among_five_managers_restores_quorum_without_the_old_leaders() {
+    restart_while_the_saved_leader_is_down::<5>(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_without_the_default_tenant_waits_for_the_next_leader() {
+    restart_while_the_saved_leader_is_down::<3>(true).await;
+}
+
+#[tokio::test]
+async fn open_fails_when_its_address_is_taken() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+
+    let opened = StateStore::open(1, &addr, dir.path(), BTreeMap::new()).await;
+
+    assert!(opened.is_err());
 }
