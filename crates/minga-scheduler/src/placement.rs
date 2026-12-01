@@ -14,15 +14,20 @@
 //! service produces new IDs, which is what starts a rollout.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 
 use sha2::{Digest, Sha256};
 
 use minga_state::types::{
     ClusterNode, Network, NetworkId, NodeId, NodeStatus, PortMapping, PortMode, ResourceSpec,
-    Service, ServiceMode, Task, TaskSpec, TaskState, WorkloadKind,
+    Service, ServiceMode, Task, TaskId, TaskSpec, TaskState, WorkloadKind,
 };
 
 use crate::{constraints, netassign};
+
+/// Per network, the addresses of tasks a reconcile pass is about to create,
+/// which the stored tasks do not show yet.
+pub(crate) type Claimed = HashMap<NetworkId, Vec<(TaskId, Ipv4Addr)>>;
 
 /// A node counts for placement if it is active, currently has a bus lease,
 /// and matches all of the service's constraints. Callers filter expired
@@ -120,6 +125,17 @@ pub fn place_service(
     networks: &[Network],
     _now_unix: u64,
 ) -> Vec<Task> {
+    place_around(service, nodes, existing_tasks, networks, &Claimed::new())
+}
+
+/// [`place_service`] that also gives out none of the `claimed` addresses.
+pub(crate) fn place_around(
+    service: &Service,
+    nodes: &[ClusterNode],
+    existing_tasks: &[Task],
+    networks: &[Network],
+    claimed: &Claimed,
+) -> Vec<Task> {
     let eligible: Vec<&ClusterNode> = nodes.iter().filter(|n| is_eligible(n, service)).collect();
 
     if eligible.is_empty() {
@@ -205,9 +221,10 @@ pub fn place_service(
         None => WorkloadKind::Container,
     };
 
-    // One IPAM per joined network, seeded with live allocations: tasks
-    // created in this call cannot collide with existing tasks or each
-    // other. Agent workloads share the host sandbox and get no IPs.
+    // One IPAM per joined network, seeded with live and claimed allocations:
+    // tasks created in this call cannot collide with existing tasks, claimed
+    // addresses or each other. Agent workloads share the host sandbox and get
+    // no IPs.
     let is_agent = service.agent.is_some();
     let mut ipams: Vec<(NetworkId, minga_net::Ipam)> = if is_agent {
         Vec::new()
@@ -228,7 +245,12 @@ pub fn place_service(
                         e
                     })
                     .ok()
-                    .map(|ipam| (net_id.clone(), ipam))
+                    .map(|mut ipam| {
+                        if let Some(taken) = claimed.get(net_id) {
+                            ipam.restore(taken);
+                        }
+                        (net_id.clone(), ipam)
+                    })
             })
             .collect()
     };
@@ -526,6 +548,7 @@ mod tests {
             attachable: false,
             subnet: Some("10.100.1.0/24".to_string()),
             wg_port: None,
+            labels: Default::default(),
         };
         let gateway = minga_net::Cidr::parse("10.100.1.0/24")
             .unwrap()

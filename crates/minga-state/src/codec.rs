@@ -17,16 +17,16 @@
 //! # Format marker
 //!
 //! Each redb file stores [`FORMAT_VERSION`] under [`FORMAT_KEY`] in its
-//! metadata table. Formats v2 through v12 migrate to v13 on open; portable
+//! metadata table. Formats v2 through v13 migrate to v14 on open; portable
 //! snapshots are migrated on import.
 //!
 //! # Wire frame
 //!
 //! A Raft message is `[u32 BE length][u8 FORMAT_VERSION][JSON]`, the length
 //! covering the version byte and the JSON. Since peers reject a different
-//! frame version, v13 requires a coordinated upgrade of every cluster node;
-//! mixed v12/v13 nodes cannot exchange Raft messages. Worker assignments use
-//! the same frame, so a v12 worker refuses a v13 task instead of dropping its
+//! frame version, v14 requires a coordinated upgrade of every cluster node;
+//! mixed v13/v14 nodes cannot exchange Raft messages. Worker assignments use
+//! the same frame, so a v13 worker refuses a v14 task instead of dropping its
 //! state.
 
 use serde::de::DeserializeOwned;
@@ -34,7 +34,11 @@ use serde::Serialize;
 
 /// Version of the persisted and wire format. Bump it for every persisted
 /// field-shape change and add the corresponding migration.
-pub const FORMAT_VERSION: u8 = 13;
+pub const FORMAT_VERSION: u8 = 14;
+
+/// The persisted version immediately before networks, secrets and configs
+/// gained labels.
+pub const V13_FORMAT_VERSION: u8 = 13;
 
 /// The persisted version immediately before tenants gained a generation.
 pub const V12_FORMAT_VERSION: u8 = 12;
@@ -44,10 +48,11 @@ pub const V11_FORMAT_VERSION: u8 = 11;
 
 /// The newest apply-rule level this build implements (ADR 0009).
 ///
-/// Level 1 is every refusal `apply_command` made through v1.3.0-rc.1. A change
-/// that makes an entry fail which an earlier build applied must be gated on
-/// the next level and bump this constant; see the ADR before adding one.
-pub const APPLY_RULES_VERSION: u32 = 1;
+/// Level 1 is every refusal `apply_command` made through v1.3.0-rc.1. Level 2
+/// refuses to remove a secret a service names (#289). A change that makes an
+/// entry fail which an earlier build applied must be gated on the next level
+/// and bump this constant; see the ADR before adding one.
+pub const APPLY_RULES_VERSION: u32 = 2;
 
 /// Metadata key that holds the apply-rule level in force in each redb file.
 /// Absent means level 1.

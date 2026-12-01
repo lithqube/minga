@@ -499,13 +499,13 @@ async fn full_stack_deploy_workflow() {
         .unwrap();
     assert_eq!(resp.status(), 409);
 
-    // --- Step 15: docker secret rm ---
+    // --- Step 15: docker secret rm while myapp_web uses it ---
     let resp = http
         .delete(format!("{base}/v1.41/secrets/myapp_db_password"))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 409);
 
     // --- Step 16: docker config rm ---
     let resp = http
@@ -523,7 +523,14 @@ async fn full_stack_deploy_workflow() {
         .unwrap();
     assert_eq!(resp.status(), 204);
 
-    // --- Step 18: docker network rm, now unused ---
+    // --- Step 18: docker secret rm and network rm, now unused ---
+    let resp = http
+        .delete(format!("{base}/v1.41/secrets/myapp_db_password"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+
     let resp = http
         .delete(format!("{base}/v1.41/networks/myapp_default"))
         .send()

@@ -185,6 +185,7 @@ mod tests {
             attachable: false,
             subnet: subnet.map(String::from),
             wg_port: None,
+            labels: Default::default(),
         }
     }
 

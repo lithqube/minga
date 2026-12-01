@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{
     check_format, APPLY_RULES_KEY, APPLY_RULES_VERSION, FORMAT_KEY, FORMAT_VERSION,
-    V10_FORMAT_VERSION, V11_FORMAT_VERSION, V12_FORMAT_VERSION, V2_FORMAT_VERSION,
-    V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION, V7_FORMAT_VERSION,
-    V8_FORMAT_VERSION, V9_FORMAT_VERSION,
+    V10_FORMAT_VERSION, V11_FORMAT_VERSION, V12_FORMAT_VERSION, V13_FORMAT_VERSION,
+    V2_FORMAT_VERSION, V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION,
+    V7_FORMAT_VERSION, V8_FORMAT_VERSION, V9_FORMAT_VERSION,
 };
 use crate::command::{ObjectKind, StateCommand, StateResponse};
 use crate::types::*;
@@ -162,6 +162,42 @@ fn network_has_live_tasks(
         }
     }
     Ok(false)
+}
+
+/// The apply-rule level from which the apply refuses to remove a secret a
+/// service names (ADR 0009, #289).
+pub(crate) const SECRET_IN_USE_RULES: u32 = 2;
+
+/// Why secret `id` of `tenant_id` cannot be removed: one of the tenant's
+/// services names it, in its spec or a rollback revision it keeps. Another
+/// tenant's service never blocks it.
+pub(crate) fn secret_in_use<'a>(
+    id: &str,
+    tenant_id: &str,
+    services: impl IntoIterator<Item = &'a Service>,
+) -> Option<String> {
+    services
+        .into_iter()
+        .filter(|service| service.tenant_id == tenant_id)
+        .find(|service| {
+            std::iter::successors(Some(*service), |spec| spec.previous.as_deref())
+                .any(|spec| secret_references(spec).iter().any(|secret| secret == id))
+        })
+        .map(|service| format!("secret {id} is in use by service {}", service.id))
+}
+
+#[allow(clippy::result_large_err)]
+fn all_services(tx: &redb::WriteTransaction) -> Result<Vec<Service>, StorageError<u64>> {
+    let table = tx.open_table(SERVICES_TABLE).map_err(sm_io_err)?;
+    let mut services = Vec::new();
+    for row in table.iter().map_err(sm_io_err)? {
+        let (_, value) = row.map_err(sm_io_err)?;
+        services.push(
+            crate::codec::decode(value.value())
+                .map_err(|e| sm_storage_err(ErrorSubject::Store, ErrorVerb::Read, e))?,
+        );
+    }
+    Ok(services)
 }
 
 /// Whether `net`'s subnet overlaps the stored subnet of another network, in
@@ -594,8 +630,7 @@ fn apply_rules_in(tx: &redb::WriteTransaction) -> Result<u32, StorageError<u64>>
 
 /// True when the rule introduced at `since` applies to the entry being
 /// applied. A new refusal calls this with its own level and returns the old
-/// result below it. Unused until the first release that adds a refusal.
-#[cfg_attr(not(test), allow(dead_code))]
+/// result below it.
 #[allow(clippy::result_large_err)]
 fn rule_in_force(tx: &redb::WriteTransaction, since: u32) -> Result<bool, StorageError<u64>> {
     Ok(apply_rules_in(tx)? >= since)
@@ -689,6 +724,7 @@ impl RedbStateMachine {
             || stored.as_deref() == Some(&[V10_FORMAT_VERSION])
             || stored.as_deref() == Some(&[V11_FORMAT_VERSION])
             || stored.as_deref() == Some(&[V12_FORMAT_VERSION])
+            || stored.as_deref() == Some(&[V13_FORMAT_VERSION])
         {
             migrate_state(&tx)?;
         } else {
@@ -1350,6 +1386,13 @@ impl RedbStateMachine {
                     .map_err(|e| sm_storage_err(ErrorSubject::Store, ErrorVerb::Read, e))?;
                 match owner {
                     Some(owner) if owner.tenant_id == *tenant_id => {
+                        // Like Docker, a secret in use stays.
+                        if *kind == ObjectKind::Secret && rule_in_force(tx, SECRET_IN_USE_RULES)? {
+                            if let Some(refusal) = secret_in_use(id, tenant_id, &all_services(tx)?)
+                            {
+                                return Ok(StateResponse::Conflict(refusal));
+                            }
+                        }
                         t.remove(id.as_str()).map_err(sm_io_err)?;
                         Ok(StateResponse::Ok)
                     }
@@ -2410,6 +2453,7 @@ mod tests {
                 attachable: true,
                 subnet: Some(subnet.into()),
                 wg_port: None,
+                labels: Default::default(),
             })
         };
         for sm in &replicas {
@@ -2472,6 +2516,100 @@ mod tests {
         }
     }
 
+    /// #289: removing a secret a service names answered `Ok` at level 1, so an
+    /// entry committed then must replay that way. From level 2 it is refused,
+    /// for the owner's services only.
+    #[test]
+    fn removing_a_used_secret_is_refused_only_from_apply_rule_level_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = |id: &str| {
+            StateCommand::UpsertSecret(Secret {
+                id: id.into(),
+                tenant_id: "default".into(),
+                name: id.into(),
+                labels: Default::default(),
+            })
+        };
+        let remove = |id: &str| StateCommand::RemoveOwned {
+            kind: ObjectKind::Secret,
+            id: id.into(),
+            tenant_id: "default".into(),
+        };
+        let service = |id: &str, tenant: &str, secret: &str, earlier: &str| {
+            let spec = |secret: &str| -> Service {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "tenant_id": tenant, "name": id, "image": "a:1",
+                    "replicas": 0, "mode": "Replicated", "constraints": [], "env": {},
+                    "ports": [], "networks": [],
+                    "resources": {"cpus": 0.0, "memory_bytes": 0, "gpus": 0},
+                    "secrets": [{"secret_id": secret, "target": "/run/secrets/x"}],
+                }))
+                .unwrap()
+            };
+            let mut service = spec(secret);
+            service.previous = Some(Box::new(spec(earlier)));
+            StateCommand::UpsertService(service)
+        };
+        let tenant = |id: &str| {
+            StateCommand::CreateTenant(Tenant {
+                id: id.into(),
+                name: id.into(),
+                quotas: Default::default(),
+                nats_revoked_user_public_keys: Vec::new(),
+                created_at: 1,
+                generation: 0,
+            })
+        };
+        let in_use =
+            |id: &str| StateResponse::Conflict(format!("secret {id} is in use by service web"));
+        let log = [
+            (tenant("default"), StateResponse::Ok),
+            (tenant("other"), StateResponse::Ok),
+            // Dangling references another tenant holds, written before the
+            // secrets exist, must not block their owner.
+            (
+                service("other.web", "other", "loose", "loose"),
+                StateResponse::Ok,
+            ),
+            (secret("used"), StateResponse::Ok),
+            (secret("earlier"), StateResponse::Ok),
+            (secret("loose"), StateResponse::Ok),
+            (
+                service("web", "default", "used", "earlier"),
+                StateResponse::Ok,
+            ),
+            // Level 1: as the build that committed it answered.
+            (remove("used"), StateResponse::Ok),
+            (secret("used"), StateResponse::Ok),
+            (StateCommand::SetApplyRules { level: 2 }, StateResponse::Ok),
+            (remove("used"), in_use("used")),
+            (remove("earlier"), in_use("earlier")),
+            (remove("loose"), StateResponse::Ok),
+            // Another tenant's removal learns nothing.
+            (
+                StateCommand::RemoveOwned {
+                    kind: ObjectKind::Secret,
+                    id: "used".into(),
+                    tenant_id: "other".into(),
+                },
+                StateResponse::NotFound,
+            ),
+            (StateCommand::RemoveService("web".into()), StateResponse::Ok),
+            (remove("used"), StateResponse::Ok),
+            (remove("earlier"), StateResponse::Ok),
+        ];
+        for name in ["live.redb", "rebuilt.redb"] {
+            let sm = RedbStateMachine::open(dir.path().join(name)).unwrap();
+            for (index, (command, expected)) in log.iter().enumerate() {
+                assert_eq!(
+                    &apply(&sm, command.clone()),
+                    expected,
+                    "{name}, entry {index}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn apply_rules_only_go_up_and_never_past_what_the_build_implements() {
         let dir = tempfile::tempdir().unwrap();
@@ -2494,7 +2632,7 @@ mod tests {
         let db = sm.db.lock().unwrap();
         let tx = db.begin_write().unwrap();
         assert!(
-            RedbStateMachine::apply_command(&tx, &StateCommand::SetApplyRules { level: 2 })
+            RedbStateMachine::apply_command(&tx, &StateCommand::SetApplyRules { level: 3 })
                 .is_err()
         );
         drop(tx);
@@ -2507,11 +2645,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sm.redb");
         let mut sm = RedbStateMachine::open(&path).unwrap();
-        // A snapshot written by a build that already implements level 2.
+        // A snapshot written by a build that already implements level 3.
         let mut value: serde_json::Value =
             crate::codec::decode(snapshot_of(&mut sm).snapshot.get_ref()).unwrap();
         assert_eq!(value["apply_rules"], 1);
-        value["apply_rules"] = 2.into();
+        value["apply_rules"] = 3.into();
         let newer = Cursor::new(crate::codec::encode(&value).unwrap());
         let meta = snapshot_of(&mut sm).meta;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2533,13 +2671,13 @@ mod tests {
             let tx = db.begin_write().unwrap();
             {
                 let mut t = tx.open_table(SM_META_TABLE).unwrap();
-                t.insert(APPLY_RULES_KEY, b"2".as_slice()).unwrap();
+                t.insert(APPLY_RULES_KEY, b"3".as_slice()).unwrap();
             }
             tx.commit().unwrap();
         }
         let carried: StateSnapshot =
             crate::codec::decode(snapshot_of(&mut sm).snapshot.get_ref()).unwrap();
-        assert_eq!(carried.apply_rules, 2);
+        assert_eq!(carried.apply_rules, 3);
         drop(sm);
         assert!(RedbStateMachine::open(&path).is_err());
     }

@@ -44,7 +44,7 @@ fails closed when it cannot check something. Its diagnostics endpoints are new
 in 1.3.0, so run it against an upgraded manager, not a 1.2.0 one.
 
 **State migrates in place, one way.** 1.2.0 state is format 2; 1.3.0 is format
-13. Opening a store migrates state and Raft logs from v2 through v12, and a
+14. Opening a store migrates state and Raft logs from v2 through v13, and a
 binary of an older format refuses a store of a newer one. Nodes of different
 formats refuse each other's Raft messages, so every node must change together.
 Take the backup in [docs/backup.md](backup.md) first, including the Raft data
@@ -459,7 +459,13 @@ not been rehearsed.
 - **Network removal** returns 409 while a service, a rollback revision or a
   running task still uses the network. `minga-ctl stack rm --with` waits up to
   15 seconds for the stack's tasks to be reaped.
-- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP is accepted and stored but not published (#162). State is format 13 (tenant generation, #203), so every node changes together.
+- **Secret removal** returns 409 while a service or its rollback revision names
+  the secret, once the manager has it (see
+  [apply rules](#apply-rules-raise-the-level-to-2) for the guarantee).
+- **`docker stack rm`** removes the secrets, configs and networks that carry the
+  stack's label, and no others (#289). Objects imported from 1.2.0 have no
+  labels, so remove them by hand.
+- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP is accepted and stored but not published (#162). State is format 14 (tenant generation, #203; object labels, #289), so every node changes together.
 - **Unreleased builds.** Entries in the changelog marked "upgrade action
   needed" also describe changes between unreleased builds of `main`: the
   per-tenant assignment buckets, the NATS operator/JWT mode and the worker ACL
@@ -467,15 +473,19 @@ not been rehearsed.
   follow those entries, including the flag-day order for the assignment
   buckets and the deletion of the old shared `KV_MINGA_ASSIGN` stream.
 
-### Later upgrades: apply rules
+### Apply rules: raise the level to 2
 
 1.3.0 adds a replicated apply-rule level ([ADR 0009](adr/0009-raft-apply-rule-versions.md)).
-It starts at 1, which is every apply-time refusal in this release, so **an
-upgrade to 1.3.0 has no step for it**. The level exists for the first later
-release that adds a refusal to the Raft apply, because a manager that replays
-the log (a new or replaced manager) or runs a newer build would otherwise
-answer a committed entry with an error that an older manager applied as `Ok`.
-That release's notes will name the step. The order is:
+The level exists because a manager that replays the log (a new or replaced
+manager) or runs a newer build would otherwise answer a committed entry with an
+error that an older manager applied as `Ok`. It starts at 1, on a new cluster
+too. Level 2 is one refusal: the Raft apply does not remove a secret that a
+service names (#289). Below level 2 only the manager that serves the delete
+checks it, against its own copy of the state, so a delete that races a service
+write or reaches a lagging follower can get the wrong answer. At either level,
+a service write accepted just before the delete committed is still stored and
+refers to the removed secret. **After every upgrade to 1.3.0, raise the level
+to 2:**
 
 1. Upgrade every manager. Until the level is raised, the new build applies
    every entry by the old rules, so managers of different builds that share a
@@ -487,12 +497,12 @@ That release's notes will name the step. The order is:
 
    ```bash
    minga-ctl info                                  # level in force, level each manager implements
-   minga-ctl upgrade apply-rules --to N --yes      # omit --to for the highest level the manager you reach implements
+   minga-ctl upgrade apply-rules --to 2 --yes
    ```
 
    `info` and `upgrade preflight` show the level in force and the level each
    manager's build implements. `upgrade apply-rules` refuses unless every
-   manager reports a build that implements `N`, and a manager that does not
+   manager reports a build that implements the level, and a manager that does not
    answer counts as behind. The manager checks again before it proposes the
    raise, so the refusal does not rest on the client. It goes through Raft as
    one `SetApplyRules` entry, and each raise is logged with the caller's name.
@@ -506,10 +516,10 @@ manager back to a build from before 1.3.0 after one. A manager added after the
 raise that runs an older build also stops at that entry when it replays the
 log, so add managers only with a build that implements the level in force.
 
-A unit test replays a log on a live and on a rebuilt replica and shows the
-same results before and after a raise. Tests with two managers on different
+Unit tests replay a log on a live and on a rebuilt replica and show the
+same results before and after a raise, for the level-2 rule too. Tests with two managers on different
 maximum levels show the refusal, through the store, the API and `minga-ctl`.
-No live rolling upgrade has exercised it, and no rule is gated yet.
+No live rolling upgrade has exercised it.
 
 ## Known issues and limits in this candidate
 

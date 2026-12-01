@@ -1430,8 +1430,8 @@ mod tests {
         let (router, store, _dir) = admin_router().await;
         let expected = serde_json::json!({
             "level": 1,
-            "implemented": 1,
-            "managers": [{"id": 1, "implemented": 1}],
+            "implemented": 2,
+            "managers": [{"id": 1, "implemented": 2}],
         });
 
         let req = identity_request("GET", "/minga/apply-rules", "", "ops", ApiRole::Admin, "*");
@@ -1448,18 +1448,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, expected);
 
-        // This build implements level 1 only, so a raise past it is a conflict.
+        // This build implements up to level 2, so a raise past it is a conflict.
         let req = identity_request(
             "POST",
             "/minga/apply-rules",
-            r#"{"level":2}"#,
+            r#"{"level":3}"#,
             "ops",
             ApiRole::Admin,
             "*",
         );
         let (status, body) = send_request(router.clone(), req).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert!(body["message"].as_str().unwrap().contains("up to level 1"));
+        assert!(body["message"].as_str().unwrap().contains("up to level 2"));
 
         // Raising to the level in force answers with the status.
         let req = identity_request(
@@ -1502,7 +1502,7 @@ mod tests {
         let store2 = Arc::new(StateStore::open_join(2, &addr2, dir2.path()).await.unwrap());
         store1.add_manager(2, addr2).await.unwrap();
         // Manager 1 is upgraded to a build that implements level 2; manager 2 is not.
-        store1.pretend_implemented_apply_rules(2);
+        store2.pretend_implemented_apply_rules(1);
         let router = build_router_with_bus_and_auth(
             store1.clone(),
             MemoryBus::new(),
@@ -3520,6 +3520,7 @@ mod tests {
                 attachable: true,
                 subnet: Some("10.20.0.0/24".into()),
                 wg_port: None,
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -4331,6 +4332,7 @@ mod tests {
                     id: id("key"),
                     tenant_id: tenant.into(),
                     name: "key".into(),
+                    labels: [("com.docker.stack.namespace".into(), "shop".into())].into(),
                 })
                 .await
                 .unwrap();
@@ -4339,6 +4341,7 @@ mod tests {
                     id: id("conf"),
                     tenant_id: tenant.into(),
                     name: "conf".into(),
+                    labels: [("com.docker.stack.namespace".into(), "shop".into())].into(),
                 })
                 .await
                 .unwrap();
@@ -4351,6 +4354,7 @@ mod tests {
                     attachable: false,
                     subnet: None,
                     wg_port: None,
+                    labels: [("com.docker.stack.namespace".into(), "shop".into())].into(),
                 })
                 .await
                 .unwrap();

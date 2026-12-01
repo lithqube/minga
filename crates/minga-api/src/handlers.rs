@@ -2503,7 +2503,7 @@ pub async fn list_networks(
         .iter()
         .filter(|n| name_matches(&n.name, &name_filters))
         .filter(|n| id_filters.is_empty() || id_filters.iter().any(|f| f == &n.id))
-        .filter(|_| label_filters.is_empty()) // Minga networks don't have labels yet
+        .filter(|n| models::labels_match(&n.labels, &label_filters))
         .map(translate::network_to_docker)
         .collect();
 
@@ -2621,6 +2621,7 @@ pub async fn list_secrets(
     let filters = models::parse_filters(query.filters.as_deref());
     let name_filters = filters.get("name").cloned().unwrap_or_default();
     let id_filters = filters.get("id").cloned().unwrap_or_default();
+    let label_filters = label_filters(&filters);
 
     let secrets: Vec<_> = app
         .store
@@ -2633,6 +2634,7 @@ pub async fn list_secrets(
         .iter()
         .filter(|s| name_matches(&s.name, &name_filters))
         .filter(|s| id_filters.is_empty() || id_filters.iter().any(|f| f == &s.id))
+        .filter(|s| models::labels_match(&s.labels, &label_filters))
         .map(translate::secret_to_docker)
         .collect();
 
@@ -2727,6 +2729,7 @@ pub async fn list_configs(
     let filters = models::parse_filters(query.filters.as_deref());
     let name_filters = filters.get("name").cloned().unwrap_or_default();
     let id_filters = filters.get("id").cloned().unwrap_or_default();
+    let label_filters = label_filters(&filters);
 
     let configs: Vec<_> = app
         .store
@@ -2739,6 +2742,7 @@ pub async fn list_configs(
         .iter()
         .filter(|c| name_matches(&c.name, &name_filters))
         .filter(|c| id_filters.is_empty() || id_filters.iter().any(|f| f == &c.id))
+        .filter(|c| models::labels_match(&c.labels, &label_filters))
         .map(translate::config_to_docker)
         .collect();
 
@@ -3206,6 +3210,254 @@ mod tests {
         }
     }
 
+    /// The IDs each list `docker stack rm <stack>` makes returns, sorted:
+    /// services, secrets, configs, networks.
+    async fn stack_objects(app: &Arc<AppState>, tenant: &str, stack: &str) -> [Vec<String>; 4] {
+        let query = || {
+            serde_json::json!({
+                "filters": format!(r#"{{"label":{{"com.docker.stack.namespace={stack}":true}}}}"#)
+            })
+        };
+        let app = || State(app.clone());
+        let Json(services) = list_services(
+            app(),
+            caller_in(tenant),
+            Query(serde_json::from_value(query()).unwrap()),
+        )
+        .await
+        .unwrap();
+        let Json(secrets) = list_secrets(
+            app(),
+            caller_in(tenant),
+            Query(serde_json::from_value(query()).unwrap()),
+        )
+        .await
+        .unwrap();
+        let Json(configs) = list_configs(
+            app(),
+            caller_in(tenant),
+            Query(serde_json::from_value(query()).unwrap()),
+        )
+        .await
+        .unwrap();
+        let Json(networks) = list_networks(
+            app(),
+            caller_in(tenant),
+            Query(serde_json::from_value(query()).unwrap()),
+        )
+        .await
+        .unwrap();
+        let mut ids: [Vec<String>; 4] = [
+            services.into_iter().map(|s| s.ID).collect(),
+            secrets.into_iter().map(|s| s.ID).collect(),
+            configs.into_iter().map(|c| c.ID).collect(),
+            networks.into_iter().map(|n| n.ID).collect(),
+        ];
+        for list in &mut ids {
+            list.sort();
+        }
+        ids
+    }
+
+    /// One object of each kind, labelled as `docker stack deploy` labels them.
+    async fn deploy_labelled_stack(app: &Arc<AppState>, tenant: &str, stack: &str) {
+        let labels = serde_json::json!({"com.docker.stack.namespace": stack});
+        let name = |kind: &str| format!("{stack}_{kind}");
+        let _ = create_network(
+            State(app.clone()),
+            caller_in(tenant),
+            net_req(&name("net"), serde_json::json!({"Labels": labels})),
+        )
+        .await
+        .unwrap();
+        let _ = create_secret(
+            State(app.clone()),
+            caller_in(tenant),
+            body(serde_json::json!({"Name": name("key"), "Labels": labels})),
+        )
+        .await
+        .unwrap();
+        let _ = create_config(
+            State(app.clone()),
+            caller_in(tenant),
+            body(serde_json::json!({"Name": name("conf"), "Labels": labels, "Data": ""})),
+        )
+        .await
+        .unwrap();
+        let mut service = named_service(&name("web"), &name("net"), &name("key"));
+        service["Labels"] = labels;
+        let _ = create_service(State(app.clone()), caller_in(tenant), body(service))
+            .await
+            .unwrap();
+    }
+
+    /// #289: `docker stack rm` removes whatever its label filters return, so a
+    /// list that ignores them deletes the whole tenant's objects.
+    #[tokio::test]
+    async fn docker_stack_rm_removes_the_named_stack_and_nothing_else() {
+        let (app, _dir) = app_with_node(1.0).await;
+        for tenant in ["acme", "beta"] {
+            add_tenant(&app, tenant).await;
+            for stack in ["shop", "blog"] {
+                deploy_labelled_stack(&app, tenant, stack).await;
+            }
+        }
+        // Declared by hand: no stack owns it.
+        let _ = create_secret(
+            State(app.clone()),
+            caller_in("acme"),
+            body(serde_json::json!({"Name": "shared"})),
+        )
+        .await
+        .unwrap();
+        let ids = |tenant: &str, stack: &str| {
+            ["web", "key", "conf", "net"].map(|kind| vec![format!("{tenant}.{stack}_{kind}")])
+        };
+        for tenant in ["acme", "beta"] {
+            for stack in ["shop", "blog"] {
+                assert_eq!(
+                    stack_objects(&app, tenant, stack).await,
+                    ids(tenant, stack),
+                    "{tenant}/{stack}"
+                );
+            }
+        }
+        let Json(secret) = get_secret(
+            State(app.clone()),
+            caller_in("acme"),
+            version_path("shop_key"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret.Spec.Labels["com.docker.stack.namespace"], "shop");
+        let Json(config) = get_config(
+            State(app.clone()),
+            caller_in("acme"),
+            version_path("shop_conf"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.Spec.Labels["com.docker.stack.namespace"], "shop");
+        let Json(network) = get_network(
+            State(app.clone()),
+            caller_in("acme"),
+            version_path("shop_net"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(network.Labels["com.docker.stack.namespace"], "shop");
+
+        // The CLI's order: services, secrets, configs, networks.
+        let [services, secrets, configs, networks] = stack_objects(&app, "acme", "shop").await;
+        let app_state = || State(app.clone());
+        for id in &services {
+            delete_service(app_state(), caller_in("acme"), version_path(id))
+                .await
+                .unwrap();
+        }
+        for id in &secrets {
+            delete_secret(app_state(), caller_in("acme"), version_path(id))
+                .await
+                .unwrap();
+        }
+        for id in &configs {
+            delete_config(app_state(), caller_in("acme"), version_path(id))
+                .await
+                .unwrap();
+        }
+        for id in &networks {
+            delete_network(app_state(), caller_in("acme"), version_path(id))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            stack_objects(&app, "acme", "shop").await,
+            <[Vec<String>; 4]>::default()
+        );
+        for (tenant, stack) in [("acme", "blog"), ("beta", "shop"), ("beta", "blog")] {
+            assert_eq!(
+                stack_objects(&app, tenant, stack).await,
+                ids(tenant, stack),
+                "{tenant}/{stack}"
+            );
+        }
+        assert!(app.store.get_secret("acme.shared").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_secret_a_service_or_its_rollback_names_is_not_removed() {
+        let (app, _dir) = app_with_node(1.0).await;
+        for tenant in ["acme", "beta"] {
+            add_tenant(&app, tenant).await;
+        }
+        for name in ["mounted", "earlier", "routed"] {
+            let _ = create_secret(
+                State(app.clone()),
+                caller_in("acme"),
+                body(serde_json::json!({"Name": name})),
+            )
+            .await
+            .unwrap();
+        }
+        let _ = create_network(
+            State(app.clone()),
+            caller_in("acme"),
+            net_req("n", serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        let _ = create_service(
+            State(app.clone()),
+            caller_in("acme"),
+            body(named_service("web", "n", "mounted")),
+        )
+        .await
+        .unwrap();
+        let mut service = app.store.get_service("acme.web").await.unwrap().unwrap();
+        let mut previous = service.clone();
+        previous.secrets = vec![minga_state::types::SecretRef::new(
+            "acme.earlier",
+            "/run/secrets/earlier",
+        )];
+        service.previous = Some(Box::new(previous));
+        service.egress = Some(egress_policy("acme.routed"));
+        app.store.upsert_service(service).await.unwrap();
+
+        for name in ["mounted", "earlier", "routed"] {
+            let delete = |tenant: &'static str, given: String| {
+                delete_secret(State(app.clone()), caller_in(tenant), version_path(&given))
+            };
+            // Another tenant learns nothing, in use or not (ADR 0008 §2).
+            for given in [name.to_string(), format!("acme.{name}")] {
+                let error = delete("beta", given).await.unwrap_err();
+                assert!(matches!(error, ApiError::NotFound(_)), "{error:?}");
+            }
+            let error = delete("acme", name.to_string()).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("secret acme.{name} is in use by service acme.web")
+            );
+            assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+            assert!(app
+                .store
+                .get_secret(format!("acme.{name}"))
+                .await
+                .unwrap()
+                .is_some());
+        }
+
+        delete_service(State(app.clone()), caller_in("acme"), version_path("web"))
+            .await
+            .unwrap();
+        for name in ["mounted", "earlier", "routed"] {
+            let status = delete_secret(State(app.clone()), caller_in("acme"), version_path(name))
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::NO_CONTENT, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn objects_stored_with_a_bare_id_are_still_found_by_name_by_their_tenant_only() {
         let (app, _dir) = app_with_node(1.0).await;
@@ -3218,6 +3470,7 @@ mod tests {
                 id: "legacy".into(),
                 tenant_id: "acme".into(),
                 name: "legacy".into(),
+                labels: Default::default(),
             })
             .await
             .unwrap();
@@ -3296,6 +3549,7 @@ mod tests {
                 id: "app_db".into(),
                 tenant_id: "acme".into(),
                 name: "app_db".into(),
+                labels: Default::default(),
             }],
             configs: vec![],
         })
@@ -4151,6 +4405,7 @@ mod tests {
                     id: id.into(),
                     tenant_id: tenant_id.into(),
                     name: id.into(),
+                    labels: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4481,6 +4736,7 @@ mod tests {
                 id: "acme-key".into(),
                 tenant_id: "acme".into(),
                 name: "acme-key".into(),
+                labels: Default::default(),
             })
             .await
             .unwrap();

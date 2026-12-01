@@ -119,8 +119,12 @@ async fn scale_update_and_rollback_against_a_real_api() {
         assert_eq!(std::fs::read(&revision).unwrap(), first_revision);
     }
 
-    // A scale the API rejects (the referenced secret is gone) keeps the revision.
-    cluster.delete("secrets/shop_db_password").await;
+    // A scale the API rejects (a referenced secret is not declared) keeps the
+    // revision.
+    let declared = cluster.stored("shop.web").await.unwrap();
+    let mut dangling = declared.clone();
+    dangling.secrets[0].secret_id = "shop_gone".into();
+    cluster.store.upsert_service(dangling).await.unwrap();
     let (code, _, err) = run(
         &cluster,
         home,
@@ -130,9 +134,7 @@ async fn scale_update_and_rollback_against_a_real_api() {
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("not declared"), "{err}");
     assert_eq!(std::fs::read(&revision).unwrap(), first_revision);
-    cluster
-        .post("secrets/create", json!({ "Name": "shop_db_password" }))
-        .await;
+    cluster.store.upsert_service(declared).await.unwrap();
 
     // rollback needs a terminal or --yes.
     let (code, _, err) = run(&cluster, home, &["service", "rollback", "shop.web"]).await;
