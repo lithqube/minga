@@ -1268,3 +1268,164 @@ fn hold_purge_pending(dir: &Path) {
     }
     tx.commit().unwrap();
 }
+
+/// Stops a manager and waits until it has let go of its files and its address.
+async fn stop(store: StateStore, dir: &Path, addr: &str) {
+    store.shutdown().await.unwrap();
+    for file in ["raft_log.redb", "state.redb"] {
+        let path = dir.join(file);
+        eventually("a stopped manager closes its databases", || async {
+            redb::Database::open(&path).is_ok()
+        })
+        .await;
+    }
+    eventually("a stopped manager closes its listener", || async {
+        std::net::TcpListener::bind(addr).is_ok()
+    })
+    .await;
+}
+
+/// `N` voting managers, where manager `i + 1` uses `addrs[i]` and `dirs[i]`.
+struct Grown<const N: usize> {
+    addrs: [String; N],
+    dirs: [tempfile::TempDir; N],
+    stores: Vec<Option<StateStore>>,
+}
+
+async fn grown_cluster<const N: usize>() -> Grown<N> {
+    let addrs = free_addrs::<N>();
+    let dirs: [_; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let mut stores: Vec<Option<StateStore>> = Vec::with_capacity(N);
+    stores.push(Some(
+        StateStore::open(1, &addrs[0], dirs[0].path(), BTreeMap::new())
+            .await
+            .unwrap(),
+    ));
+    for i in 1..N {
+        let id = i as u64 + 1;
+        let joiner = StateStore::open_join(id, &addrs[i], dirs[i].path())
+            .await
+            .unwrap();
+        let running: Vec<&StateStore> = stores.iter().flatten().collect();
+        let leading = leader(&running).await;
+        leading.add_manager(id, addrs[i].clone()).await.unwrap();
+        stores.push(Some(joiner));
+    }
+    for store in stores.iter().flatten() {
+        eventually("every manager knows all voters", || async {
+            store.manager_voters().await.len() == N
+                && store.get_tenant("default").await.unwrap().is_some()
+        })
+        .await;
+    }
+    Grown {
+        addrs,
+        dirs,
+        stores,
+    }
+}
+
+/// Stops a follower out of `N` managers, then leaders until quorum is gone, and
+/// restarts the follower. The leader saved on its disk is still down, yet it
+/// must start and give the cluster its quorum back (#341).
+async fn restart_while_the_saved_leader_is_down<const N: usize>() {
+    let Grown {
+        addrs,
+        dirs,
+        mut stores,
+    } = grown_cluster::<N>().await;
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    let follower = leader(&running).await.node_id() as usize % N;
+    let store = stores[follower].take().unwrap();
+    stop(store, dirs[follower].path(), &addrs[follower]).await;
+    while stores.iter().flatten().count() > N / 2 {
+        let running: Vec<&StateStore> = stores.iter().flatten().collect();
+        let leading = leader(&running).await.node_id() as usize - 1;
+        let store = stores[leading].take().unwrap();
+        stop(store, dirs[leading].path(), &addrs[leading]).await;
+    }
+
+    let id = follower as u64 + 1;
+    let open = StateStore::open_join(id, &addrs[follower], dirs[follower].path());
+    let restarted = tokio::time::timeout(WAIT, open)
+        .await
+        .expect("the restarted manager did not start in time")
+        .expect("the restarted manager failed to start");
+    stores[follower] = Some(restarted);
+
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    leader(&running)
+        .await
+        .upsert_service(sample_service("recovered"))
+        .await
+        .unwrap();
+    for store in running {
+        eventually("every running manager applies the write", || async {
+            store.get_service("recovered").await.unwrap().is_some()
+        })
+        .await;
+    }
+    for store in stores.into_iter().flatten() {
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_among_three_managers_restores_quorum_without_the_old_leader() {
+    restart_while_the_saved_leader_is_down::<3>().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_among_five_managers_restores_quorum_without_the_old_leaders() {
+    restart_while_the_saved_leader_is_down::<5>().await;
+}
+
+/// The old leader's own disk names it leader. Without quorum its open neither
+/// fails nor returns, so nothing on it acts as leader, until a second manager
+/// is back (#341).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_leader_without_quorum_waits_for_it() {
+    let Grown {
+        addrs,
+        dirs,
+        mut stores,
+    } = grown_cluster::<3>().await;
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    let old = leader(&running).await.node_id() as usize - 1;
+    let other = (old + 1) % 3;
+    // The leader stops last, so no election moves it.
+    for i in [other, (old + 2) % 3, old] {
+        let store = stores[i].take().unwrap();
+        stop(store, dirs[i].path(), &addrs[i]).await;
+    }
+    let open = |i: usize| StateStore::open_join(i as u64 + 1, &addrs[i], dirs[i].path());
+
+    let alone = open(old);
+    tokio::pin!(alone);
+    // Longer than one write's deadline, so a timed-out write is retried.
+    let early = tokio::time::timeout(Duration::from_secs(12), &mut alone).await;
+    assert!(early.is_err(), "open returned without quorum");
+    let (alone, second) = tokio::time::timeout(WAIT, async { tokio::join!(alone, open(other)) })
+        .await
+        .expect("two of three managers did not start");
+    let (alone, second) = (alone.unwrap(), second.unwrap());
+
+    leader(&[&alone, &second])
+        .await
+        .upsert_service(sample_service("recovered"))
+        .await
+        .unwrap();
+    alone.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn open_fails_when_its_address_is_taken() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+
+    let opened = StateStore::open(1, &addr, dir.path(), BTreeMap::new()).await;
+
+    assert!(opened.is_err());
+}
