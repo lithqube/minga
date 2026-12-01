@@ -75,7 +75,7 @@ pub async fn deploy_stack(
             "Name": net.name,
             "Driver": net.driver,
             "Attachable": net.attachable,
-            "Labels": {"com.docker.stack.namespace": opts.stack},
+            "Labels": net.labels,
         });
         if let Some(subnet) = &net.subnet {
             body["IPAM"] = serde_json::json!({"Config": [{"Subnet": subnet}]});
@@ -101,7 +101,7 @@ pub async fn deploy_stack(
     for secret in &translated.secrets {
         // The service references the stack-prefixed ID; metadata only —
         // values are provisioned on node-local secret stores.
-        let body = serde_json::json!({"Name": secret.id});
+        let body = serde_json::json!({"Name": secret.id, "Labels": secret.labels});
         match post(&client, &base, "secrets/create", &body).await? {
             (201, _) => println!("secret {}: metadata created", secret.id),
             (409, _) => println!("secret {}: already exists", secret.id),
@@ -114,7 +114,7 @@ pub async fn deploy_stack(
         }
     }
     for config in &translated.configs {
-        let body = serde_json::json!({"Name": config.id, "Data": ""});
+        let body = serde_json::json!({"Name": config.id, "Data": "", "Labels": config.labels});
         match post(&client, &base, "configs/create", &body).await? {
             (201, _) => println!("config {}: metadata created", config.id),
             (409, _) => println!("config {}: already exists", config.id),
@@ -309,4 +309,79 @@ async fn count_ready_nodes(client: &reqwest::Client, base: &str) -> Result<usize
                 == Some("ready")
         })
         .count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// What `docker stack rm` finds of a `minga deploy` stack (#289): the
+    /// objects it owns carry the namespace label, `external` ones none.
+    #[tokio::test]
+    async fn a_deploy_stores_the_labels_of_the_objects_the_stack_owns() {
+        const SHOP: &str = r#"
+services:
+  web:
+    image: nginx:1.27
+    networks: [front, theirs]
+    secrets: [key]
+networks:
+  front:
+  theirs:
+    external: true
+secrets:
+  key:
+    external: true
+configs:
+  site:
+    content: x
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            minga_state::StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let server = minga_api::ApiServer::start_with_bus_and_auth(
+            store.clone(),
+            minga_bus::MemoryBus::new(),
+            "127.0.0.1:0",
+            None,
+        )
+        .await
+        .unwrap();
+        let loaded = minga_compose::load(SHOP, &minga_compose::LoadOptions::default()).unwrap();
+        let translated = minga_scheduler::translate_project(&loaded.project, "shop", None).unwrap();
+        let opts = DeployOptions {
+            api_url: format!("http://{}", server.addr()),
+            api_token: None,
+            stack: "shop".into(),
+            wait: Duration::ZERO,
+        };
+        // The cluster has no node, so only the service is rejected.
+        let error = deploy_stack(&translated, &opts).await.unwrap_err();
+        assert!(error.contains("shop.web"), "{error}");
+
+        let stack = HashMap::from([("com.docker.stack.namespace".to_string(), "shop".to_string())]);
+        let label_of = |id: &str| {
+            let store = store.clone();
+            let id = id.to_string();
+            async move {
+                match store.get_network(&id).await.unwrap() {
+                    Some(network) => network.labels,
+                    None => match store.get_secret(&id).await.unwrap() {
+                        Some(secret) => secret.labels,
+                        None => store.get_config(&id).await.unwrap().unwrap().labels,
+                    },
+                }
+            }
+        };
+        assert_eq!(label_of("shop_front").await, stack);
+        assert_eq!(label_of("shop_site").await, stack);
+        assert_eq!(label_of("shop_theirs").await, HashMap::new());
+        assert_eq!(label_of("shop_key").await, HashMap::new());
+        server.shutdown();
+    }
 }

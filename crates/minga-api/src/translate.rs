@@ -693,6 +693,7 @@ pub fn network_create_to_state(req: &models::NetworkCreateRequest) -> Network {
         attachable: req.Attachable.unwrap_or(true),
         subnet,
         wg_port: None,
+        labels: req.Labels.clone(),
     }
 }
 
@@ -704,6 +705,7 @@ pub fn secret_spec_to_state(spec: &models::SecretSpec) -> MingaSecret {
         id: spec.Name.clone(),
         tenant_id: DEFAULT_TENANT_ID.to_owned(),
         name: spec.Name.clone(),
+        labels: spec.Labels.clone(),
     }
 }
 
@@ -713,6 +715,7 @@ pub fn config_spec_to_state(spec: &models::ConfigSpec) -> MingaConfig {
         id: spec.Name.clone(),
         tenant_id: DEFAULT_TENANT_ID.to_owned(),
         name: spec.Name.clone(),
+        labels: spec.Labels.clone(),
     }
 }
 
@@ -1242,7 +1245,7 @@ pub fn network_to_docker(net: &Network) -> models::NetworkResource {
         Internal: false,
         Attachable: net.attachable,
         Ingress: false,
-        Labels: HashMap::new(),
+        Labels: net.labels.clone(),
         Options: HashMap::new(),
         Containers: HashMap::new(),
     }
@@ -1257,7 +1260,7 @@ pub fn secret_to_docker(secret: &MingaSecret) -> models::Secret {
         UpdatedAt: Some(Utc::now()),
         Spec: models::SecretSpecResponse {
             Name: secret.name.clone(),
-            Labels: HashMap::new(),
+            Labels: secret.labels.clone(),
             Templating: None,
             Driver: None,
         },
@@ -1273,7 +1276,7 @@ pub fn config_to_docker(config: &MingaConfig) -> models::Config {
         UpdatedAt: Some(Utc::now()),
         Spec: models::ConfigSpecResponse {
             Name: config.name.clone(),
-            Labels: HashMap::new(),
+            Labels: config.labels.clone(),
             Templating: None,
             Driver: None,
         },
@@ -2750,6 +2753,7 @@ mod tests {
             attachable: true,
             subnet: Some("10.100.0.0/24".to_string()),
             wg_port: None,
+            labels: Default::default(),
         };
         let docker = network_to_docker(&net);
         assert_eq!(docker.Name, "mystack_default");
@@ -2771,6 +2775,7 @@ mod tests {
             attachable: false,
             subnet: None,
             wg_port: None,
+            labels: Default::default(),
         };
         let docker = network_to_docker(&net);
         assert!(docker.IPAM.Config.is_empty());
@@ -2841,6 +2846,7 @@ mod tests {
             id: "sec1".to_string(),
             tenant_id: DEFAULT_TENANT_ID.to_owned(),
             name: "db_password".to_string(),
+            labels: Default::default(),
         };
         let docker = secret_to_docker(&secret);
         assert_eq!(docker.ID, "sec1");
@@ -2853,6 +2859,7 @@ mod tests {
             id: "cfg1".to_string(),
             tenant_id: DEFAULT_TENANT_ID.to_owned(),
             name: "nginx_conf".to_string(),
+            labels: Default::default(),
         };
         let docker = config_to_docker(&config);
         assert_eq!(docker.ID, "cfg1");

@@ -222,6 +222,7 @@ async fn upsert_network_refuses_subnets_the_overlay_must_not_route() {
         attachable: true,
         subnet: Some(subnet.to_string()),
         wg_port: None,
+        labels: Default::default(),
     };
     // Before the manager sets a supernet only the mesh and size rules apply.
     store
@@ -261,6 +262,7 @@ async fn upsert_network_refuses_a_subnet_another_network_holds() {
         attachable: true,
         subnet: subnet.map(String::from),
         wg_port: None,
+        labels: Default::default(),
     };
     store
         .upsert_network(net("a", Some("10.100.5.0/24")))
@@ -314,6 +316,7 @@ async fn a_network_with_a_live_task_cannot_be_removed() {
         attachable: true,
         subnet: Some("10.100.5.0/24".to_string()),
         wg_port: None,
+        labels: Default::default(),
     };
     store.upsert_network(net.clone()).await.unwrap();
     let mut task = sample_task("t1", "orphan", 1);
@@ -325,7 +328,8 @@ async fn a_network_with_a_live_task_cannot_be_removed() {
         .remove_network("net".into(), "default")
         .await
         .unwrap_err();
-    assert!(matches!(error, StateError::Conflict(_)), "{error:?}");
+    assert!(matches!(error, StateError::InUse(_)), "{error:?}");
+    assert_eq!(error.to_string(), "network net is in use by a task");
     assert!(store.get_network("net").await.unwrap().is_some());
 
     // Once the task is terminal the network goes, and its subnet is free again.
@@ -333,6 +337,45 @@ async fn a_network_with_a_live_task_cannot_be_removed() {
     store.upsert_task(task).await.unwrap();
     store.remove_network("net".into(), "default").await.unwrap();
     assert!(store.get_network("net").await.unwrap().is_none());
+    store.shutdown().await.unwrap();
+}
+
+/// #289: the store refuses below the apply-rule level that makes the apply
+/// refuse, and the apply refuses from it on.
+#[tokio::test]
+async fn a_secret_a_service_names_cannot_be_removed_at_either_rule_level() {
+    let (store, _dir) = test_store("secret_in_use").await;
+    store
+        .upsert_secret(Secret {
+            id: "key".into(),
+            tenant_id: "default".into(),
+            name: "key".into(),
+            labels: Default::default(),
+        })
+        .await
+        .unwrap();
+    let mut service = sample_service("web");
+    service.secrets = vec![
+        minga_state::types::SecretRef::new("key", "/run/secrets/key"),
+        minga_state::types::SecretRef::new("gone", "/run/secrets/gone"),
+    ];
+    store.upsert_service(service).await.unwrap();
+
+    for level in [1, 2] {
+        store.set_apply_rules(level).await.unwrap();
+        // A secret that does not exist is left alone, named or not.
+        store.remove_secret("gone".into(), "default").await.unwrap();
+        let error = store
+            .remove_secret("key".into(), "default")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StateError::InUse(_)), "{error:?}");
+        assert_eq!(error.to_string(), "secret key is in use by service web");
+        assert!(store.get_secret("key").await.unwrap().is_some(), "{level}");
+    }
+    store.remove_service("web".into(), "default").await.unwrap();
+    store.remove_secret("key".into(), "default").await.unwrap();
+    assert!(store.get_secret("key").await.unwrap().is_none());
     store.shutdown().await.unwrap();
 }
 
@@ -348,6 +391,7 @@ async fn write_and_read_network_volume_secret_config() {
         attachable: true,
         subnet: None,
         wg_port: None,
+        labels: Default::default(),
     };
     store.upsert_network(net.clone()).await.unwrap();
     assert_eq!(store.get_network("backplane").await.unwrap(), Some(net));
@@ -365,6 +409,7 @@ async fn write_and_read_network_volume_secret_config() {
         id: "api_token".to_string(),
         tenant_id: "default".to_string(),
         name: "api_token".to_string(),
+        labels: Default::default(),
     };
     store.upsert_secret(secret.clone()).await.unwrap();
     assert_eq!(store.get_secret("api_token").await.unwrap(), Some(secret));
@@ -373,6 +418,7 @@ async fn write_and_read_network_volume_secret_config() {
         id: "agent_config".to_string(),
         tenant_id: "default".to_string(),
         name: "agent_config".to_string(),
+        labels: Default::default(),
     };
     store.upsert_config(config.clone()).await.unwrap();
     assert_eq!(
@@ -723,6 +769,7 @@ async fn tenant_count_and_desired_state_quotas_are_enforced_transactionally() {
                 id: "object-limited.config".into(),
                 tenant_id: "object-limited".into(),
                 name: "config".into(),
+                labels: Default::default(),
             })
             .await,
         Err(StateError::QuotaExceeded(message)) if message == "configs limit 0"
@@ -945,6 +992,7 @@ async fn a_snapshot_with_one_refused_network_writes_none() {
         attachable: true,
         subnet: Some(subnet.to_string()),
         wg_port: None,
+        labels: Default::default(),
     };
     let mut snapshot = store.export().await.unwrap();
     snapshot.networks = vec![net("a", "10.100.1.0/24"), net("b", "192.168.1.0/24")];
@@ -965,6 +1013,7 @@ async fn a_snapshot_with_overlapping_networks_is_refused_before_any_write() {
         attachable: true,
         subnet: Some(subnet.to_string()),
         wg_port: None,
+        labels: Default::default(),
     };
     store
         .upsert_network(net("held", "10.100.9.0/24"))

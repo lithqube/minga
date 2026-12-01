@@ -635,8 +635,8 @@ struct Candidate {
     name: String,
 }
 
-/// `rm`: only services carry the stack label, so only services are known to
-/// belong to the stack. Anything else is removed only when named with
+/// `rm`: only services are taken to belong to the stack by their label (other
+/// objects may have none). Anything else is removed only when named with
 /// `--with` and proven safe; otherwise nothing at all is removed.
 async fn rm(
     client: &ApiClient,

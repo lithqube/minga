@@ -2738,6 +2738,7 @@ mod assignment_tests {
             attachable: true,
             subnet: None,
             wg_port: None,
+            labels: Default::default(),
         }
     }
 
