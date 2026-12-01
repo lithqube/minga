@@ -1,7 +1,7 @@
 //! Integration tests for multi-node Raft clusters.
 //!
-//! These tests start 2-3 StateStore nodes on localhost with OS-assigned ports,
-//! verify leader election, log replication, and leader failover.
+//! These tests start up to 5 StateStore nodes on localhost with OS-assigned
+//! ports, verify leader election, log replication, and leader failover.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -11,8 +11,10 @@ use std::time::Duration;
 use minga_state::types::{
     ClusterNode, NodeStatus, ResourceSpec, Service, ServiceMode, Tenant, TenantQuotas,
 };
-use minga_state::StateStore;
+use minga_state::{StateError, StateStore};
 use redb::{ReadableTable, TableDefinition};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 /// Upper bound for any wait in this file, so a broken cluster fails instead of hanging.
 const WAIT: Duration = Duration::from_secs(30);
@@ -558,6 +560,248 @@ async fn cluster_grows_to_five_and_shrinks_without_restart() {
     store3.shutdown().await.unwrap();
     store4.shutdown().await.unwrap();
     store5.shutdown().await.unwrap();
+}
+
+/// A manager that can be stopped and restarted on its address and data directory.
+struct Manager {
+    id: u64,
+    addr: String,
+    dir: tempfile::TempDir,
+    store: Option<StateStore>,
+    /// While stopped: owns the port and drops whatever dials it.
+    port: Option<JoinHandle<()>>,
+}
+
+impl Manager {
+    /// Starts manager 1 as a one-voter cluster, any other as a joiner. A port
+    /// lost between `free_addrs` and the bind (#331) gets a new one.
+    async fn start(id: u64) -> Self {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let [addr] = free_addrs();
+            let open = async {
+                if id == 1 {
+                    StateStore::open(id, &addr, dir.path(), BTreeMap::new()).await
+                } else {
+                    StateStore::open_join(id, &addr, dir.path()).await
+                }
+            };
+            match tokio::time::timeout(WAIT, open)
+                .await
+                .expect("manager did not open in time")
+            {
+                Ok(store) => {
+                    return Self {
+                        id,
+                        addr,
+                        dir,
+                        store: Some(store),
+                        port: None,
+                    }
+                }
+                Err(StateError::Storage(error)) if error.contains("Address already in use") => {}
+                Err(error) => panic!("manager {id}: {error}"),
+            }
+        }
+        panic!("manager {id} found no free port");
+    }
+
+    fn store(&self) -> &StateStore {
+        self.store.as_ref().expect("manager is stopped")
+    }
+
+    /// Shuts the manager down and waits until it has let go of its databases
+    /// and its listener.
+    async fn stop(&mut self) {
+        let store = self.store.take().expect("manager is already stopped");
+        store.shutdown().await.unwrap();
+        for file in ["raft_log.redb", "state.redb"] {
+            let path = self.dir.path().join(file);
+            eventually("a stopped manager closes its databases", || async {
+                redb::Database::open(&path).is_ok()
+            })
+            .await;
+        }
+        // Binding succeeds only once the manager no longer listens there.
+        let addr = self.addr.as_str();
+        eventually("a stopped manager closes its listener", || async move {
+            TcpListener::bind(addr).await.is_ok()
+        })
+        .await;
+        let held = TcpListener::bind(addr).await.unwrap();
+        self.port = Some(tokio::spawn(
+            async move { while held.accept().await.is_ok() {} },
+        ));
+    }
+
+    /// Restarts a stopped manager from its own data directory.
+    async fn restart(&mut self) {
+        // shortcut: another process can take the port between this drop and the
+        // bind; pass a bound listener into StateStore if that ever happens.
+        let held = self.port.take().expect("manager is running");
+        held.abort();
+        let _ = held.await;
+        let open = StateStore::open_join(self.id, &self.addr, self.dir.path());
+        let store = tokio::time::timeout(WAIT, open)
+            .await
+            .unwrap_or_else(|_| panic!("manager {} did not restart in time", self.id))
+            .unwrap_or_else(|error| panic!("restart of manager {}: {error}", self.id));
+        self.store = Some(store);
+    }
+}
+
+fn running(managers: &[Manager]) -> Vec<&StateStore> {
+    managers.iter().filter_map(|m| m.store.as_ref()).collect()
+}
+
+/// Index into `managers` of the leader every running manager agrees on.
+async fn leader_index(managers: &[Manager]) -> usize {
+    leader(&running(managers)).await.node_id() as usize - 1
+}
+
+/// Waits until each running manager's own applied state holds exactly `ids`.
+async fn all_apply(managers: &[Manager], ids: &[&str]) {
+    let mut expected = ids.to_vec();
+    expected.sort_unstable();
+    for store in running(managers) {
+        let what = format!("manager {} applies {expected:?}", store.node_id());
+        eventually(&what, || async {
+            let services = store.list_services().await.unwrap();
+            let mut held: Vec<&str> = services.iter().map(|s| s.id.as_str()).collect();
+            held.sort_unstable();
+            held == expected
+        })
+        .await;
+    }
+}
+
+async fn write(store: &StateStore, id: &str) -> Result<(), StateError> {
+    // `propose` does not bound a forwarded write (#302).
+    tokio::time::timeout(WAIT, store.upsert_service(sample_service(id)))
+        .await
+        .unwrap_or_else(|_| panic!("write {id} did not return"))
+}
+
+/// Index of the last entry in a stopped manager's Raft log.
+fn disk_log_end(dir: &Path) -> u64 {
+    let db = redb::Database::open(dir.join("raft_log.redb")).unwrap();
+    let tx = db.begin_read().unwrap();
+    let logs = tx.open_table(RAFT_LOGS).unwrap();
+    let (index, _) = logs.last().unwrap().expect("the log has entries");
+    index.value()
+}
+
+/// #287: five managers keep working without two of them, the leader included,
+/// and commit nothing without three.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_managers_survive_losing_two_and_commit_nothing_without_three() {
+    let mut managers = vec![Manager::start(1).await];
+    for id in 2..=5 {
+        let joiner = Manager::start(id).await;
+        let leading = leader(&running(&managers)).await;
+        leading.add_manager(id, joiner.addr.clone()).await.unwrap();
+        managers.push(joiner);
+    }
+    eventually("all five managers see five voters", || async {
+        for store in running(&managers) {
+            if store.manager_voters().await.len() != 5 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let first = leader_index(&managers).await;
+    write(managers[first].store(), "before-loss").await.unwrap();
+    all_apply(&managers, &["before-loss"]).await;
+
+    // Two down, the leader included: the other three elect and commit.
+    let follower = (first + 1) % 5;
+    managers[first].stop().await;
+    managers[follower].stop().await;
+    let second = leader_index(&managers).await;
+    assert!(second != first && second != follower);
+    write(managers[second].store(), "two-down").await.unwrap();
+    all_apply(&managers, &["before-loss", "two-down"]).await;
+    let committed = managers[second].store().last_log_index().unwrap();
+
+    // Third down, the new leader: two of five elect nobody, so a write is
+    // refused outright and enters no log.
+    managers[second].stop().await;
+    eventually("the last two managers lose the leader", || async {
+        for store in running(&managers) {
+            if store.current_leader().await.is_some() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    for store in running(&managers) {
+        assert!(!store.raft_ready());
+        let log_end = store.last_log_index();
+        match write(store, "refused").await {
+            Err(StateError::Raft(error)) => {
+                assert!(error.contains("forward request to: None"), "{error}")
+            }
+            other => panic!("expected a refusal for want of a leader, got {other:?}"),
+        }
+        assert_eq!(store.last_log_index(), log_end);
+    }
+
+    // All three come back from their own disks. The first two missed a write.
+    for i in [first, follower] {
+        assert!(disk_log_end(managers[i].dir.path()) < committed);
+    }
+    for i in [first, follower, second] {
+        managers[i].restart().await;
+    }
+    all_apply(&managers, &["before-loss", "two-down"]).await;
+    let third = leader_index(&managers).await;
+    write(managers[third].store(), "recovered").await.unwrap();
+    let mut expected = vec!["before-loss", "two-down", "recovered"];
+    // Exact sets: the refused write did not apply later on any manager.
+    all_apply(&managers, &expected).await;
+
+    // Three down, the leader not among them: it still believes it leads, but
+    // cannot commit.
+    let leading = leader_index(&managers).await;
+    let down = [1, 2, 3].map(|step| (leading + step) % 5);
+    let other = (leading + 4) % 5;
+    for i in down {
+        managers[i].stop().await;
+    }
+    let stale = managers[leading].store();
+    eventually("the leader sees its quorum is gone", || async {
+        !stale.raft_ready()
+    })
+    .await;
+    assert!(stale.is_leader().await);
+    let log_end = stale.last_log_index();
+    match write(stale, "pending").await {
+        Err(StateError::Storage(error)) => assert_eq!(error, "write timed out"),
+        other => panic!("expected the write to time out, got {other:?}"),
+    }
+    assert!(stale.last_log_index() > log_end);
+    eventually("the other survivor logs the uncommitted entry", || async {
+        managers[other].store().last_log_index() == stale.last_log_index()
+    })
+    .await;
+    all_apply(&managers, &expected).await;
+
+    // The caller saw an error, yet the entry stays in the log and commits as
+    // soon as a third manager is back.
+    managers[down[0]].restart().await;
+    expected.push("pending");
+    all_apply(&managers, &expected).await;
+    for i in [down[1], down[2]] {
+        managers[i].restart().await;
+    }
+    all_apply(&managers, &expected).await;
+
+    for manager in managers {
+        manager.store.unwrap().shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
