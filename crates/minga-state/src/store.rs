@@ -400,7 +400,25 @@ impl StateStore {
             implemented_apply_rules,
         };
         if initialized {
-            let default_tenant = Tenant {
+            store.write_default_tenant().await?;
+        }
+        // Not awaited: a manager no leader replicates to can never finish it.
+        store.replay_purge = replay_floor
+            .map(|floor| tokio::spawn(purge_replay_floor(store.raft.clone(), node_id, floor)));
+        Ok(store)
+    }
+
+    /// Writes the `default` tenant, which every start of an initialized node
+    /// waits for.
+    ///
+    /// The leader openraft reports after a restart comes from the vote on disk:
+    /// it may be down, or be this node without its quorum. Only a leader that has
+    /// quorum commits a write, so retry until one does (#341): electing it may
+    /// need this node, and returning sooner would let a stale node act as leader.
+    /// Only the state machine's answer or a stopped Raft fails the open.
+    async fn write_default_tenant(&self) -> Result<(), StateError> {
+        loop {
+            let tenant = Tenant {
                 nats_revoked_user_public_keys: Vec::new(),
                 id: DEFAULT_TENANT_ID.to_owned(),
                 name: DEFAULT_TENANT_ID.to_owned(),
@@ -408,15 +426,29 @@ impl StateStore {
                 created_at: crate::types::unix_now(),
                 generation: 0,
             };
-            match store.create_tenant(default_tenant).await {
-                Ok(()) | Err(StateError::Conflict(_)) => {}
-                Err(error) => return Err(error),
+            // A forwarded write has no deadline of its own (#302).
+            let write = self.propose(StateCommand::CreateTenant(tenant));
+            let error = match timeout(DEFAULT_TIMEOUT, write).await {
+                Ok(Ok(StateResponse::Error(message))) => return Err(command_error(message)),
+                // Created, or it already exists.
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => error,
+                Err(_) => StateError::storage("write timed out"),
+            };
+            let metrics = self.raft.metrics();
+            // A panicked Raft core reports nothing; it only closes the channel.
+            if metrics.has_changed().is_err() {
+                return Err(StateError::Fatal("raft stopped".into()));
             }
+            let running = metrics.borrow().running_state.clone();
+            running.map_err(|fatal| StateError::Fatal(fatal.to_string()))?;
+            tracing::warn!(
+                node_id = self.node_id,
+                %error,
+                "no leader has taken the startup write yet; retrying"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        // Not awaited: a manager no leader replicates to can never finish it.
-        store.replay_purge = replay_floor
-            .map(|floor| tokio::spawn(purge_replay_floor(store.raft.clone(), node_id, floor)));
-        Ok(store)
     }
 
     /// This node's Raft ID.
