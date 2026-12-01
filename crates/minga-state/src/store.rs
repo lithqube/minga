@@ -400,7 +400,7 @@ impl StateStore {
             implemented_apply_rules,
         };
         if initialized {
-            store.ensure_default_tenant().await?;
+            store.write_default_tenant().await?;
         }
         // Not awaited: a manager no leader replicates to can never finish it.
         store.replay_purge = replay_floor
@@ -408,14 +408,16 @@ impl StateStore {
         Ok(store)
     }
 
-    /// Creates the `default` tenant unless this node already holds it.
+    /// Writes the `default` tenant, which every start of an initialized node
+    /// waits for.
     ///
-    /// A restart must not depend on reaching a leader: the one openraft reports
-    /// comes from the vote on disk and may be down, and electing the next may
-    /// need this node (#341). So a write that does not get through is retried,
-    /// and only the state machine's answer or a stopped Raft ends the open.
-    async fn ensure_default_tenant(&self) -> Result<(), StateError> {
-        while self.get_tenant(DEFAULT_TENANT_ID).await?.is_none() {
+    /// The leader openraft reports after a restart comes from the vote on disk:
+    /// it may be down, or be this node without its quorum. Only a leader that has
+    /// quorum commits a write, so retry until one does (#341): electing it may
+    /// need this node, and returning sooner would let a stale node act as leader.
+    /// Only the state machine's answer or a stopped Raft fails the open.
+    async fn write_default_tenant(&self) -> Result<(), StateError> {
+        loop {
             let tenant = Tenant {
                 nats_revoked_user_public_keys: Vec::new(),
                 id: DEFAULT_TENANT_ID.to_owned(),
@@ -424,23 +426,29 @@ impl StateStore {
                 created_at: crate::types::unix_now(),
                 generation: 0,
             };
-            match self.propose(StateCommand::CreateTenant(tenant)).await {
-                Ok(StateResponse::Error(message)) => return Err(command_error(message)),
-                // Created, or another manager created it first.
-                Ok(_) => break,
-                Err(error) => {
-                    let running = self.raft.metrics().borrow().running_state.clone();
-                    running.map_err(|fatal| StateError::Fatal(fatal.to_string()))?;
-                    tracing::warn!(
-                        node_id = self.node_id,
-                        %error,
-                        "cannot create the default tenant yet; retrying"
-                    );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+            // A forwarded write has no deadline of its own (#302).
+            let write = self.propose(StateCommand::CreateTenant(tenant));
+            let error = match timeout(DEFAULT_TIMEOUT, write).await {
+                Ok(Ok(StateResponse::Error(message))) => return Err(command_error(message)),
+                // Created, or it already exists.
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => error,
+                Err(_) => StateError::storage("write timed out"),
+            };
+            let metrics = self.raft.metrics();
+            // A panicked Raft core reports nothing; it only closes the channel.
+            if metrics.has_changed().is_err() {
+                return Err(StateError::Fatal("raft stopped".into()));
             }
+            let running = metrics.borrow().running_state.clone();
+            running.map_err(|fatal| StateError::Fatal(fatal.to_string()))?;
+            tracing::warn!(
+                node_id = self.node_id,
+                %error,
+                "no leader has taken the startup write yet; retrying"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        Ok(())
     }
 
     /// This node's Raft ID.

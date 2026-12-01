@@ -724,7 +724,6 @@ async fn managers_behind_the_purged_log_catch_up_by_snapshot() {
 
 const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
 const RAFT_LOGS: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_logs");
-const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
 
 /// A stopped manager's Raft log file. Its tasks drop the file a moment after
 /// `shutdown` returns.
@@ -1042,10 +1041,14 @@ async fn stop(store: StateStore, dir: &Path, addr: &str) {
     .await;
 }
 
-/// Stops a follower out of `N` managers, then leaders until quorum is gone, and
-/// restarts the follower. The leader saved on its disk is still down, yet it
-/// must start and give the cluster its quorum back (#341).
-async fn restart_while_the_saved_leader_is_down<const N: usize>(forget_default_tenant: bool) {
+/// `N` voting managers, where manager `i + 1` uses `addrs[i]` and `dirs[i]`.
+struct Grown<const N: usize> {
+    addrs: [String; N],
+    dirs: [tempfile::TempDir; N],
+    stores: Vec<Option<StateStore>>,
+}
+
+async fn grown_cluster<const N: usize>() -> Grown<N> {
     let addrs = free_addrs::<N>();
     let dirs: [_; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let mut stores: Vec<Option<StateStore>> = Vec::with_capacity(N);
@@ -1071,7 +1074,22 @@ async fn restart_while_the_saved_leader_is_down<const N: usize>(forget_default_t
         })
         .await;
     }
+    Grown {
+        addrs,
+        dirs,
+        stores,
+    }
+}
 
+/// Stops a follower out of `N` managers, then leaders until quorum is gone, and
+/// restarts the follower. The leader saved on its disk is still down, yet it
+/// must start and give the cluster its quorum back (#341).
+async fn restart_while_the_saved_leader_is_down<const N: usize>() {
+    let Grown {
+        addrs,
+        dirs,
+        mut stores,
+    } = grown_cluster::<N>().await;
     let running: Vec<&StateStore> = stores.iter().flatten().collect();
     let follower = leader(&running).await.node_id() as usize % N;
     let store = stores[follower].take().unwrap();
@@ -1083,19 +1101,6 @@ async fn restart_while_the_saved_leader_is_down<const N: usize>(forget_default_t
         stop(store, dirs[leading].path(), &addrs[leading]).await;
     }
 
-    if forget_default_tenant {
-        // As on a manager that stopped before it applied the tenant.
-        let db = redb::Database::open(dirs[follower].path().join("state.redb")).unwrap();
-        let tx = db.begin_write().unwrap();
-        let removed = tx
-            .open_table(TENANTS)
-            .unwrap()
-            .remove("default")
-            .unwrap()
-            .is_some();
-        assert!(removed);
-        tx.commit().unwrap();
-    }
     let id = follower as u64 + 1;
     let open = StateStore::open_join(id, &addrs[follower], dirs[follower].path());
     let restarted = tokio::time::timeout(WAIT, open)
@@ -1123,17 +1128,51 @@ async fn restart_while_the_saved_leader_is_down<const N: usize>(forget_default_t
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_among_three_managers_restores_quorum_without_the_old_leader() {
-    restart_while_the_saved_leader_is_down::<3>(false).await;
+    restart_while_the_saved_leader_is_down::<3>().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_among_five_managers_restores_quorum_without_the_old_leaders() {
-    restart_while_the_saved_leader_is_down::<5>(false).await;
+    restart_while_the_saved_leader_is_down::<5>().await;
 }
 
+/// The old leader's own disk names it leader. Without quorum its open neither
+/// fails nor returns, so nothing on it acts as leader, until a second manager
+/// is back (#341).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_without_the_default_tenant_waits_for_the_next_leader() {
-    restart_while_the_saved_leader_is_down::<3>(true).await;
+async fn a_restarted_leader_without_quorum_waits_for_it() {
+    let Grown {
+        addrs,
+        dirs,
+        mut stores,
+    } = grown_cluster::<3>().await;
+    let running: Vec<&StateStore> = stores.iter().flatten().collect();
+    let old = leader(&running).await.node_id() as usize - 1;
+    let other = (old + 1) % 3;
+    // The leader stops last, so no election moves it.
+    for i in [other, (old + 2) % 3, old] {
+        let store = stores[i].take().unwrap();
+        stop(store, dirs[i].path(), &addrs[i]).await;
+    }
+    let open = |i: usize| StateStore::open_join(i as u64 + 1, &addrs[i], dirs[i].path());
+
+    let alone = open(old);
+    tokio::pin!(alone);
+    // Longer than one write's deadline, so a timed-out write is retried.
+    let early = tokio::time::timeout(Duration::from_secs(12), &mut alone).await;
+    assert!(early.is_err(), "open returned without quorum");
+    let (alone, second) = tokio::time::timeout(WAIT, async { tokio::join!(alone, open(other)) })
+        .await
+        .expect("two of three managers did not start");
+    let (alone, second) = (alone.unwrap(), second.unwrap());
+
+    leader(&[&alone, &second])
+        .await
+        .upsert_service(sample_service("recovered"))
+        .await
+        .unwrap();
+    alone.shutdown().await.unwrap();
+    second.shutdown().await.unwrap();
 }
 
 #[tokio::test]
