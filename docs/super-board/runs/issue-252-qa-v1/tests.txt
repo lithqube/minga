@@ -1,0 +1,52 @@
+# cargo test -p minga-bus -p minga-api -p minga-cli --no-fail-fast
+# own nats-server 2.15.3, empty store, MINGA_REQUIRE_NATS=1; exit 0
+     Running unittests src/lib.rs (target/debug/deps/minga_api-5a95d30162685cb5)
+test result: ok. 208 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.77s
+     Running tests/integration.rs (target/debug/deps/integration-2eab84ba3b04cef3)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 230.08s
+     Running unittests src/lib.rs (target/debug/deps/minga_bus-0e56490edaab5f95)
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+     Running tests/nats_cluster.rs (target/debug/deps/nats_cluster-588f6e533e10493d)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+     Running tests/nats_consumer_cap.rs (target/debug/deps/nats_consumer_cap-fae8ce139fcda1fd)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.30s
+     Running tests/nats_integration.rs (target/debug/deps/nats_integration-6cbf67cf0c092a50)
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.59s
+     Running tests/nats_lease_expiration.rs (target/debug/deps/nats_lease_expiration-13d35dc5646e88d2)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.37s
+     Running tests/nats_legacy_upgrade.rs (target/debug/deps/nats_legacy_upgrade-cd8933281f77e2ed)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+     Running tests/nats_runtime.rs (target/debug/deps/nats_runtime-a60858d2f7641831)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.49s
+     Running tests/nats_stream_update.rs (target/debug/deps/nats_stream_update-a003843f93667229)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/nats_tls.rs (target/debug/deps/nats_tls-f6c284fede1ebe71)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 69.83s
+     Running tests/nats_upgrade.rs (target/debug/deps/nats_upgrade-942fe5e2489899b2)
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/main.rs (target/debug/deps/minga-472287e6705b58aa)
+test result: ok. 77 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.85s
+     Running tests/deploy_e2e.rs (target/debug/deps/deploy_e2e-aca02a48de9683b7)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.25s
+     Running tests/deploy_path_probe.rs (target/debug/deps/deploy_path_probe-3b5650355b029080)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+     Running tests/deploy_plan_no_env_values.rs (target/debug/deps/deploy_plan_no_env_values-45de400e17769b95)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/gpu_deploy_placement.rs (target/debug/deps/gpu_deploy_placement-baa465422fb179c7)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/peer_wg_endpoint_error.rs (target/debug/deps/peer_wg_endpoint_error-48771db7253f95e9)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/phase0.rs (target/debug/deps/phase0-9aa5ff4add3f618d)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.22s
+     Running tests/state_e2e.rs (target/debug/deps/state_e2e-b15d9b9a6fcc3a03)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+     Running tests/validate.rs (target/debug/deps/validate-2b26deba2d942ecf)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+# cargo fmt --all --check: exit 0
+# cargo clippy --all-targets -- -D warnings: exit 0
+
+# AC3: grep -n '#252' docs/release-1.3.0.md (known-issues table row gone; the one hit describes the new refusal)
+572:  generation, 0 included (#252). A starting manager writes a missing marker

@@ -1,0 +1,22 @@
+# target/debug/minga manager, mock runtime, own nats-server; tenant create bodies cut
+tenants: ['default', 'kept', 'stuck']
+A kept marker: {'generation': 6092710768150219515, 'deleting': False, 'since_unix_ms': 1796385408509}
+A default marker: {'generation': 0, 'deleting': False, 'since_unix_ms': 1796385408274}
+--- bus data lost: restart the manager on an empty NATS store
+B kept marker: {'generation': 6092710768150219515, 'deleting': False, 'since_unix_ms': 1796385409550}
+B marker matches record generation: True
+DELETE kept: (204, '')
+tenants: ['default', 'stuck']
+--- documented manual case: marker 0 while the record has a generation
+put marker 0: 0
+DELETE stuck: (409, '{"message":"tenant stuck generation 6559539675020795609 is not the one on the bus (0)"}')
+tenants: ['default', 'stuck']
+after restart only, DELETE stuck: 409
+nats kv del: 0
+marker rewritten with record generation: True
+DELETE stuck: (204, '')
+tenants: ['default']
+--- default tenant (generation 0)
+DELETE default: (409, '{"message":"services already exist: the default tenant cannot be removed (import with overwrite to replace them)"}')
+default marker: {'generation': 0, 'deleting': False, 'since_unix_ms': 1796385410943}
+restart ok, tenants: ['default']

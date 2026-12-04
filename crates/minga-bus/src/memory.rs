@@ -1224,6 +1224,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_generation_zero_marker_refuses_a_delete_for_another_generation() {
+        let bus = MemoryBus::new();
+        bus.claim_tenant("bare", 0).await.unwrap();
+
+        let error = bus.begin_tenant_delete("bare", Some(7)).await.unwrap_err();
+        assert!(matches!(error, BusError::Fenced(_)), "{error}");
+        // Refused, so nothing holds the tenant.
+        bus.claim_tenant("bare", 0).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_tenants_retained_data_counts_as_resources_and_deleting_clears_all_of_it() {
         let bus = MemoryBus::new();
         for tenant in ["gone", "kept"] {

@@ -384,6 +384,38 @@ mod tests {
         assert!(bus.begin_tenant_delete("kept", Some(1)).await.is_ok());
     }
 
+    /// On NATS, unlike the memory bus, provisioning writes a missing marker as
+    /// generation 0, so the claim has to come first. Needs `nats-server`.
+    #[tokio::test]
+    async fn manager_startup_claims_a_tenant_before_nats_provisioning_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let sidecar = crate::sidecar::NatsSidecar::start(&crate::sidecar::SidecarOptions {
+            data_dir: dir.path().to_owned(),
+            client_port: free_port(),
+            monitor_port: free_port(),
+            ..Default::default()
+        })
+        .await
+        .expect("start nats-server");
+        let bus = minga_bus::NatsBus::connect(sidecar.client_url())
+            .await
+            .unwrap();
+
+        configure_tenants(bus.as_ref(), &[tenant("kept")])
+            .await
+            .unwrap();
+
+        // The marker names the record's generation, not 0.
+        bus.claim_tenant("kept", 1).await.unwrap();
+    }
+
     #[tokio::test]
     async fn any_other_provisioning_failure_still_stops_manager_startup() {
         let bus = minga_bus::MemoryBus::new();
