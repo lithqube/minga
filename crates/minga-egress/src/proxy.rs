@@ -2389,6 +2389,39 @@ mod tests {
         proxy.shutdown();
     }
 
+    #[tokio::test]
+    async fn an_unreachable_upstream_fails_within_the_connect_timeout() {
+        let budgets = Arc::new(BudgetTracker::new());
+        budgets.register("slow", Budget::new(1_000_000, Duration::from_secs(3600)));
+        let tokens = Arc::new(SandboxTokens::new());
+        let token = tokens.issue_standalone("slow");
+        let mut proxy = EgressProxy::new(
+            EgressProxyConfig {
+                // RFC 5737 TEST-NET-1: never routed, so the connect never completes.
+                upstream_url: "http://192.0.2.1:9".into(),
+                timeout: Duration::from_millis(200),
+                cache_config: None,
+                ..Default::default()
+            },
+            budgets,
+            tokens,
+        );
+        let address = proxy.start("127.0.0.1:0").await.unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            reqwest::Client::new()
+                .post(format!("http://{address}/v1/chat"))
+                .header(SANDBOX_TOKEN_HEADER, token.as_str())
+                .body("{}")
+                .send(),
+        )
+        .await
+        .expect("the connect timeout bounds an unreachable upstream")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        proxy.shutdown();
+    }
+
     #[test]
     fn error_response_redacts_secrets() {
         let state = test_state();
