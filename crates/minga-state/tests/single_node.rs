@@ -1063,6 +1063,110 @@ async fn importing_a_snapshot_keeps_existing_tenant_quotas() {
 }
 
 #[tokio::test]
+async fn an_import_restores_the_default_tenants_quotas_and_revocations() {
+    let (source, _source_dir) = test_store("import-default-source").await;
+    let quotas = TenantQuotas {
+        services: Some(7),
+        ..TenantQuotas::default()
+    };
+    source
+        .update_tenant("default", "Default".into(), quotas.clone())
+        .await
+        .unwrap();
+    source
+        .record_nats_user_revocation("UREVOKED".into())
+        .await
+        .unwrap();
+    let snapshot = source.export().await.unwrap();
+    source.shutdown().await.unwrap();
+
+    // A fresh cluster seeds its own `default` before the import runs.
+    let (target, _target_dir) = test_store("import-default-target").await;
+    target
+        .record_nats_user_revocation("UHERE".into())
+        .await
+        .unwrap();
+    target.import(snapshot, false).await.unwrap();
+    let default = target.get_tenant("default").await.unwrap().unwrap();
+    assert_eq!(default.quotas, quotas);
+    assert_eq!(default.name, "Default");
+    // A restore adds revocations and never lifts one.
+    assert_eq!(default.nats_revoked_user_public_keys, ["UHERE", "UREVOKED"]);
+    target.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_import_that_stops_partway_names_what_it_wrote() {
+    let (store, _dir) = test_store("import-partway").await;
+    let mut snapshot = store.export().await.unwrap();
+    // Passes every pre-check, then the service write hits the file's own quota.
+    snapshot.tenants[0].quotas.services = Some(0);
+    snapshot.networks = vec![Network {
+        id: "net-a".into(),
+        tenant_id: "default".into(),
+        name: "net-a".into(),
+        driver: "overlay".into(),
+        attachable: true,
+        subnet: None,
+        wg_port: None,
+        labels: Default::default(),
+    }];
+    let mut service = sample_service("web");
+    service.ports.clear();
+    snapshot.services = vec![service];
+    let error = store.import(snapshot, false).await.unwrap_err();
+    let StateError::PartialImport { written, error } = &error else {
+        panic!("expected a partial import, got {error:?}");
+    };
+    assert!(matches!(**error, StateError::QuotaExceeded(_)), "{error:?}");
+    assert_eq!(written, &["tenant default", "network net-a"]);
+    let message = StateError::PartialImport {
+        written: written.clone(),
+        error: Box::new(StateError::QuotaExceeded("x".into())),
+    }
+    .to_string();
+    assert!(message.contains("network net-a"), "{message}");
+    assert!(message.contains("overwrite"), "{message}");
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn importing_the_same_file_again_with_overwrite_finishes_a_partial_import() {
+    let (store, _dir) = test_store("import-partway-finish").await;
+    let mut snapshot = store.export().await.unwrap();
+    snapshot.tenants[0].quotas.services = Some(0);
+    snapshot.tenants[0].nats_revoked_user_public_keys = vec!["UREVOKED".into()];
+    snapshot.networks = vec![Network {
+        id: "net-a".into(),
+        tenant_id: "default".into(),
+        name: "net-a".into(),
+        driver: "overlay".into(),
+        attachable: true,
+        subnet: None,
+        wg_port: None,
+        labels: Default::default(),
+    }];
+    let mut service = sample_service("web");
+    service.ports.clear();
+    snapshot.services = vec![service];
+    let error = store.import(snapshot.clone(), false).await.unwrap_err();
+    assert!(
+        matches!(error, StateError::PartialImport { .. }),
+        "{error:?}"
+    );
+
+    // The operator fixes the cause and imports the same file with overwrite,
+    // as the error tells them to; the writes already made are upserts.
+    snapshot.tenants[0].quotas.services = None;
+    store.import(snapshot, true).await.unwrap();
+    assert!(store.get_network("net-a").await.unwrap().is_some());
+    assert!(store.get_service("web").await.unwrap().is_some());
+    let default = store.get_tenant("default").await.unwrap().unwrap();
+    assert_eq!(default.nats_revoked_user_public_keys, ["UREVOKED"]);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_wireguard_key_held_by_another_node_is_refused() {
     let (store, _dir) = test_store("wg-key-unique").await;
     store

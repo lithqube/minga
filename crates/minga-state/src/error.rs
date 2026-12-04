@@ -66,6 +66,17 @@ pub enum StateError {
     /// A portable snapshot this build cannot read.
     #[error("{0}")]
     BadSnapshot(String),
+    /// An import that stopped after its first write. Every import write is an
+    /// upsert, so importing the same file again with overwrite finishes it.
+    #[error(
+        "{error}; the import stopped partway after writing {}. Fix the cause and import the \
+         same file again with overwrite to finish, or remove the ones it created to undo it",
+        written.join(", ")
+    )]
+    PartialImport {
+        written: Vec<String>,
+        error: Box<StateError>,
+    },
 }
 
 fn leader_hint(leader: Option<u64>) -> String {
