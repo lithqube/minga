@@ -403,11 +403,46 @@ fn listed_status(task: Result<Process, ClientError>) -> ContainerStatus {
     match task {
         Ok(process) => match ProcessStatus::try_from(process.status) {
             Ok(ProcessStatus::Running | ProcessStatus::Created) => ContainerStatus::Running,
+            // UNKNOWN is not an exit: the supervisor adopts it and reads again.
+            Ok(ProcessStatus::Unknown) => ContainerStatus::Unknown,
             _ => ContainerStatus::Stopped,
         },
         // No answer is not an exit, and callers stop what is listed as stopped.
         Err(ClientError::Timeout { .. }) => ContainerStatus::Running,
         Err(_) => ContainerStatus::Stopped,
+    }
+}
+
+/// The state the supervisor acts on, from a task read.
+fn process_state(process: Process) -> ContainerState {
+    match ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown) {
+        ProcessStatus::Running
+        | ProcessStatus::Created
+        | ProcessStatus::Paused
+        | ProcessStatus::Pausing => ContainerState {
+            status: ContainerStatus::Running,
+            exit_code: None,
+        },
+        // The task has exited. `exit_status` carries the process exit code;
+        // a non-zero code means failure.
+        ProcessStatus::Stopped => {
+            let exit_code = process.exit_status as i32;
+            let status = if exit_code != 0 {
+                ContainerStatus::Failed
+            } else {
+                ContainerStatus::Stopped
+            };
+            ContainerState {
+                status,
+                exit_code: Some(exit_code),
+            }
+        }
+        // UNKNOWN (the shim's State call failed) is not an exit: the
+        // supervisor keeps the task and reads again next pass.
+        ProcessStatus::Unknown => ContainerState {
+            status: ContainerStatus::Unknown,
+            exit_code: None,
+        },
     }
 }
 
@@ -1707,7 +1742,7 @@ impl Runtime for ContainerdRuntime {
         let mut infos = Vec::new();
         for c in containers {
             let status = listed_status(client.get_task(&c.id).await);
-            let status = if status == ContainerStatus::Running && source_filter_error.is_some() {
+            let status = if !status.is_terminated() && source_filter_error.is_some() {
                 match self.stop(&c.id).await {
                     Ok(()) => ContainerStatus::Stopped,
                     Err(error) => {
@@ -1742,7 +1777,8 @@ impl Runtime for ContainerdRuntime {
     /// Kill and delete every task in the minga namespace that is in a stopped
     /// state. Called once on supervisor startup to clear orphan tasks left by
     /// a previous run, so subsequent `create_task` calls don't fail with
-    /// AlreadyExists.
+    /// AlreadyExists. UNKNOWN is left alone: it may be a healthy task whose
+    /// shim did not answer, and a later start clears it in `cleanup_existing`.
     async fn purge_stopped_tasks(&self) {
         let tasks = {
             let mut client = self.client.clone();
@@ -1756,8 +1792,8 @@ impl Runtime for ContainerdRuntime {
         };
         for task in tasks {
             let ps = ProcessStatus::try_from(task.status).unwrap_or(ProcessStatus::Unknown);
-            if matches!(ps, ProcessStatus::Stopped | ProcessStatus::Unknown) {
-                tracing::info!(task = %task.id, "startup: removing stale stopped/unknown task");
+            if ps == ProcessStatus::Stopped {
+                tracing::info!(task = %task.id, "startup: removing stale stopped task");
                 let mut client = self.client.clone();
                 let _ = client.kill_task(&task.id, 9).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1772,42 +1808,7 @@ impl Runtime for ContainerdRuntime {
 
     async fn state(&self, container_id: &str) -> Option<ContainerState> {
         let mut client = self.client.clone();
-        match client.get_task(container_id).await {
-            Ok(process) => {
-                let ps = ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown);
-                match ps {
-                    ProcessStatus::Running | ProcessStatus::Created => Some(ContainerState {
-                        status: ContainerStatus::Running,
-                        exit_code: None,
-                    }),
-                    ProcessStatus::Paused | ProcessStatus::Pausing => Some(ContainerState {
-                        status: ContainerStatus::Running,
-                        exit_code: None,
-                    }),
-                    // The task has exited. `exit_status` carries the process
-                    // exit code — a non-zero code means failure.
-                    ProcessStatus::Stopped => {
-                        let exit_code = process.exit_status as i32;
-                        let status = if exit_code != 0 {
-                            ContainerStatus::Failed
-                        } else {
-                            ContainerStatus::Stopped
-                        };
-                        Some(ContainerState {
-                            status,
-                            exit_code: Some(exit_code),
-                        })
-                    }
-                    // Unknown is not a valid state for a live task — treat it
-                    // as terminated so the supervisor can act on it.
-                    ProcessStatus::Unknown => Some(ContainerState {
-                        status: ContainerStatus::Stopped,
-                        exit_code: Some(0),
-                    }),
-                }
-            }
-            Err(_) => None,
-        }
+        client.get_task(container_id).await.ok().map(process_state)
     }
 
     async fn exec(
@@ -1896,6 +1897,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unknown_task_state_is_neither_running_nor_an_exit() {
+        let process = Process {
+            status: ProcessStatus::Unknown as i32,
+            ..Default::default()
+        };
+        let state = process_state(process);
+        assert_eq!(state.status, ContainerStatus::Unknown);
+        assert!(!state.status.is_terminated());
+        assert_eq!(state.exit_code, None);
+    }
+
+    #[test]
     fn a_timed_out_status_read_is_not_listed_as_stopped() {
         let timed_out = Err(ClientError::Timeout {
             method: "Tasks/Get".into(),
@@ -1904,6 +1917,15 @@ mod tests {
         assert_eq!(listed_status(timed_out), ContainerStatus::Running);
         let gone = Err(ClientError::TaskNotFound("t".into()));
         assert_eq!(listed_status(gone), ContainerStatus::Stopped);
+    }
+
+    #[test]
+    fn an_unknown_task_is_not_listed_as_stopped() {
+        let unknown = Ok(Process {
+            status: ProcessStatus::Unknown as i32,
+            ..Default::default()
+        });
+        assert_eq!(listed_status(unknown), ContainerStatus::Unknown);
     }
 
     #[test]
