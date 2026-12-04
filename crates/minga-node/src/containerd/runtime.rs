@@ -411,6 +411,39 @@ fn listed_status(task: Result<Process, ClientError>) -> ContainerStatus {
     }
 }
 
+/// The state the supervisor acts on, from a task read.
+fn process_state(process: Process) -> ContainerState {
+    match ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown) {
+        ProcessStatus::Running
+        | ProcessStatus::Created
+        | ProcessStatus::Paused
+        | ProcessStatus::Pausing => ContainerState {
+            status: ContainerStatus::Running,
+            exit_code: None,
+        },
+        // The task has exited. `exit_status` carries the process exit code;
+        // a non-zero code means failure.
+        ProcessStatus::Stopped => {
+            let exit_code = process.exit_status as i32;
+            let status = if exit_code != 0 {
+                ContainerStatus::Failed
+            } else {
+                ContainerStatus::Stopped
+            };
+            ContainerState {
+                status,
+                exit_code: Some(exit_code),
+            }
+        }
+        // UNKNOWN (the shim's State call failed) is not an exit: the
+        // supervisor keeps the task and reads again next pass.
+        ProcessStatus::Unknown => ContainerState {
+            status: ContainerStatus::Unknown,
+            exit_code: None,
+        },
+    }
+}
+
 /// A container runtime backed by containerd.
 pub struct ContainerdRuntime {
     /// Cloned for every use: clones share the connection, so there is no
@@ -1772,42 +1805,7 @@ impl Runtime for ContainerdRuntime {
 
     async fn state(&self, container_id: &str) -> Option<ContainerState> {
         let mut client = self.client.clone();
-        match client.get_task(container_id).await {
-            Ok(process) => {
-                let ps = ProcessStatus::try_from(process.status).unwrap_or(ProcessStatus::Unknown);
-                match ps {
-                    ProcessStatus::Running | ProcessStatus::Created => Some(ContainerState {
-                        status: ContainerStatus::Running,
-                        exit_code: None,
-                    }),
-                    ProcessStatus::Paused | ProcessStatus::Pausing => Some(ContainerState {
-                        status: ContainerStatus::Running,
-                        exit_code: None,
-                    }),
-                    // The task has exited. `exit_status` carries the process
-                    // exit code — a non-zero code means failure.
-                    ProcessStatus::Stopped => {
-                        let exit_code = process.exit_status as i32;
-                        let status = if exit_code != 0 {
-                            ContainerStatus::Failed
-                        } else {
-                            ContainerStatus::Stopped
-                        };
-                        Some(ContainerState {
-                            status,
-                            exit_code: Some(exit_code),
-                        })
-                    }
-                    // Unknown is not a valid state for a live task — treat it
-                    // as terminated so the supervisor can act on it.
-                    ProcessStatus::Unknown => Some(ContainerState {
-                        status: ContainerStatus::Stopped,
-                        exit_code: Some(0),
-                    }),
-                }
-            }
-            Err(_) => None,
-        }
+        client.get_task(container_id).await.ok().map(process_state)
     }
 
     async fn exec(
@@ -1894,6 +1892,18 @@ impl Runtime for ContainerdRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_task_state_is_neither_running_nor_an_exit() {
+        let process = Process {
+            status: ProcessStatus::Unknown as i32,
+            ..Default::default()
+        };
+        let state = process_state(process);
+        assert_eq!(state.status, ContainerStatus::Unknown);
+        assert!(!state.status.is_terminated());
+        assert_eq!(state.exit_code, None);
+    }
 
     #[test]
     fn a_timed_out_status_read_is_not_listed_as_stopped() {

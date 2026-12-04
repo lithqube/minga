@@ -213,6 +213,8 @@ type RestartStates = Arc<Mutex<HashMap<TaskId, RestartState>>>;
 const START_BACKOFF_BASE: Duration = Duration::from_secs(2);
 /// Longest wait between retries of a failed assigned start.
 const START_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Consecutive UNKNOWN state reads after which a task is reported failed.
+const UNKNOWN_PASSES_BEFORE_FAILED: u32 = 5;
 
 /// Failed assigned starts for one task, cleared by a successful start.
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +353,8 @@ pub struct Supervisor {
     /// their assignment is gone; their task does not start again until they
     /// are.
     unadoptable: Mutex<HashMap<String, TaskId>>,
+    /// Consecutive passes each running task's state read UNKNOWN.
+    unknown_passes: Mutex<HashMap<TaskId, u32>>,
     #[cfg(target_os = "linux")]
     networking: Option<SupervisorNetworking>,
 }
@@ -440,6 +444,7 @@ impl Supervisor {
             task_assignments: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
             unadoptable: Mutex::new(HashMap::new()),
+            unknown_passes: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             networking: None,
         }
@@ -709,19 +714,35 @@ impl Supervisor {
 
         // --- Containers -------------------------------------------------------
         // Check status of all running containers.
+        // An UNKNOWN state is read again next pass; only a run of them counts
+        // as a failure.
         let running = self.running.lock().await;
-        let mut terminated: Vec<(TaskId, String)> = Vec::new();
+        let mut unknown_passes = self.unknown_passes.lock().await;
+        unknown_passes.retain(|task_id, _| running.contains_key(task_id));
+        let mut terminated: Vec<(TaskId, String, bool)> = Vec::new();
         for (task_id, container_id) in running.iter() {
             match self.runtime.state(container_id).await {
-                Some(state) if state.status.is_terminated() => {
-                    terminated.push((task_id.clone(), container_id.clone()));
+                Some(state) if state.status == ContainerStatus::Unknown => {
+                    let passes = unknown_passes.entry(task_id.clone()).or_insert(0);
+                    *passes += 1;
+                    if *passes >= UNKNOWN_PASSES_BEFORE_FAILED {
+                        unknown_passes.remove(task_id);
+                        terminated.push((task_id.clone(), container_id.clone(), true));
+                    }
                 }
-                _ => {}
+                Some(state) if state.status.is_terminated() => {
+                    unknown_passes.remove(task_id);
+                    terminated.push((task_id.clone(), container_id.clone(), false));
+                }
+                _ => {
+                    unknown_passes.remove(task_id);
+                }
             }
         }
+        drop(unknown_passes);
         drop(running);
 
-        for (task_id, container_id) in terminated {
+        for (task_id, container_id, unknown) in terminated {
             // Remove the terminated container from tracking and clean it up.
             self.running.lock().await.remove(&task_id);
             let last_cursor = self.log_offsets.lock().await.remove(&task_id).unwrap_or(0);
@@ -730,11 +751,14 @@ impl Supervisor {
             // Capture the exit code BEFORE stopping: `stop()` deletes the
             // task, which would discard the exit status we need to decide
             // whether the restart policy applies.
-            let exit_code = self
-                .runtime
-                .state(&container_id)
-                .await
-                .and_then(|s| s.exit_code);
+            let exit_code = if unknown {
+                None
+            } else {
+                self.runtime
+                    .state(&container_id)
+                    .await
+                    .and_then(|s| s.exit_code)
+            };
 
             // Drain any output written since the last stream_logs pass before
             // calling stop(). stop() calls teardown_logs() which aborts the
@@ -783,7 +807,14 @@ impl Supervisor {
                     .and_then(|status| status.last_error),
                 None => None,
             };
-            let failure = failure::exit(exit_code, prior_error.as_deref());
+            let failure = if unknown {
+                Failure {
+                    error: failure::STATE_UNKNOWN.to_string(),
+                    exit_code: None,
+                }
+            } else {
+                failure::exit(exit_code, prior_error.as_deref())
+            };
             let (spec, service_id) = match assignment {
                 Some(assignment) => (assignment.spec, assignment.service_id),
                 None => {
@@ -2677,6 +2708,50 @@ mod assignment_tests {
 
         assert_eq!(supervisor.reconcile_once().await.unwrap(), 0);
         assert_eq!(runtime.container_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_state_for_one_pass_does_not_stop_the_task() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("task-1");
+        desired.spec.restart_policy.condition = RestartCondition::OnFailure;
+        write_assignment(&bus, &desired).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = runtime.list().await[0].id.clone();
+
+        runtime.set_status(&container, ContainerStatus::Unknown);
+        supervisor.reconcile_once().await.unwrap();
+        runtime.set_status(&container, ContainerStatus::Running);
+        supervisor.reconcile_once().await.unwrap();
+
+        assert_eq!(runtime.list().await[0].id, container);
+        assert_eq!(runtime.container_count(), 1);
+        let status = actual_status(&bus, 7, "task-1").await;
+        assert_eq!(status.state, TaskActualState::Running);
+        assert_eq!(status.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn five_unknown_passes_report_the_task_failed_not_exited_zero() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("task-1");
+        desired.spec.restart_policy.condition = RestartCondition::None;
+        write_assignment(&bus, &desired).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = runtime.list().await[0].id.clone();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+
+        for _ in 1..UNKNOWN_PASSES_BEFORE_FAILED {
+            supervisor.reconcile_once().await.unwrap();
+            assert_eq!(runtime.container_count(), 1);
+        }
+        supervisor.reconcile_once().await.unwrap();
+
+        assert_eq!(runtime.container_count(), 0);
+        let status = actual_status(&bus, 7, "task-1").await;
+        assert_eq!(status.state, TaskActualState::Failed);
+        assert_eq!(status.last_error.as_deref(), Some(failure::STATE_UNKNOWN));
+        assert_eq!(status.last_exit_code, None);
     }
 
     #[tokio::test]
