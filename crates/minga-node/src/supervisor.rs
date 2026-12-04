@@ -2320,6 +2320,27 @@ mod assignment_tests {
         assert_eq!(supervisor.running_tasks().await, vec!["kept".to_string()]);
     }
     #[tokio::test]
+    async fn a_container_unknown_at_startup_then_running_is_never_stopped() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let container = runtime
+            .start(&"kept".to_string(), &TaskSpec::default())
+            .await
+            .unwrap();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+        let mut desired = assignment("kept");
+        desired.spec.restart_policy.condition = RestartCondition::OnFailure;
+        write_assignment(&bus, &desired).await;
+
+        assert_eq!(supervisor.recover_running_containers().await, 0);
+        supervisor.reconcile_once().await.unwrap();
+        runtime.set_status(&container, ContainerStatus::Running);
+        supervisor.reconcile_once().await.unwrap();
+
+        assert_eq!(runtime.container_count(), 1);
+        assert_eq!(runtime.list().await[0].id, container);
+        assert_eq!(runtime.list().await[0].status, ContainerStatus::Running);
+    }
+    #[tokio::test]
     async fn startup_restarts_routed_egress_containers_instead_of_adopting() {
         let (supervisor, runtime, bus) = setup(7).await;
         runtime
