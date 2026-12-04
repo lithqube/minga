@@ -1156,6 +1156,18 @@ pub async fn export_state(
     Ok(Json(app.store.export().await?))
 }
 
+/// `error`, naming the import's earlier `written` objects when there are any.
+fn partial_import(written: &[String], error: crate::error::ApiError) -> crate::error::ApiError {
+    if written.is_empty() {
+        return error;
+    }
+    minga_state::StateError::PartialImport {
+        written: written.to_vec(),
+        error: Box::new(minga_state::StateError::BadSnapshot(error.to_string())),
+    }
+    .into()
+}
+
 /// Query of `POST /v{version}/state`.
 #[derive(serde::Deserialize)]
 pub struct ImportQuery {
@@ -1229,6 +1241,15 @@ pub async fn import_state(
     }
     for tenant in &snapshot.tenants {
         tenant.validate().map_err(bad_request)?;
+        // One bad key would make every later revocation claim fail to sign.
+        for key in &tenant.nats_revoked_user_public_keys {
+            nkeys::KeyPair::from_public_key(key).map_err(|error| {
+                bad_request(format!(
+                    "tenant {}: invalid revoked NATS user public key: {error}",
+                    tenant.id
+                ))
+            })?;
+        }
     }
 
     for service in &snapshot.services {
@@ -1295,6 +1316,7 @@ pub async fn import_state(
     }
     // A snapshot the store refuses must create no tenant and audit nothing.
     app.store.check_import(&snapshot, q.overwrite).await?;
+    let mut provisioned = Vec::new();
     {
         let _lifecycle = app.tenant_lifecycle.lock().await;
         for tenant in &snapshot.tenants {
@@ -1305,7 +1327,10 @@ pub async fn import_state(
             let mut tenant = tenant.clone();
             // A new incarnation on this cluster's bus, never the file's.
             tenant.generation = rand::random::<u64>() | 1;
-            provision_tenant(&app, &caller.name, &tenant).await?;
+            provision_tenant(&app, &caller.name, &tenant)
+                .await
+                .map_err(|error| partial_import(&provisioned, error))?;
+            provisioned.push(format!("tenant {}", tenant.id));
         }
     }
     // The store must not create a tenant that skipped the bus claim above.
@@ -1323,7 +1348,25 @@ pub async fn import_state(
         .await?;
     }
     let services = snapshot.services.len();
-    app.store.import(snapshot, q.overwrite).await?;
+    app.store
+        .import(snapshot, q.overwrite)
+        .await
+        .map_err(|error| match error {
+            minga_state::StateError::PartialImport { written, error } => {
+                minga_state::StateError::PartialImport {
+                    written: provisioned.iter().cloned().chain(written).collect(),
+                    error,
+                }
+                .into()
+            }
+            error => partial_import(&provisioned, error.into()),
+        })?;
+    // The leader publishes stored revocations once per term, so restored ones
+    // must go out now or a revoked node could connect until the next election.
+    if app.nats_credential_issuer.is_some() && app.bus.is_some() {
+        let guard = NODE_CREDENTIALS.lock().await;
+        publish_nats_revocations(&app, &guard).await?;
+    }
     tracing::info!(
         actor = %caller.name,
         tenants = ?owners,
@@ -4111,6 +4154,50 @@ mod tests {
         let updates = bus.account_claim_updates();
         assert_eq!(updates.len(), 1, "one publish per leadership term");
         let claim = Claims::<Account>::decode(&updates[0]).unwrap();
+        assert!(claim.nats.revocations.unwrap().contains_key(&public_key));
+    }
+
+    #[tokio::test]
+    async fn a_restore_refuses_the_nats_credentials_its_backup_revoked() {
+        use nats_jwt_rs::{account::Account, Claims};
+
+        let (source, _source_dir) = app_with_node(1.0).await;
+        let issuer = Arc::new(crate::nats_credentials::test_issuer("default"));
+        let (public_key, _) = issuer.issue("default", 1).unwrap();
+        source
+            .store
+            .record_nats_user_revocation(public_key.clone())
+            .await
+            .unwrap();
+        let snapshot = serde_json::to_value(source.store.export().await.unwrap()).unwrap();
+
+        // A fresh cluster with the same account key, already past its leader's
+        // once-per-term publish.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let bus = MemoryBus::new();
+        let app =
+            Arc::new(AppState::with_bus(store, bus.clone()).with_nats_credential_issuer(issuer));
+        let import = |snapshot: serde_json::Value| {
+            import_state(
+                State(app.clone()),
+                default_caller(),
+                Query(ImportQuery { overwrite: false }),
+                Json(snapshot),
+            )
+        };
+        // A key that is not an NKey would stop every later claim from signing.
+        let mut bad = snapshot.clone();
+        bad["tenants"][0]["nats_revoked_user_public_keys"] = serde_json::json!(["UBAD"]);
+        assert!(matches!(import(bad).await, Err(ApiError::BadRequest(_))));
+        let _ = import(snapshot).await.unwrap();
+
+        let updates = bus.account_claim_updates();
+        let claim = Claims::<Account>::decode(updates.last().expect("a claim update")).unwrap();
         assert!(claim.nats.revocations.unwrap().contains_key(&public_key));
     }
 
