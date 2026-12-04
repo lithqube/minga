@@ -403,6 +403,8 @@ fn listed_status(task: Result<Process, ClientError>) -> ContainerStatus {
     match task {
         Ok(process) => match ProcessStatus::try_from(process.status) {
             Ok(ProcessStatus::Running | ProcessStatus::Created) => ContainerStatus::Running,
+            // UNKNOWN is not an exit: the supervisor adopts it and reads again.
+            Ok(ProcessStatus::Unknown) => ContainerStatus::Unknown,
             _ => ContainerStatus::Stopped,
         },
         // No answer is not an exit, and callers stop what is listed as stopped.
@@ -1740,7 +1742,7 @@ impl Runtime for ContainerdRuntime {
         let mut infos = Vec::new();
         for c in containers {
             let status = listed_status(client.get_task(&c.id).await);
-            let status = if status == ContainerStatus::Running && source_filter_error.is_some() {
+            let status = if !status.is_terminated() && source_filter_error.is_some() {
                 match self.stop(&c.id).await {
                     Ok(()) => ContainerStatus::Stopped,
                     Err(error) => {
@@ -1775,7 +1777,8 @@ impl Runtime for ContainerdRuntime {
     /// Kill and delete every task in the minga namespace that is in a stopped
     /// state. Called once on supervisor startup to clear orphan tasks left by
     /// a previous run, so subsequent `create_task` calls don't fail with
-    /// AlreadyExists.
+    /// AlreadyExists. UNKNOWN is left alone: it may be a healthy task whose
+    /// shim did not answer, and a later start clears it in `cleanup_existing`.
     async fn purge_stopped_tasks(&self) {
         let tasks = {
             let mut client = self.client.clone();
@@ -1789,8 +1792,8 @@ impl Runtime for ContainerdRuntime {
         };
         for task in tasks {
             let ps = ProcessStatus::try_from(task.status).unwrap_or(ProcessStatus::Unknown);
-            if matches!(ps, ProcessStatus::Stopped | ProcessStatus::Unknown) {
-                tracing::info!(task = %task.id, "startup: removing stale stopped/unknown task");
+            if ps == ProcessStatus::Stopped {
+                tracing::info!(task = %task.id, "startup: removing stale stopped task");
                 let mut client = self.client.clone();
                 let _ = client.kill_task(&task.id, 9).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1914,6 +1917,15 @@ mod tests {
         assert_eq!(listed_status(timed_out), ContainerStatus::Running);
         let gone = Err(ClientError::TaskNotFound("t".into()));
         assert_eq!(listed_status(gone), ContainerStatus::Stopped);
+    }
+
+    #[test]
+    fn an_unknown_task_is_not_listed_as_stopped() {
+        let unknown = Ok(Process {
+            status: ProcessStatus::Unknown as i32,
+            ..Default::default()
+        });
+        assert_eq!(listed_status(unknown), ContainerStatus::Unknown);
     }
 
     #[test]

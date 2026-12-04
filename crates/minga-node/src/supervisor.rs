@@ -1470,7 +1470,7 @@ impl Supervisor {
                     .get(&container.task_id)
                     .is_some_and(|assignment| self.must_replace(&assignment.spec));
                 if desired.contains(&container.task_id)
-                    && container.status == ContainerStatus::Running
+                    && !container.status.is_terminated()
                     && !replace
                 {
                     running.insert(container.task_id, container.id);
@@ -1667,7 +1667,7 @@ impl Supervisor {
         for container in containers {
             if let Some(assignment) = assigned.get(&container.task_id) {
                 let replace = self.must_replace(&assignment.spec);
-                if container.status == ContainerStatus::Running && !replace {
+                if !container.status.is_terminated() && !replace {
                     tracing::info!(task = %container.task_id, container = %container.id, "adopted running container");
                     // Re-open log FIFOs so output written after the restart
                     // reaches the retained log stream (AC3).
@@ -2304,6 +2304,20 @@ mod assignment_tests {
             .unwrap();
         assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
         assert_eq!(runtime.container_count(), 0);
+    }
+    #[tokio::test]
+    async fn startup_adopts_a_desired_container_that_reads_unknown() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let container = runtime
+            .start(&"kept".to_string(), &TaskSpec::default())
+            .await
+            .unwrap();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+        write_assignment(&bus, &assignment("kept")).await;
+
+        assert_eq!(supervisor.recover_running_containers().await, 0);
+        assert_eq!(runtime.container_count(), 1);
+        assert_eq!(supervisor.running_tasks().await, vec!["kept".to_string()]);
     }
     #[tokio::test]
     async fn startup_restarts_routed_egress_containers_instead_of_adopting() {
