@@ -2755,6 +2755,52 @@ mod assignment_tests {
     }
 
     #[tokio::test]
+    async fn unknown_passes_only_count_when_consecutive() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("task-1");
+        desired.spec.restart_policy.condition = RestartCondition::None;
+        write_assignment(&bus, &desired).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = runtime.list().await[0].id.clone();
+
+        // Four UNKNOWN reads, one Running read, four more: never five in a row.
+        for round in 0..2 {
+            runtime.set_status(&container, ContainerStatus::Unknown);
+            for _ in 1..UNKNOWN_PASSES_BEFORE_FAILED {
+                supervisor.reconcile_once().await.unwrap();
+            }
+            if round == 0 {
+                runtime.set_status(&container, ContainerStatus::Running);
+                supervisor.reconcile_once().await.unwrap();
+            }
+        }
+
+        assert_eq!(runtime.list().await[0].id, container);
+        let status = actual_status(&bus, 7, "task-1").await;
+        assert_eq!(status.state, TaskActualState::Running);
+    }
+
+    #[tokio::test]
+    async fn five_unknown_passes_restart_an_on_failure_task() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("task-1");
+        desired.spec.restart_policy.condition = RestartCondition::OnFailure;
+        write_assignment(&bus, &desired).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = runtime.list().await[0].id.clone();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+
+        for _ in 0..UNKNOWN_PASSES_BEFORE_FAILED {
+            supervisor.reconcile_once().await.unwrap();
+        }
+
+        let containers = runtime.list().await;
+        assert_eq!(containers.len(), 1);
+        assert_ne!(containers[0].id, container);
+        assert_eq!(containers[0].status, ContainerStatus::Running);
+    }
+
+    #[tokio::test]
     async fn terminal_container_is_not_restarted_while_assignment_remains() {
         let (supervisor, runtime, bus) = setup(7).await;
         let mut desired = assignment("task-1");
