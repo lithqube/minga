@@ -2390,6 +2390,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upstream_that_never_answers_is_held_for_ten_minutes() {
+        let received = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&received);
+        let app = Router::new().route(
+            "/*path",
+            any(move || {
+                notify.notify_one();
+                std::future::pending::<()>()
+            }),
+        );
+        let (proxy, address, token, _) = slow_upstream_proxy(app, Duration::from_secs(1)).await;
+        let mut request = tokio::spawn(
+            reqwest::Client::new()
+                .post(format!("http://{address}/v1/chat"))
+                .header(SANDBOX_TOKEN_HEADER, token.as_str())
+                .body("{}")
+                .send(),
+        );
+        received.notified().await;
+        // The clock is paused only to jump: socket IO runs on the real one.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(590)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_millis(200), &mut request)
+            .await
+            .expect_err("still waiting after 590 s");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        let response = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the read timeout ends the wait")
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
     async fn an_unreachable_upstream_fails_within_the_connect_timeout() {
         let budgets = Arc::new(BudgetTracker::new());
         budgets.register("slow", Budget::new(1_000_000, Duration::from_secs(3600)));
