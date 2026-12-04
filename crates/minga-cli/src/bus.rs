@@ -263,7 +263,15 @@ pub async fn connect_worker_bus(
 /// manager: only an API on a running manager can finish or release that delete.
 pub async fn configure_tenants(bus: &dyn EventBus, tenants: &[Tenant]) -> Result<(), String> {
     for tenant in tenants {
-        let mut provisioned = bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await;
+        // Claim first: on a bus that lost its markers, provisioning alone would
+        // write generation 0 and this tenant's delete would be refused.
+        let mut provisioned = match bus.claim_tenant(&tenant.id, tenant.generation).await {
+            // Held: provisioning judges the marker.
+            Ok(()) | Err(BusError::Fenced(_)) => {
+                bus.configure_tenant_quota(&tenant.id, &tenant.quotas).await
+            }
+            Err(error) => Err(error),
+        };
         if tenant.id == DEFAULT_TENANT_ID && matches!(provisioned, Err(BusError::Fenced(_))) {
             provisioned = release_default_tenant(bus, tenant).await;
         }
@@ -360,6 +368,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("default"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn manager_startup_records_each_tenants_generation_on_a_bus_without_markers() {
+        let bus = minga_bus::MemoryBus::new();
+        // A bus that lost its data: the records outlived the markers.
+        configure_tenants(bus.as_ref(), &[tenant("kept")])
+            .await
+            .unwrap();
+
+        // The marker names the record's generation, so the tenant's own delete
+        // is the only one it admits.
+        assert!(bus.claim_tenant("kept", 2).await.is_err());
+        assert!(bus.begin_tenant_delete("kept", Some(1)).await.is_ok());
     }
 
     #[tokio::test]

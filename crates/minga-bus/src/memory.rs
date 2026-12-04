@@ -1205,6 +1205,25 @@ mod tests {
     use futures::StreamExt;
 
     #[tokio::test]
+    async fn a_paused_delete_of_a_generation_zero_tenant_is_refused_after_a_recreate() {
+        let bus = MemoryBus::new();
+        // A tenant from before the upgrade: generation 0 in the record and marker.
+        bus.claim_tenant("old", 0).await.unwrap();
+        // One manager has read that record and stalls. Another deletes the
+        // tenant, which generation 0 may still do, and creates it again.
+        let fence = bus.begin_tenant_delete("old", Some(0)).await.unwrap();
+        bus.delete_tenant_incarnation("old", fence.unwrap())
+            .await
+            .unwrap();
+        bus.claim_tenant("old", 7).await.unwrap();
+
+        let error = bus.begin_tenant_delete("old", Some(0)).await.unwrap_err();
+        assert!(matches!(error, BusError::Fenced(_)), "{error}");
+        // The new incarnation is still live.
+        bus.claim_tenant("old", 7).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_tenants_retained_data_counts_as_resources_and_deleting_clears_all_of_it() {
         let bus = MemoryBus::new();
         for tenant in ["gone", "kept"] {
