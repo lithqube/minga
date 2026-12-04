@@ -45,7 +45,9 @@ pub enum EgressProxyError {
 pub struct EgressProxyConfig {
     /// Base URL of the upstream LLM API (e.g. `https://api.openai.com`).
     pub upstream_url: String,
-    /// Request timeout for upstream calls.
+    /// Longest wait to connect to the upstream. A response is not bounded by
+    /// it: a stream by `stream_idle_timeout`, a whole response by
+    /// `UPSTREAM_READ_TIMEOUT` of silence.
     pub timeout: Duration,
     /// Cache configuration. If `None`, caching is disabled.
     pub cache_config: Option<CacheConfig>,
@@ -144,8 +146,7 @@ impl EgressProxy {
         budgets: Arc<BudgetTracker>,
         tokens: Arc<SandboxTokens>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(config.timeout)
+        let client = upstream_client_builder(&config)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -358,9 +359,22 @@ impl reqwest::dns::Resolve for RouteResolver {
     }
 }
 
-fn route_client(config: &EgressProxyConfig) -> Option<reqwest::Client> {
+/// Longest upstream silence outside a stream: a non-streamed answer from a
+/// reasoning model can take minutes before its first byte.
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// No total deadline: it would also cut a live stream's body.
+fn upstream_client_builder(config: &EgressProxyConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .timeout(config.timeout)
+        .connect_timeout(config.timeout)
+        // Longer than the idle timeout, so a silent stream ends with that error.
+        .read_timeout(
+            UPSTREAM_READ_TIMEOUT.max(config.stream_idle_timeout + Duration::from_secs(1)),
+        )
+}
+
+fn route_client(config: &EgressProxyConfig) -> Option<reqwest::Client> {
+    upstream_client_builder(config)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(Arc::new(RouteResolver {
@@ -2246,6 +2260,133 @@ mod tests {
                 .is_err(),
             "a cut-off body ends in an error, not a clean end of stream"
         );
+    }
+
+    /// Serves `app` and returns a proxy in front of it with a short
+    /// `timeout`, plus a token for a workload with a large budget.
+    async fn slow_upstream_proxy(
+        app: Router,
+        stream_idle_timeout: Duration,
+    ) -> (
+        EgressProxy,
+        String,
+        crate::identity::SandboxToken,
+        Arc<BudgetTracker>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let budgets = Arc::new(BudgetTracker::new());
+        budgets.register("slow", Budget::new(1_000_000, Duration::from_secs(3600)));
+        let tokens = Arc::new(SandboxTokens::new());
+        let token = tokens.issue_standalone("slow");
+        let mut proxy = EgressProxy::new(
+            EgressProxyConfig {
+                upstream_url: format!("http://{upstream}"),
+                timeout: Duration::from_millis(200),
+                cache_config: None,
+                stream_idle_timeout,
+                ..Default::default()
+            },
+            Arc::clone(&budgets),
+            tokens,
+        );
+        let address = proxy.start("127.0.0.1:0").await.unwrap();
+        (proxy, address, token, budgets)
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_outlasts_the_upstream_timeout() {
+        use bytes::Bytes;
+        // Six chunks 100 ms apart: three times the 200 ms timeout.
+        let app = Router::new().route(
+            "/*path",
+            any(|| async {
+                let chunks = futures_util::stream::unfold(0, |i| async move {
+                    (i < 6).then_some(())?;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from(format!("{i}\n"))),
+                        i + 1,
+                    ))
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(chunks))
+                    .unwrap()
+            }),
+        );
+        let (proxy, address, token, _) = slow_upstream_proxy(app, Duration::from_secs(1)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat"))
+            .header(SANDBOX_TOKEN_HEADER, token.as_str())
+            .body(r#"{"stream":true}"#)
+            .send()
+            .await
+            .unwrap();
+        let body = response.bytes().await.expect("the stream ends cleanly");
+        assert_eq!(body.as_ref(), b"0\n1\n2\n3\n4\n5\n");
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_slow_whole_answer_is_relayed_and_charged_from_provider_usage() {
+        let app = Router::new().route(
+            "/*path",
+            any(|| async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                r#"{"usage":{"prompt_tokens":3,"completion_tokens":4}}"#
+            }),
+        );
+        let (proxy, address, token, budgets) =
+            slow_upstream_proxy(app, Duration::from_secs(1)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat"))
+            .header(SANDBOX_TOKEN_HEADER, token.as_str())
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+        assert_eq!(budgets.status("slow").unwrap().used, 7, "provider usage");
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_still_ends_at_the_idle_timeout() {
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+        let app = Router::new().route(
+            "/*path",
+            any(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"first\n"))
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(
+                        first.chain(futures_util::stream::pending()),
+                    ))
+                    .unwrap()
+            }),
+        );
+        let (proxy, address, token, _) = slow_upstream_proxy(app, Duration::from_millis(300)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            reqwest::Client::new()
+                .post(format!("http://{address}/v1/chat"))
+                .header(SANDBOX_TOKEN_HEADER, token.as_str())
+                .body(r#"{"stream":true}"#)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+        })
+        .await
+        .expect("the idle timeout bounds a silent stream");
+        assert!(ended.is_err(), "a cut-off stream ends in an error");
+        proxy.shutdown();
     }
 
     #[test]
