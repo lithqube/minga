@@ -1131,6 +1131,42 @@ async fn an_import_that_stops_partway_names_what_it_wrote() {
 }
 
 #[tokio::test]
+async fn importing_the_same_file_again_with_overwrite_finishes_a_partial_import() {
+    let (store, _dir) = test_store("import-partway-finish").await;
+    let mut snapshot = store.export().await.unwrap();
+    snapshot.tenants[0].quotas.services = Some(0);
+    snapshot.tenants[0].nats_revoked_user_public_keys = vec!["UREVOKED".into()];
+    snapshot.networks = vec![Network {
+        id: "net-a".into(),
+        tenant_id: "default".into(),
+        name: "net-a".into(),
+        driver: "overlay".into(),
+        attachable: true,
+        subnet: None,
+        wg_port: None,
+        labels: Default::default(),
+    }];
+    let mut service = sample_service("web");
+    service.ports.clear();
+    snapshot.services = vec![service];
+    let error = store.import(snapshot.clone(), false).await.unwrap_err();
+    assert!(
+        matches!(error, StateError::PartialImport { .. }),
+        "{error:?}"
+    );
+
+    // The operator fixes the cause and imports the same file with overwrite,
+    // as the error tells them to; the writes already made are upserts.
+    snapshot.tenants[0].quotas.services = None;
+    store.import(snapshot, true).await.unwrap();
+    assert!(store.get_network("net-a").await.unwrap().is_some());
+    assert!(store.get_service("web").await.unwrap().is_some());
+    let default = store.get_tenant("default").await.unwrap().unwrap();
+    assert_eq!(default.nats_revoked_user_public_keys, ["UREVOKED"]);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_wireguard_key_held_by_another_node_is_refused() {
     let (store, _dir) = test_store("wg-key-unique").await;
     store
