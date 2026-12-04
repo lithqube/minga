@@ -704,6 +704,42 @@ async fn a_stale_delete_from_one_manager_cannot_remove_a_recreated_tenants_strea
 }
 
 #[tokio::test]
+async fn a_paused_delete_of_a_pre_upgrade_tenant_cannot_remove_its_successor() {
+    let Some(a) = connect().await else {
+        return;
+    };
+    let b = second_manager(&a).await;
+    let tenant = format!("preupgrade{}", std::process::id());
+
+    // No claim: provisioning alone leaves the generation-0 marker an upgraded
+    // manager writes for a tenant from before generations.
+    a.ensure_tenant_resources(&tenant).await.unwrap();
+    // A has read the generation-0 record and stalls. B deletes the tenant and
+    // creates it again.
+    let fence = b
+        .begin_tenant_delete(&tenant, Some(0))
+        .await
+        .unwrap()
+        .unwrap();
+    b.delete_tenant_incarnation(&tenant, fence).await.unwrap();
+    assert!(!b.tenant_resources_exist(&tenant).await.unwrap());
+    b.claim_tenant(&tenant, 2).await.unwrap();
+    b.ensure_tenant_resources(&tenant).await.unwrap();
+
+    // A resumes: refused, and B's streams stay.
+    let error = a.begin_tenant_delete(&tenant, Some(0)).await.unwrap_err();
+    assert!(matches!(error, minga_bus::BusError::Fenced(_)), "{error}");
+    assert!(b.tenant_resources_exist(&tenant).await.unwrap());
+
+    let fence = b
+        .begin_tenant_delete(&tenant, Some(2))
+        .await
+        .unwrap()
+        .unwrap();
+    b.delete_tenant_incarnation(&tenant, fence).await.unwrap();
+}
+
+#[tokio::test]
 async fn an_aborted_tenant_delete_lets_a_restarted_manager_provision_the_tenant() {
     let Some(a) = connect().await else {
         return;

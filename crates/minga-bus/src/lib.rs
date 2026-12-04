@@ -137,7 +137,8 @@ pub(crate) fn plan_delete(
         return Ok((expected.is_some() || resources_exist).then_some((expected.unwrap_or(0), None)));
     };
     if let Some(expected) = expected {
-        if expected != m.generation && m.generation != 0 && expected != 0 {
+        // Exact: 0 is the incarnation from before generations, not a wildcard.
+        if expected != m.generation {
             return Err(BusError::Fenced(format!(
                 "tenant {tenant_id} generation {expected} is not the one on the bus ({})",
                 m.generation
