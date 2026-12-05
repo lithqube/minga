@@ -426,7 +426,9 @@ fn compose_update_config_to_policy(
 /// Compose `deploy.restart_policy` takes precedence over the legacy
 /// `restart` string field. With neither, or without a `condition`, the
 /// condition is `any`, as in Swarm and the Docker API path. An unknown
-/// value is refused so the file never deploys with a different meaning.
+/// value is refused so the file never deploys with a different meaning,
+/// and `restart` is checked even when `deploy.restart_policy` decides.
+/// An attempt limit of 0 means unlimited, as in the Docker API.
 fn translate_restart_policy(
     deploy_rp: &Option<minga_compose::RestartPolicy>,
     legacy_restart: &Option<String>,
@@ -436,6 +438,25 @@ fn translate_restart_policy(
     let mut policy = RestartPolicy {
         condition: RestartCondition::Any,
         ..RestartPolicy::default()
+    };
+
+    // Legacy `restart:` field: "no", "always", "on-failure[:N]", "unless-stopped".
+    // Empty (e.g. `${RESTART:-}`) counts as unset, as in Docker Compose.
+    let legacy = match legacy_restart.as_deref() {
+        None | Some("") => None,
+        Some(restart) => Some(match restart.split_once(':') {
+            None => match restart {
+                "no" => (RestartCondition::None, None),
+                "always" | "unless-stopped" => (RestartCondition::Any, None),
+                "on-failure" => (RestartCondition::OnFailure, None),
+                _ => return Err(unknown_restart(restart)),
+            },
+            Some(("on-failure", n)) => {
+                let n: u32 = n.parse().map_err(|_| unknown_restart(restart))?;
+                (RestartCondition::OnFailure, Some(n))
+            }
+            Some(_) => return Err(unknown_restart(restart)),
+        }),
     };
 
     if let Some(rp) = deploy_rp {
@@ -453,22 +474,11 @@ fn translate_restart_policy(
             policy.delay_secs = parse_duration_secs(delay).unwrap_or(1);
         }
         policy.max_attempts = rp.max_attempts;
-    } else if let Some(restart) = legacy_restart {
-        // Legacy `restart:` field: "no", "always", "on-failure[:N]", "unless-stopped".
-        policy.condition = match restart.split_once(':') {
-            None => match restart.as_str() {
-                "no" => RestartCondition::None,
-                "always" | "unless-stopped" => RestartCondition::Any,
-                "on-failure" => RestartCondition::OnFailure,
-                _ => return Err(unknown_restart(restart)),
-            },
-            Some(("on-failure", n)) => {
-                policy.max_attempts = Some(n.parse().map_err(|_| unknown_restart(restart))?);
-                RestartCondition::OnFailure
-            }
-            Some(_) => return Err(unknown_restart(restart)),
-        };
+    } else if let Some((condition, max_attempts)) = legacy {
+        policy.condition = condition;
+        policy.max_attempts = max_attempts;
     }
+    policy.max_attempts = policy.max_attempts.filter(|&n| n > 0);
 
     Ok(policy)
 }
@@ -1244,6 +1254,10 @@ mod tests {
                 "\"sometimes\"",
             ),
             ("image: nginx:latest\nrestart: sometimes", "\"sometimes\""),
+            (
+                "image: nginx:latest\nrestart: sometimes\ndeploy:\n  restart_policy:\n    delay: 5s",
+                "\"sometimes\"",
+            ),
             (
                 "image: nginx:latest\nrestart: on-failure:x",
                 "\"on-failure:x\"",
