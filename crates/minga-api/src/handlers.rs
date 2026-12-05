@@ -3815,6 +3815,57 @@ mod tests {
         assert_eq!(bus.list_audit("race", 10).await.unwrap().len(), 1);
     }
 
+    /// `old`, recorded as a tenant from before generations (0), with the bus
+    /// held by `on_bus`.
+    async fn app_with_a_pre_upgrade_record(on_bus: u64) -> (Arc<AppState>, tempfile::TempDir) {
+        let (app, dir) = app_with_node(1.0).await;
+        app.store
+            .create_tenant(Tenant {
+                nats_revoked_user_public_keys: Vec::new(),
+                id: "old".into(),
+                name: "old".into(),
+                quotas: Default::default(),
+                created_at: 1,
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        let bus = app.bus.clone().unwrap();
+        bus.claim_tenant("old", on_bus).await.unwrap();
+        bus.configure_tenant_quota("old", &Default::default())
+            .await
+            .unwrap();
+        (app, dir)
+    }
+
+    #[tokio::test]
+    async fn a_pre_upgrade_tenant_can_still_be_deleted() {
+        let (app, _dir) = app_with_a_pre_upgrade_record(0).await;
+
+        let status = delete_tenant(State(app.clone()), default_caller(), Path("old".into()))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(app.store.get_tenant("old").await.unwrap().is_none());
+        let bus = app.bus.as_ref().unwrap();
+        assert!(!bus.tenant_resources_exist("old").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_read_a_pre_upgrade_record_leaves_the_successor_alone() {
+        // What a stalled delete finds when it resumes: it read generation 0,
+        // and another manager has recreated the ID as generation 7 since.
+        let (app, _dir) = app_with_a_pre_upgrade_record(7).await;
+
+        let error = delete_tenant(State(app.clone()), default_caller(), Path("old".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert!(app.store.get_tenant("old").await.unwrap().is_some());
+        let bus = app.bus.as_ref().unwrap();
+        assert!(bus.tenant_resources_exist("old").await.unwrap());
+    }
+
     #[test]
     fn only_a_store_refusal_proves_a_tenant_was_not_created() {
         use minga_state::StateError as E;
