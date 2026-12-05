@@ -1060,16 +1060,14 @@ async fn restore_task_firewall_reinstalls_rules_after_a_flush() {
     }];
     setup.setup_task(TASK, &attach, &[], &[]).await.unwrap();
 
-    let ours = |rule: &str| rule.contains(&br) || rule.contains(&cidr) || rule.contains("MINGA_");
+    // Only this test's own rules: the shared MINGA_* jumps and chains belong
+    // to every test running in parallel in this binary.
+    let veth = ns_veth("minga-nstest-reload").unwrap();
+    let ours = |rule: &str| rule.contains(&br) || rule.contains(&cidr) || rule.contains(&veth);
     delete_rules("filter", "FORWARD", ours);
     delete_rules("filter", "INPUT", ours);
+    delete_rules("filter", "MINGA_TASK_SOURCE", ours);
     delete_rules("nat", "POSTROUTING", ours);
-    sh("iptables", &["-w", "5", "-F", "MINGA_TASK_SOURCE"]).unwrap();
-    sh(
-        "iptables",
-        &["-w", "5", "-t", "nat", "-F", "MINGA_MASQUERADE"],
-    )
-    .unwrap();
 
     let networks = [(NETWORK3.to_string(), subnet)];
     let result = setup.restore_task_firewall(&networks).await;
