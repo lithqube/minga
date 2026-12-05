@@ -494,7 +494,7 @@ impl Supervisor {
 
         // --- DNS: keep records and listeners in sync with placement ----------
         #[cfg(target_os = "linux")]
-        self.sync_dns().await;
+        self.sync_networks().await;
         #[cfg(target_os = "linux")]
         self.sync_ingress().await;
 
@@ -508,23 +508,51 @@ impl Supervisor {
         Ok(actions)
     }
 
+    /// Syncs DNS and re-installs bridge firewall rules from one read of the
+    /// network assignments.
+    #[cfg(target_os = "linux")]
+    async fn sync_networks(&self) {
+        let Some(net) = &self.networking else {
+            return;
+        };
+        let assignments = match self.assignments.networks(self.node_id).await {
+            Ok(assignments) => assignments,
+            Err(error) => {
+                tracing::warn!(%error, "network sync: cannot read network assignments");
+                return;
+            }
+        };
+        self.sync_dns(net, &assignments).await;
+        // A firewall reload or flush drops the bridge rules; put them back
+        // here, as `sync_ingress` does for ingress (#247).
+        let networks: Vec<_> = assignments
+            .iter()
+            .filter(|assignment| {
+                assignment
+                    .tasks
+                    .iter()
+                    .any(|task| task.node_id == self.node_id)
+            })
+            .filter_map(|assignment| {
+                crate::netns::subnet_for(
+                    &assignment.network.id,
+                    assignment.network.subnet.as_deref(),
+                )
+                .ok()
+                .map(|subnet| (assignment.network.id.clone(), subnet))
+            })
+            .collect();
+        if let Err(error) = net.setup.restore_task_firewall(&networks).await {
+            tracing::error!(%error, "network sync: failed to restore bridge firewall rules");
+        }
+    }
+
     /// Rebuilds DNS records from network assignment entries and reconciles
     /// listener addresses with the networks' bridge gateways.
     /// The server restarts only when the bind set actually changes.
     #[cfg(target_os = "linux")]
-    async fn sync_dns(&self) {
-        let Some(net) = &self.networking else {
-            return;
-        };
-
-        let assignments = match self.assignments.networks(self.node_id).await {
-            Ok(assignments) => assignments,
-            Err(error) => {
-                tracing::warn!(%error, "dns sync: cannot read network assignments");
-                return;
-            }
-        };
-        let store = build_dns_store(&assignments, self.node_id);
+    async fn sync_dns(&self, net: &SupervisorNetworking, assignments: &[NetworkAssignment]) {
+        let store = build_dns_store(assignments, self.node_id);
         *net.dns_store.write().unwrap() = store;
         let mut binds: Vec<std::net::SocketAddr> = assignments
             .iter()

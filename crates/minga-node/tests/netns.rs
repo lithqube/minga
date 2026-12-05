@@ -1018,3 +1018,106 @@ async fn concurrent_bridge_setups_keep_the_filter_jumps() {
         "concurrent ensure_bridge failed: {errors:?}"
     );
 }
+
+/// Deletes every rule in `table`/`chain` that `matches`, as a firewall reload
+/// would.
+fn delete_rules(table: &str, chain: &str, matches: impl Fn(&str) -> bool) {
+    let rules = sh("iptables", &["-w", "5", "-t", table, "-S", chain]).unwrap();
+    for rule in rules.lines().filter(|rule| matches(rule)) {
+        let Some(spec) = rule.strip_prefix("-A ") else {
+            continue;
+        };
+        let mut args = vec!["-w", "5", "-t", table, "-D"];
+        args.extend(spec.split_whitespace());
+        sh("iptables", &args).unwrap();
+    }
+}
+
+/// A firewall reload drops minga's bridge and source-guard rules; the next
+/// pass puts back task egress, network isolation and the source guard (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_task_firewall_reinstalls_rules_after_a_flush() {
+    if let Some(why) = unavailable() {
+        assert!(
+            std::env::var_os("MINGA_REQUIRE_NETNS").is_none(),
+            "required netns test cannot run: {why}"
+        );
+        eprintln!("SKIP: {why}");
+        return;
+    }
+
+    const NETWORK3: &str = "netns_test_reload";
+    const TASK: &str = "nstest-reload";
+    let state = tempfile::tempdir().unwrap();
+    let setup = NetworkSetup::new(state.path());
+    let subnet = Cidr::parse("10.236.1.0/24").unwrap();
+    let cidr = subnet.to_string();
+    let br = bridge_name(NETWORK3);
+    let attach = [TaskNetAttachment {
+        network_id: NETWORK3.into(),
+        ip: "10.236.1.10".parse().unwrap(),
+        subnet,
+    }];
+    setup.setup_task(TASK, &attach, &[], &[]).await.unwrap();
+
+    let ours = |rule: &str| rule.contains(&br) || rule.contains(&cidr) || rule.contains("MINGA_");
+    delete_rules("filter", "FORWARD", ours);
+    delete_rules("filter", "INPUT", ours);
+    delete_rules("nat", "POSTROUTING", ours);
+    sh("iptables", &["-w", "5", "-F", "MINGA_TASK_SOURCE"]).unwrap();
+    sh(
+        "iptables",
+        &["-w", "5", "-t", "nat", "-F", "MINGA_MASQUERADE"],
+    )
+    .unwrap();
+
+    let networks = [(NETWORK3.to_string(), subnet)];
+    let result = setup.restore_task_firewall(&networks).await;
+    let check = |table: &str, chain: &str, rule: &[&str]| {
+        let mut args = vec!["-w", "5", "-t", table, "-C", chain];
+        args.extend(rule);
+        sh("iptables", &args).map(|_| ())
+    };
+    let checks = [
+        // Egress.
+        check(
+            "nat",
+            "POSTROUTING",
+            &["-s", &cidr, "-j", "MINGA_MASQUERADE"],
+        ),
+        check("nat", "MINGA_MASQUERADE", &["-j", "MASQUERADE"]),
+        check("filter", "FORWARD", &["-i", &br, "-j", "ACCEPT"]),
+        // Isolation.
+        check(
+            "filter",
+            "FORWARD",
+            &[
+                "-i",
+                &br,
+                "-o",
+                "minga-+",
+                "-m",
+                "conntrack",
+                "!",
+                "--ctstate",
+                "DNAT",
+                "-j",
+                "DROP",
+            ],
+        ),
+        // Source guard.
+        check("filter", "FORWARD", &["-j", "MINGA_TASK_SOURCE"]),
+        sh("iptables", &["-w", "5", "-S", "MINGA_TASK_SOURCE"]).and_then(|rules| {
+            rules
+                .contains("10.236.1.10/32")
+                .then_some(())
+                .ok_or_else(|| format!("no source guard for the task: {rules}"))
+        }),
+    ];
+
+    let _ = setup.teardown_task(TASK).await;
+    let _ = sh("ip", &["link", "del", &br]);
+    result.unwrap();
+    let failed: Vec<_> = checks.into_iter().filter_map(Result::err).collect();
+    assert!(failed.is_empty(), "rules not restored: {failed:?}");
+}
