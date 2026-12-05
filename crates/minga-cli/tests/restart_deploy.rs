@@ -35,6 +35,12 @@ fn empty_restart_is_unset() {
 }
 
 #[test]
+fn empty_condition_is_unset() {
+    let rp = deploy_restart("    deploy:\n      restart_policy:\n        condition: \"\"\n");
+    assert_eq!(rp.condition, RestartCondition::Any);
+}
+
+#[test]
 fn restart_policy_block_decides_over_restart() {
     let rp = deploy_restart(
         "    restart: \"no\"\n    deploy:\n      restart_policy:\n        delay: 5s\n",

@@ -424,8 +424,8 @@ fn compose_update_config_to_policy(
 /// Translates Compose restart policy into Minga's `RestartPolicy`.
 ///
 /// Compose `deploy.restart_policy` takes precedence over the legacy
-/// `restart` string field. With neither, or without a `condition`, the
-/// condition is `any`, as in Swarm and the Docker API path. An unknown
+/// `restart` string field. With neither, or without a `condition` (or an
+/// empty one), the condition is `any`, as in Swarm and the Docker API path. An unknown
 /// value is refused so the file never deploys with a different meaning,
 /// and `restart` is checked even when `deploy.restart_policy` decides.
 /// An attempt limit of 0 means unlimited, as in the Docker API.
@@ -461,7 +461,8 @@ fn translate_restart_policy(
 
     if let Some(rp) = deploy_rp {
         policy.condition = match rp.condition.as_deref() {
-            None | Some("any") | Some("always") => RestartCondition::Any,
+            // Empty (e.g. `${RESTART_CONDITION:-}`) counts as unset, as in Docker Compose.
+            None | Some("") | Some("any") | Some("always") => RestartCondition::Any,
             Some("on-failure") => RestartCondition::OnFailure,
             Some("none") => RestartCondition::None,
             Some(other) => {
