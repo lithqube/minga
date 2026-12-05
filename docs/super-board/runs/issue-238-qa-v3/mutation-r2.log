@@ -1,0 +1,19 @@
+test supervisor::assignment_tests::a_task_given_up_as_unknown_stays_failed_when_its_stop_fails ... FAILED
+thread 'supervisor::assignment_tests::a_task_given_up_as_unknown_stays_failed_when_its_stop_fails' (1535358) panicked at crates/minga-node/src/supervisor.rs:2868:9:
+assertion `left == right` failed
+  left: Running
+ right: Failed
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 209 filtered out; finished in 0.01s
+test containerd::runtime::tests::an_unknown_task_is_not_listed_as_stopped ... ok
+test containerd::runtime::tests::an_unknown_task_state_is_neither_running_nor_an_exit ... ok
+test supervisor::assignment_tests::dns_unknown_source_resolves_nothing ... ok
+test containerd::oci::override_tests::task_user_prefers_the_task_and_refuses_an_unknown_name ... ok
+test supervisor::assignment_tests::startup_adopts_a_desired_container_that_reads_unknown ... ok
+test supervisor::assignment_tests::a_container_unknown_at_startup_then_running_is_never_stopped ... ok
+test supervisor::assignment_tests::reconcile_does_not_start_a_routed_task_while_the_inventory_is_unknown ... ok
+test supervisor::assignment_tests::an_unknown_state_for_one_pass_does_not_stop_the_task ... ok
+test supervisor::assignment_tests::five_unknown_passes_report_the_task_failed_not_exited_zero ... ok
+test supervisor::assignment_tests::a_task_given_up_as_unknown_stays_failed_when_its_stop_fails ... ok
+test supervisor::assignment_tests::five_unknown_passes_restart_an_on_failure_task ... ok
+test supervisor::assignment_tests::unknown_passes_only_count_when_consecutive ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 198 filtered out; finished in 0.01s
