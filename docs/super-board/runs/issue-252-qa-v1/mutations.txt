@@ -1,0 +1,18 @@
+Each guarded line was broken on purpose, tested, then restored. Every mutant failed at least one test.
+
+old fence (`expected != m.generation && m.generation != 0 && expected != 0`)
+  FAILED memory::tests::a_generation_zero_marker_refuses_a_delete_for_another_generation
+  FAILED memory::tests::a_paused_delete_of_a_generation_zero_tenant_is_refused_after_a_recreate
+  FAILED nats_integration a_paused_delete_of_a_pre_upgrade_tenant_cannot_remove_its_successor
+  FAILED handlers::tests::a_delete_that_read_a_pre_upgrade_record_leaves_the_successor_alone
+marker side wildcard only (`&& m.generation != 0`)
+  FAILED memory::tests::a_generation_zero_marker_refuses_a_delete_for_another_generation
+record side wildcard only (`&& expected != 0`)
+  FAILED memory::tests::a_paused_delete_of_a_generation_zero_tenant_is_refused_after_a_recreate
+  FAILED handlers::tests::a_delete_that_read_a_pre_upgrade_record_leaves_the_successor_alone
+startup claim removed
+  FAILED bus::tests::manager_startup_records_each_tenants_generation_on_a_bus_without_markers
+  FAILED bus::tests::manager_startup_claims_a_tenant_before_nats_provisioning_marks_it
+startup claim moved after provisioning
+  FAILED bus::tests::manager_startup_claims_a_tenant_before_nats_provisioning_marks_it
+  (no earlier test caught this one)

@@ -540,7 +540,6 @@ upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
 | #247 | Bridge firewall rules are lost after a firewall reload |
 | #248 | Archives and image are not signed; no provenance or SBOM |
 | #249 | Releases are not gated on CI and `main` is not protected |
-| #252 | Tenants that existed before the upgrade have no generation fencing |
 | #255 | Import drops `default` tenant quotas and NATS revocations |
 | #268 | The 1.3.0 release gates have not been run on rc.3 |
 | #269 | A failed task start is retried every 2 s with no backoff |
@@ -568,7 +567,18 @@ Limits that are documented rather than open issues:
   itself is not checked against the generation; and a create that failed with
   an unknown outcome leaves its claim, which a delete may take over after two
   minutes. A manager's cached tenant setup is dropped when a status write finds
-  the bucket missing, not when any other resource is.
+  the bucket missing, not when any other resource is. While a tenant has a
+  record, its delete is refused with 409 if the marker names another
+  generation, 0 included (#252). A starting manager writes a missing marker
+  from the record, but a running manager that provisions a tenant on a bus that
+  lost its data writes generation 0, and that tenant's delete is then refused.
+  To clear it, remove the key `incarnation.<tenant>` from the `MINGA_STATUS` KV
+  bucket and restart a manager. A running manager that has not set the tenant up
+  again can write generation 0 once more before that restart; if the delete
+  still answers 409 with `is not the one on the bus (0)`, repeat both steps. A
+  409 without that text is another refusal, which these steps do not clear. Do
+  not stop the other managers: a restarted manager waits for a leader with
+  quorum before it starts.
 - **A delete can leave names taken.** Object names are unique per tenant, but a
   legacy bare ID, or a `default` name containing a dot, can equal another
   tenant's qualified ID. The later creation is refused with 409.
