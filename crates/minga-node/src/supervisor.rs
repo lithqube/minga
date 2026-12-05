@@ -355,6 +355,9 @@ pub struct Supervisor {
     unadoptable: Mutex<HashMap<String, TaskId>>,
     /// Consecutive passes each running task's state read UNKNOWN.
     unknown_passes: Mutex<HashMap<TaskId, u32>>,
+    /// Tasks failed for reading UNKNOWN too long. Their UNKNOWN container is
+    /// not adopted again until a start for the task succeeds.
+    gave_up_unknown: Mutex<HashSet<TaskId>>,
     #[cfg(target_os = "linux")]
     networking: Option<SupervisorNetworking>,
 }
@@ -445,6 +448,7 @@ impl Supervisor {
             health: Arc::new(Mutex::new(HashMap::new())),
             unadoptable: Mutex::new(HashMap::new()),
             unknown_passes: Mutex::new(HashMap::new()),
+            gave_up_unknown: Mutex::new(HashSet::new()),
             #[cfg(target_os = "linux")]
             networking: None,
         }
@@ -743,6 +747,9 @@ impl Supervisor {
         drop(running);
 
         for (task_id, container_id, unknown) in terminated {
+            if unknown {
+                self.gave_up_unknown.lock().await.insert(task_id.clone());
+            }
             // Remove the terminated container from tracking and clean it up.
             self.running.lock().await.remove(&task_id);
             let last_cursor = self.log_offsets.lock().await.remove(&task_id).unwrap_or(0);
@@ -916,6 +923,7 @@ impl Supervisor {
                     .await
                 {
                     Ok(new_container_id) => {
+                        self.gave_up_unknown.lock().await.remove(&task_id);
                         minga_telemetry::METRICS.task_restarts_total.inc();
                         tracing::info!(
                             task = %task_id,
@@ -1462,6 +1470,8 @@ impl Supervisor {
                 .collect()
         };
         let mut actions = 0;
+        let mut gave_up_unknown = self.gave_up_unknown.lock().await;
+        gave_up_unknown.retain(|task_id| current.contains_key(task_id));
         let mut running = self.running.lock().await;
         let mut agents = self.running_agents.lock().await;
         if running.is_empty() && agents.is_empty() {
@@ -1469,9 +1479,12 @@ impl Supervisor {
                 let replace = current
                     .get(&container.task_id)
                     .is_some_and(|assignment| self.must_replace(&assignment.spec));
+                let given_up = container.status == ContainerStatus::Unknown
+                    && gave_up_unknown.contains(&container.task_id);
                 if desired.contains(&container.task_id)
                     && !container.status.is_terminated()
                     && !replace
+                    && !given_up
                 {
                     running.insert(container.task_id, container.id);
                 } else if self.runtime.stop(&container.id).await.is_ok() {
@@ -1557,6 +1570,7 @@ impl Supervisor {
                     {
                         Ok(container_id) => {
                             start_backoff.remove(task_id);
+                            gave_up_unknown.remove(task_id);
                             minga_telemetry::METRICS.task_starts_total.inc();
                             running.insert(task_id.clone(), container_id.clone());
                             actions += 1;
@@ -2833,6 +2847,26 @@ mod assignment_tests {
         assert_eq!(containers.len(), 1);
         assert_ne!(containers[0].id, container);
         assert_eq!(containers[0].status, ContainerStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn a_task_given_up_as_unknown_stays_failed_when_its_stop_fails() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("task-1");
+        desired.spec.restart_policy.condition = RestartCondition::None;
+        write_assignment(&bus, &desired).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = runtime.list().await[0].id.clone();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+        *runtime.fail_stops.lock().unwrap() = true;
+
+        for _ in 0..UNKNOWN_PASSES_BEFORE_FAILED + 1 {
+            supervisor.reconcile_once().await.unwrap();
+        }
+
+        let status = actual_status(&bus, 7, "task-1").await;
+        assert_eq!(status.state, TaskActualState::Failed);
+        assert_eq!(status.last_error.as_deref(), Some(failure::STATE_UNKNOWN));
     }
 
     #[tokio::test]
