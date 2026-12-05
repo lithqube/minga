@@ -828,6 +828,26 @@ mod tests {
     }
 
     #[test]
+    fn two_replicas_already_stacked_on_one_host_port_node_spread_in_one_pass() {
+        let mut service = svc("web", 2);
+        service.ports[0].published = Some(8080);
+        service.ports[0].mode = minga_state::types::PortMode::Host;
+        let nodes = [node(1), node(2)];
+        // The state the old rewrite left behind: both slots stored on node 2.
+        let mut tasks = running(&service, &nodes);
+        tasks.iter_mut().for_each(|t| t.node_id = 2);
+
+        pass(&service, &mut tasks, &nodes);
+
+        assert_eq!(slot_nodes(&tasks), [1, 2]);
+        assert_eq!(
+            pass(&service, &mut tasks, &nodes),
+            0,
+            "second pass moves nothing"
+        );
+    }
+
+    #[test]
     fn a_kept_replica_leaves_no_room_for_a_second_on_a_full_node() {
         let mut service = svc("web", 2);
         service.resources.cpus = 3.0;
