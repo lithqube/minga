@@ -443,9 +443,11 @@ fn translate_restart_policy(
             None | Some("any") | Some("always") => RestartCondition::Any,
             Some("on-failure") => RestartCondition::OnFailure,
             Some("none") => RestartCondition::None,
-            Some(other) => return Err(format!(
+            Some(other) => {
+                return Err(format!(
                 "unknown deploy.restart_policy.condition {other:?} (use none, on-failure or any)"
-            )),
+            ))
+            }
         };
         if let Some(delay) = &rp.delay {
             policy.delay_secs = parse_duration_secs(delay).unwrap_or(1);
