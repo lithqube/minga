@@ -2913,6 +2913,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_volume_source_that_is_a_path_is_refused_for_every_tenant() {
+        let (router, store, _dir) = admin_router().await;
+        store.upsert_node(node_record(1, "default")).await.unwrap();
+        add_tenant(&store, "acme", 2).await;
+        let create = |tenant: &str, source: &str| {
+            let spec = serde_json::json!({
+                "Name": "web",
+                "TaskTemplate": {"ContainerSpec": {
+                    "Image": "nginx:latest",
+                    "Mounts": [{"Type": "volume", "Source": source, "Target": "/s"}],
+                }},
+            });
+            identity_request(
+                "POST",
+                "/v1.41/services/create",
+                &spec.to_string(),
+                "dev",
+                ApiRole::Deployer,
+                tenant,
+            )
+        };
+        for tenant in ["default", "acme"] {
+            for source in ["/etc", "../x", "a/b", "a/", "..", ".", ""] {
+                let (status, body) = send_request(router.clone(), create(tenant, source)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{source:?}: {body}");
+                let message = body["message"].as_str().unwrap();
+                let named = format!("volume mount source `{source}` is refused");
+                assert!(message.contains(&named), "{message}");
+            }
+        }
+        assert!(store.list_services().await.unwrap().is_empty());
+        // Dots inside one path part are a name, not a path.
+        let (status, body) = send_request(router, create("acme", "shop_a..b")).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    #[tokio::test]
     async fn a_tenant_has_no_bind_mounts_without_a_bind_root() {
         let (router, store, _dir) = admin_router().await;
         add_tenant(&store, "acme", 2).await;

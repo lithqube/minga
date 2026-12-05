@@ -2106,7 +2106,7 @@ pub async fn list_services(
     Ok(Json(result))
 }
 
-/// Every API write that carries a service passes the bind rule (ADR 0008 §8).
+/// Every API write that carries a service passes the mount rules (ADR 0008 §8).
 fn check_tenant_binds(
     app: &AppState,
     tenant_id: &str,

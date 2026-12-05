@@ -595,14 +595,18 @@ impl Service {
         Ok(())
     }
 
-    /// The manager's half of the bind rule (ADR 0008 §8): a tenant other than
+    /// The manager's half of the mount rules (ADR 0008 §8). Every volume
+    /// source passes [`ServiceMount::check_volume_name`]. A tenant other than
     /// `default` may only write `<root>/<tenant>/<name>` as a bind source, and
     /// nothing without a `root`. This judges the path text; only the node sees
     /// the files, so it resolves symlinks.
     ///
     /// `tenant_id` is the tenant writing the spec, which an imported rollback
     /// revision need not name.
-    pub fn check_bind_sources(&self, tenant_id: &str, root: Option<&Path>) -> Result<(), String> {
+    pub fn check_mount_sources(&self, tenant_id: &str, root: Option<&Path>) -> Result<(), String> {
+        self.mounts
+            .iter()
+            .try_for_each(ServiceMount::check_volume_name)?;
         if tenant_id == DEFAULT_TENANT_ID {
             return Ok(());
         }
@@ -670,6 +674,23 @@ pub struct ServiceMount {
     pub target: String,
     #[serde(default)]
     pub read_only: bool,
+}
+
+impl ServiceMount {
+    /// A node joins a volume source onto its volume dir, so it must be one
+    /// path part: anything else can name a path outside that dir, or the dir
+    /// itself. A bind mount passes.
+    pub fn check_volume_name(&self) -> Result<(), String> {
+        if self.kind != MountKind::Volume
+            || Path::new(&self.source).file_name() == Some(self.source.as_ref())
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "volume mount source `{}` is refused: a volume name is not a path",
+            self.source
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

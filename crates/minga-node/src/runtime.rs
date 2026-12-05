@@ -115,12 +115,13 @@ impl BindPolicy {
         resolved.into_os_string().into_string().ok()
     }
 
-    /// Whether every bind mount of `spec` passes [`Self::resolve`].
+    /// Whether every bind mount of `spec` passes [`Self::resolve`] and every
+    /// volume mount names a volume.
     pub fn check(&self, spec: &TaskSpec) -> Result<(), RuntimeError> {
-        spec.mounts
-            .iter()
-            .filter(|mount| mount.kind == MountKind::Bind)
-            .try_for_each(|mount| self.resolve(&mount.source).map(drop))
+        spec.mounts.iter().try_for_each(|mount| match mount.kind {
+            MountKind::Volume => mount.check_volume_name().map_err(RuntimeError::Start),
+            MountKind::Bind => self.resolve(&mount.source).map(drop),
+        })
     }
 }
 
@@ -204,7 +205,7 @@ pub trait Runtime: Send + Sync {
         Ok(self.list().await)
     }
 
-    /// Whether this node may mount `spec`'s bind sources, without side
+    /// Whether this node may make `spec`'s mounts, without side
     /// effects. The supervisor does not adopt a container that fails it.
     fn check_mounts(&self, _spec: &TaskSpec) -> Result<(), RuntimeError> {
         Ok(())
