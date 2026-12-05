@@ -16,6 +16,9 @@ pub(crate) const CLEAR_AFTER_SECS: u64 = 60;
 /// healthcheck; the exit that follows would otherwise read as a plain SIGKILL.
 pub(crate) const HEALTHCHECK_KILL: &str = "healthcheck failed; container killed";
 
+/// Reason recorded when containerd keeps reporting a task's state as UNKNOWN.
+pub(crate) const STATE_UNKNOWN: &str = "containerd state unknown";
+
 /// Why a task ended or failed to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {

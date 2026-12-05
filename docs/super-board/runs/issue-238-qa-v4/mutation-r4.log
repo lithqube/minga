@@ -1,0 +1,7 @@
+# red check: adoption condition put back to `== ContainerStatus::Running` (supervisor.rs first-pass block), then restored
+test supervisor::assignment_tests::first_pass_adopts_a_desired_container_that_reads_unknown ... FAILED
+thread 'supervisor::assignment_tests::first_pass_adopts_a_desired_container_that_reads_unknown' (1867382) panicked at crates/minga-node/src/supervisor.rs:2369:9:
+assertion `left == right` failed
+  left: "mock-0002"
+ right: "mock-0001"
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.02s
