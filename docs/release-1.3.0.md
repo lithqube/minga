@@ -573,7 +573,10 @@ Limits that are documented rather than open issues:
   from the record, but a running manager that provisions a tenant on a bus that
   lost its data writes generation 0, and that tenant's delete is then refused.
   To clear it, remove the key `incarnation.<tenant>` from the `MINGA_STATUS` KV
-  bucket and restart a manager.
+  bucket and restart a manager. A running manager that has not set the tenant up
+  again can write generation 0 once more before that restart; if the delete
+  still answers 409, repeat both steps. Do not stop the other managers to avoid
+  this: a restarted manager waits for a leader with quorum before it starts.
 - **A delete can leave names taken.** Object names are unique per tenant, but a
   legacy bare ID, or a `default` name containing a dot, can equal another
   tenant's qualified ID. The later creation is refused with 409.
