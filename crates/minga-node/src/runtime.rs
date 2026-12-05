@@ -130,6 +130,8 @@ pub enum ContainerStatus {
     Running,
     Stopped,
     Failed,
+    /// The runtime could not tell (containerd UNKNOWN): neither running nor exited.
+    Unknown,
 }
 
 impl ContainerStatus {
@@ -325,6 +327,13 @@ impl MockRuntime {
             .insert(container_id.to_string(), exit_code);
     }
 
+    /// Set a container's status (for testing ambiguous runtime states).
+    pub fn set_status(&self, container_id: &str, status: ContainerStatus) {
+        if let Some(c) = self.containers.lock().unwrap().get_mut(container_id) {
+            c.status = status;
+        }
+    }
+
     /// The exit code recorded for a failed container (default 1).
     fn failure_exit_code(&self, container_id: &str) -> i32 {
         self.exit_codes
@@ -430,7 +439,7 @@ impl Runtime for MockRuntime {
         let status = self.status(container_id).await?;
         // A failed container exited non-zero; a stopped one exited zero.
         let exit_code = match status {
-            ContainerStatus::Running => None,
+            ContainerStatus::Running | ContainerStatus::Unknown => None,
             ContainerStatus::Failed => Some(self.failure_exit_code(container_id)),
             ContainerStatus::Stopped => Some(0),
         };
