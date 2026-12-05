@@ -2355,6 +2355,21 @@ mod assignment_tests {
         assert_eq!(runtime.list().await[0].status, ContainerStatus::Running);
     }
     #[tokio::test]
+    async fn first_pass_adopts_a_desired_container_that_reads_unknown() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let container = runtime
+            .start(&"kept".to_string(), &TaskSpec::default())
+            .await
+            .unwrap();
+        runtime.set_status(&container, ContainerStatus::Unknown);
+        write_assignment(&bus, &assignment("kept")).await;
+
+        supervisor.reconcile_once().await.unwrap();
+
+        assert_eq!(runtime.list().await[0].id, container);
+        assert_eq!(runtime.container_count(), 1);
+    }
+    #[tokio::test]
     async fn startup_restarts_routed_egress_containers_instead_of_adopting() {
         let (supervisor, runtime, bus) = setup(7).await;
         runtime
