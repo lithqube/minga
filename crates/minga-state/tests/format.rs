@@ -2625,7 +2625,7 @@ async fn import_with_byte_quota(
         .update_tenant("default", tenant.name, quotas)
         .await
         .unwrap();
-    let result = store.import(snapshot, true).await;
+    let result = store.import(snapshot, true).await.map(drop);
     let left = store
         .get_tenant("default")
         .await

@@ -1451,27 +1451,28 @@ impl StateStore {
         Ok(())
     }
 
-    /// Writes a snapshot through Raft, tenants before their resources.
-    /// Nothing is written when [`Self::check_import`] refuses the snapshot; a
-    /// write refused after that returns [`StateError::PartialImport`] naming
-    /// what was already written. Existing network, volume, secret and config
-    /// records are upserted; existing services make this fail with
-    /// [`StateError::Conflict`] unless `overwrite` is set.
-    pub async fn import(&self, snapshot: StateSnapshot, overwrite: bool) -> Result<(), StateError> {
+    /// Writes a snapshot through Raft, tenants before their resources, and
+    /// returns what it wrote. Nothing is written when [`Self::check_import`]
+    /// refuses the snapshot; a write refused after that returns
+    /// [`StateError::PartialImport`] naming what was already written. Existing
+    /// network, volume, secret and config records are upserted; existing
+    /// services make this fail with [`StateError::Conflict`] unless `overwrite`
+    /// is set.
+    pub async fn import(
+        &self,
+        snapshot: StateSnapshot,
+        overwrite: bool,
+    ) -> Result<Vec<String>, StateError> {
         self.check_import(&snapshot, overwrite).await?;
         let mut written = Vec::new();
-        self.import_writes(snapshot, &mut written)
-            .await
-            .map_err(|error| {
-                if written.is_empty() {
-                    error
-                } else {
-                    StateError::PartialImport {
-                        written,
-                        error: Box::new(error),
-                    }
-                }
-            })
+        match self.import_writes(snapshot, &mut written).await {
+            Ok(()) => Ok(written),
+            Err(error) if written.is_empty() => Err(error),
+            Err(error) => Err(StateError::PartialImport {
+                written,
+                error: Box::new(error),
+            }),
+        }
     }
 
     /// The writes of [`Self::import`], recording each object in `written`.
@@ -1482,10 +1483,10 @@ impl StateStore {
     ) -> Result<(), StateError> {
         let legacy = snapshot.format_version < crate::codec::FORMAT_VERSION;
         let mut tenants = snapshot.tenants;
-        let mut file_default = None;
-        if let Some(at) = tenants.iter().position(|t| t.id == DEFAULT_TENANT_ID) {
-            file_default = Some(tenants.remove(at));
-        }
+        let file_default = tenants
+            .iter()
+            .position(|t| t.id == DEFAULT_TENANT_ID)
+            .map(|at| tenants.remove(at));
         // Other existing tenants keep their quotas and name: a snapshot only
         // adds missing ones.
         for tenant in tenants {
@@ -1497,15 +1498,21 @@ impl StateStore {
             }
         }
         // Every start seeds `default`, so the file's record goes over the seed
-        // (#255). A pre-v8 file has none and leaves it alone. Revocations are
-        // only added: a restore never lets a revoked NATS identity back in.
+        // (#255); a pre-v8 file has none and leaves it alone. Revocations go
+        // first and are only added: a restore never lets a revoked NATS
+        // identity back in. Its name and quotas go last (below), so the
+        // resources the file holds are checked against the quota the target
+        // has, which an operator can raise to finish a stopped import.
+        let mut default_record = None;
         if let Some(default) = file_default {
-            self.update_tenant(DEFAULT_TENANT_ID, default.name, default.quotas)
-                .await?;
-            written.push(format!("tenant {DEFAULT_TENANT_ID}"));
             for key in default.nats_revoked_user_public_keys {
                 self.record_nats_user_revocation(key).await?;
+                let note = format!("revoked NATS keys of tenant {DEFAULT_TENANT_ID}");
+                if !written.contains(&note) {
+                    written.push(note);
+                }
             }
+            default_record = Some((default.name, default.quotas));
         }
         for n in snapshot.networks {
             let id = n.id.clone();
@@ -1549,6 +1556,12 @@ impl StateStore {
                 self.upsert_service(s).await?;
             }
             written.push(format!("service {id}"));
+        }
+        // After the resources: a backup taken with a quota below the usage
+        // (nothing stops that) restores as it was and then limits new writes.
+        if let Some((name, quotas)) = default_record {
+            self.update_tenant(DEFAULT_TENANT_ID, name, quotas).await?;
+            written.push(format!("tenant {DEFAULT_TENANT_ID}"));
         }
         Ok(())
     }

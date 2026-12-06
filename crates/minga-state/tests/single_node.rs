@@ -1095,31 +1095,55 @@ async fn an_import_restores_the_default_tenants_quotas_and_revocations() {
     target.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn an_import_that_stops_partway_names_what_it_wrote() {
-    let (store, _dir) = test_store("import-partway").await;
-    let mut snapshot = store.export().await.unwrap();
-    // Passes every pre-check, then the service write hits the file's own quota.
-    snapshot.tenants[0].quotas.services = Some(0);
-    snapshot.networks = vec![Network {
-        id: "net-a".into(),
+fn sample_network(id: &str) -> Network {
+    Network {
+        id: id.into(),
         tenant_id: "default".into(),
-        name: "net-a".into(),
+        name: id.into(),
         driver: "overlay".into(),
         attachable: true,
         subnet: None,
         wg_port: None,
         labels: Default::default(),
-    }];
-    let mut service = sample_service("web");
+    }
+}
+
+fn portless_service(id: &str) -> Service {
+    let mut service = sample_service(id);
     service.ports.clear();
-    snapshot.services = vec![service];
+    service
+}
+
+async fn set_default_services_quota(store: &StateStore, services: Option<u64>) {
+    let default = store.get_tenant("default").await.unwrap().unwrap();
+    let quotas = TenantQuotas {
+        services,
+        ..default.quotas
+    };
+    store
+        .update_tenant("default", default.name, quotas)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_import_that_stops_partway_names_what_it_wrote() {
+    let (store, _dir) = test_store("import-partway").await;
+    let mut snapshot = store.export().await.unwrap();
+    snapshot.tenants[0].nats_revoked_user_public_keys = vec!["UREVOKED".into()];
+    snapshot.networks = vec![sample_network("net-a")];
+    snapshot.services = vec![portless_service("web")];
+    // Passes every pre-check, then the service write hits the cluster's quota.
+    set_default_services_quota(&store, Some(0)).await;
     let error = store.import(snapshot, false).await.unwrap_err();
     let StateError::PartialImport { written, error } = &error else {
         panic!("expected a partial import, got {error:?}");
     };
     assert!(matches!(**error, StateError::QuotaExceeded(_)), "{error:?}");
-    assert_eq!(written, &["tenant default", "network net-a"]);
+    assert_eq!(
+        written,
+        &["revoked NATS keys of tenant default", "network net-a"]
+    );
     let message = StateError::PartialImport {
         written: written.clone(),
         error: Box::new(StateError::QuotaExceeded("x".into())),
@@ -1127,6 +1151,8 @@ async fn an_import_that_stops_partway_names_what_it_wrote() {
     .to_string();
     assert!(message.contains("network net-a"), "{message}");
     assert!(message.contains("overwrite"), "{message}");
+    // Removing what was written does not undo a replaced `default`.
+    assert!(message.contains("backup"), "{message}");
     store.shutdown().await.unwrap();
 }
 
@@ -1134,36 +1160,54 @@ async fn an_import_that_stops_partway_names_what_it_wrote() {
 async fn importing_the_same_file_again_with_overwrite_finishes_a_partial_import() {
     let (store, _dir) = test_store("import-partway-finish").await;
     let mut snapshot = store.export().await.unwrap();
-    snapshot.tenants[0].quotas.services = Some(0);
+    // A backup of a cluster whose quota was lowered below its usage.
+    snapshot.tenants[0].quotas.services = Some(1);
     snapshot.tenants[0].nats_revoked_user_public_keys = vec!["UREVOKED".into()];
-    snapshot.networks = vec![Network {
-        id: "net-a".into(),
-        tenant_id: "default".into(),
-        name: "net-a".into(),
-        driver: "overlay".into(),
-        attachable: true,
-        subnet: None,
-        wg_port: None,
-        labels: Default::default(),
-    }];
-    let mut service = sample_service("web");
-    service.ports.clear();
-    snapshot.services = vec![service];
+    snapshot.networks = vec![sample_network("net-a")];
+    snapshot.services = vec![portless_service("web"), portless_service("api")];
+    set_default_services_quota(&store, Some(1)).await;
     let error = store.import(snapshot.clone(), false).await.unwrap_err();
     assert!(
         matches!(error, StateError::PartialImport { .. }),
         "{error:?}"
     );
 
-    // The operator fixes the cause and imports the same file with overwrite,
-    // as the error tells them to; the writes already made are upserts.
-    snapshot.tenants[0].quotas.services = None;
+    // The operator raises the cluster's quota, as the error says to, and
+    // imports the unchanged file with overwrite. The file's own quota must not
+    // stop it again.
+    set_default_services_quota(&store, None).await;
     store.import(snapshot, true).await.unwrap();
     assert!(store.get_network("net-a").await.unwrap().is_some());
     assert!(store.get_service("web").await.unwrap().is_some());
+    assert!(store.get_service("api").await.unwrap().is_some());
     let default = store.get_tenant("default").await.unwrap().unwrap();
     assert_eq!(default.nats_revoked_user_public_keys, ["UREVOKED"]);
+    assert_eq!(default.quotas.services, Some(1));
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_with_more_services_than_the_default_quota_restores() {
+    let (source, _source_dir) = test_store("import-over-quota-source").await;
+    source
+        .upsert_service(portless_service("web"))
+        .await
+        .unwrap();
+    source
+        .upsert_service(portless_service("api"))
+        .await
+        .unwrap();
+    // Nothing stops a quota from being lowered below what a tenant uses.
+    set_default_services_quota(&source, Some(1)).await;
+    let snapshot = source.export().await.unwrap();
+    source.shutdown().await.unwrap();
+
+    let (target, _target_dir) = test_store("import-over-quota-target").await;
+    target.import(snapshot, false).await.unwrap();
+    assert!(target.get_service("api").await.unwrap().is_some());
+    let default = target.get_tenant("default").await.unwrap().unwrap();
+    assert_eq!(default.quotas.services, Some(1));
+    target.shutdown().await.unwrap();
 }
 
 #[tokio::test]

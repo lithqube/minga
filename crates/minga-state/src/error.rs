@@ -68,9 +68,13 @@ pub enum StateError {
     BadSnapshot(String),
     /// An import that stopped after its first write. Every import write is an
     /// upsert, so importing the same file again with overwrite finishes it.
+    /// `written` cannot tell an object the import created from one it
+    /// replaced, so removing them undoes the import only if it replaced none.
     #[error(
         "{error}; the import stopped partway after writing {}. Fix the cause and import the \
-         same file again with overwrite to finish, or remove the ones it created to undo it",
+         same file again with overwrite to finish. To undo it instead, remove the ones it \
+         created, but only if it replaced nothing: a replaced object, and `default`, come \
+         back only from a backup taken before the import",
         written.join(", ")
     )]
     PartialImport {
