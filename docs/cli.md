@@ -100,7 +100,7 @@ the first start on a build that has to purge an older Raft log
 | `--wg-listen <PORT>` | `51820` | UDP listen port for this node's WireGuard interface. |
 | `--wg-endpoint <HOST:PORT>` | none | Advertises a reachable endpoint; omit for a node behind NAT. |
 | `--wg-mtu <BYTES>` | `1420` | Interface MTU when this node has WireGuard peers. Single-host nodes keep their existing MTU. |
-| `--metrics-bind <ADDR>`, `MINGA_METRICS_BIND` | not served | `/metrics`, `/healthz` and `/readyz`. |
+| `--metrics-bind <ADDR>`, `MINGA_METRICS_BIND` | not served | `/metrics`, `/healthz` and `/readyz`. `/readyz` returns 503 without a Raft quorum ack in the last 2 s, the same check as the API's `/readyz`. `/healthz` returns 503 once the supervisor has not finished a pass for 60 s, counted from process start; point a restart probe at it only if containerd always starts within that. |
 | `--secret-store <DIR>` | `/var/lib/minga/secrets` | Secret values on this node. They never go through Raft or the bus. |
 | `--interval <SECS>` | `2` | Reconcile interval. |
 | `--sandbox-runtime <mock\|wasmtime>`, `--module-dir <DIR>` | none, `/var/lib/minga/modules` | `wasmtime` enables `x-minga-agent` tasks on this node. |

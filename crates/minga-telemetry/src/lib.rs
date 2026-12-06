@@ -5,7 +5,7 @@ pub mod logging;
 pub mod metrics;
 pub mod serve;
 
-pub use health::{HealthState, Healthz, ReadyState, Readyz};
+pub use health::{HealthState, Healthz, ReadyState, Readyz, SupervisorProgress};
 pub use logging::{init_logging, span_with_correlation_id, CorrelationIdLayer};
 pub use metrics::Metrics;
 
@@ -20,6 +20,7 @@ pub fn router(ready: ReadyState) -> axum::Router {
 fn observability_router(ready: ReadyState, include_tenant_metrics: bool) -> axum::Router {
     use axum::{http::StatusCode, routing::get};
 
+    let live = ready.clone();
     let readyz = Readyz::new(ready);
     axum::Router::new()
         .route(
@@ -33,7 +34,18 @@ fn observability_router(ready: ReadyState, include_tenant_metrics: bool) -> axum
                 metrics.unwrap_or_else(|e| format!("# error gathering metrics: {e}"))
             }),
         )
-        .route("/healthz", get(|| async { "OK" }))
+        .route(
+            "/healthz",
+            get(move || {
+                let result = live.live();
+                async move {
+                    match result {
+                        Ok(()) => (StatusCode::OK, "OK".to_string()),
+                        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+                    }
+                }
+            }),
+        )
         .route(
             "/readyz",
             get(move || {
