@@ -686,6 +686,28 @@ fn parse_peers(raw: &[String]) -> Result<BTreeMap<u64, String>, String> {
     Ok(peers)
 }
 
+/// Keeps the metrics port's `/readyz` current. Raft readiness is
+/// [`minga_state::StateStore::raft_ready`], the quorum check the API's `/readyz` uses.
+async fn probe_readiness(
+    state: Option<Arc<minga_state::StateStore>>,
+    bus: Arc<dyn minga_bus::EventBus>,
+    ready: minga_telemetry::ReadyState,
+    tenant_id: String,
+    node_id: u64,
+) {
+    loop {
+        // A worker holds no Raft state, so only the bus decides its readiness.
+        ready.set_raft_ready(state.as_ref().is_none_or(|state| state.raft_ready()));
+        ready.set_bus_connected(bus.is_tenant_node_alive(&tenant_id, node_id).await.is_ok());
+        if let Some(state) = &state {
+            minga_telemetry::METRICS
+                .raft_leader
+                .set(if state.is_leader().await { 1.0 } else { 0.0 });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Opens the cluster state store, with mTLS when the three raft-tls
 /// flags are present. Partial TLS flags are a hard error.
 #[allow(clippy::too_many_arguments)]
@@ -2241,41 +2263,15 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
         None
     };
 
-    let ready = minga_telemetry::ReadyState::new();
-    if let Some(state) = state.clone() {
-        let (bus, ready, node_id, tenant_id) = (
-            bus.clone(),
-            ready.clone(),
-            args.node_id,
-            args.tenant_id.clone(),
-        );
-        tokio::spawn(async move {
-            loop {
-                ready.set_raft_ready(state.current_leader().await.is_some());
-                ready
-                    .set_bus_connected(bus.is_tenant_node_alive(&tenant_id, node_id).await.is_ok());
-                minga_telemetry::METRICS
-                    .raft_leader
-                    .set(if state.is_leader().await { 1.0 } else { 0.0 });
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        });
-    } else {
-        let (bus, ready, node_id, tenant_id) = (
-            bus.clone(),
-            ready.clone(),
-            args.node_id,
-            args.tenant_id.clone(),
-        );
-        tokio::spawn(async move {
-            ready.set_raft_ready(true);
-            loop {
-                ready
-                    .set_bus_connected(bus.is_tenant_node_alive(&tenant_id, node_id).await.is_ok());
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        });
-    }
+    let supervisor_progress = minga_telemetry::SupervisorProgress::new();
+    let ready = minga_telemetry::ReadyState::new().with_supervisor(supervisor_progress.clone());
+    tokio::spawn(probe_readiness(
+        state.clone(),
+        bus.clone(),
+        ready.clone(),
+        args.tenant_id.clone(),
+        args.node_id,
+    ));
     if let Some(bind) = &args.metrics_bind {
         match minga_telemetry::serve(bind, ready).await {
             Ok(addr) => tracing::info!(%addr, "metrics and health endpoints listening"),
@@ -2496,7 +2492,8 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
             args.node_id,
             &args.tenant_id,
         ),
-    };
+    }
+    .with_progress(supervisor_progress);
     #[cfg(target_os = "linux")]
     let supervisor = match networking {
         Some(setup) => {
@@ -4144,5 +4141,110 @@ mod tests {
         })
         .await;
         assert_eq!(result, std::process::ExitCode::SUCCESS);
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::probe_readiness;
+    use minga_state::StateStore;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn readyz(addr: &str) -> u16 {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+            return 0;
+        };
+        let request = format!("GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let mut response = String::new();
+        if stream.write_all(request.as_bytes()).await.is_err()
+            || stream.read_to_string(&mut response).await.is_err()
+        {
+            return 0;
+        }
+        response
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Polls both `/readyz` endpoints until each answers `want`; returns how long it took.
+    async fn both_answer(api: &str, metrics: &str, want: u16) -> Duration {
+        let start = Instant::now();
+        loop {
+            let (a, m) = (readyz(api).await, readyz(metrics).await);
+            if a == want && m == want {
+                return start.elapsed();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "api /readyz {a}, metrics /readyz {m}, want {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_readyz_endpoints_drop_a_cut_off_leader() {
+        let listeners: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        drop(listeners);
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let peers = |me: usize| -> BTreeMap<u64, String> {
+            (0..3)
+                .filter(|i| *i != me)
+                .map(|i| (i as u64 + 1, addrs[i].clone()))
+                .collect()
+        };
+        let (s1, s2, s3) = tokio::try_join!(
+            StateStore::open(1, &addrs[0], dirs[0].path(), peers(0)),
+            StateStore::open(2, &addrs[1], dirs[1].path(), peers(1)),
+            StateStore::open(3, &addrs[2], dirs[2].path(), peers(2)),
+        )
+        .unwrap();
+        let mut stores = vec![s1, s2, s3];
+        let leader_id = loop {
+            let mut named = Vec::new();
+            for store in &stores {
+                named.push(store.current_leader().await);
+            }
+            if named[0].is_some() && named.iter().all(|n| *n == named[0]) {
+                break named[0].unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let leader = Arc::new(stores.remove((leader_id - 1) as usize));
+
+        let api = minga_api::server::ApiServer::start(leader.clone(), "127.0.0.1:0")
+            .await
+            .unwrap();
+        let ready = minga_telemetry::ReadyState::new();
+        tokio::spawn(probe_readiness(
+            Some(leader.clone()),
+            minga_bus::MemoryBus::new(),
+            ready.clone(),
+            "default".into(),
+            leader_id,
+        ));
+        let metrics = minga_telemetry::serve("127.0.0.1:0", ready)
+            .await
+            .unwrap()
+            .to_string();
+
+        both_answer(api.addr(), &metrics, 200).await;
+        for follower in stores {
+            follower.shutdown().await.unwrap();
+        }
+        let took = both_answer(api.addr(), &metrics, 503).await;
+        // The quorum ack goes stale after 2 s (election_timeout_max); the probes poll each second.
+        assert!(took < Duration::from_secs(5), "took {took:?}");
     }
 }

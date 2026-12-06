@@ -358,6 +358,8 @@ pub struct Supervisor {
     /// Tasks failed for reading UNKNOWN too long. Their UNKNOWN container is
     /// not adopted again until a start for the task succeeds.
     gave_up_unknown: Mutex<HashSet<TaskId>>,
+    /// Marked after every finished pass; `/healthz` reads it.
+    progress: minga_telemetry::SupervisorProgress,
     #[cfg(target_os = "linux")]
     networking: Option<SupervisorNetworking>,
 }
@@ -449,9 +451,16 @@ impl Supervisor {
             unadoptable: Mutex::new(HashMap::new()),
             unknown_passes: Mutex::new(HashMap::new()),
             gave_up_unknown: Mutex::new(HashSet::new()),
+            progress: minga_telemetry::SupervisorProgress::new(),
             #[cfg(target_os = "linux")]
             networking: None,
         }
+    }
+
+    /// Reports each finished pass to `progress`, which backs `/healthz`.
+    pub fn with_progress(mut self, progress: minga_telemetry::SupervisorProgress) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Attach node networking (DNS service discovery). The runtime applies
@@ -1778,6 +1787,7 @@ impl Supervisor {
                     tracing::error!(node = self.node_id, error = %e, "supervisor pass failed");
                 }
             }
+            self.progress.pass_finished();
             tokio::time::sleep(interval).await;
         }
     }
