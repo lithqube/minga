@@ -1,0 +1,49 @@
+Issue #288 QA v1 · tested head 074fbecc504dc4ebded7dec2f787cbf05541e336 · macOS, 2026-12-06
+Verdict: pass (4/4 AC). No UI, so no screenshots.
+
+== Suite
+cargo fmt --all --check                                                    exit 0
+cargo clippy --all-targets -- -D warnings                                  exit 0
+cargo test -p minga-state -p minga-api -p minga-node -p minga-scheduler -p minga-cli --no-fail-fast
+  exit 0 · 879 passed · 0 failed · 1 ignored · 33 test binaries
+
+== AC ledger (asserting test, all ok in the run above)
+AC1 /etc gets 400 naming it, nothing stored    crates/minga-api/src/server.rs:2916 (tenants default and acme)
+AC2 ../x and a/b get 400                       crates/minga-api/src/server.rs:2916
+AC3 node errors and creates no directory       crates/minga-node/src/containerd/runtime.rs:1959
+AC4 compose named volume                       crates/minga-cli/tests/deploy_e2e.rs:171 (real binary, stored datastack_data)
+                                               crates/minga-node/src/containerd/runtime.rs:1959 (shop_data resolves to <volume_dir>/shop_data)
+Adopted container with a path source stopped   crates/minga-node/src/supervisor.rs:2551
+
+== Red checks: each guard broken, tests rerun, source restored
+-- M1 check_volume_name always passes
+   M1 :: cargo test -p minga-api --lib -- a_volume_source_that_is_a_path :: exit 101
+      server::tests::a_volume_source_that_is_a_path_is_refused_for_every_tenant ... FAILED
+   M1 :: cargo test -p minga-node --lib -- volume_source :: exit 101
+      supervisor::assignment_tests::startup_stops_a_running_container_whose_volume_source_is_a_path ... FAILED
+      containerd::runtime::tests::a_volume_source_that_is_a_path_creates_no_directory ... FAILED
+-- M2 no check in resolve_mounts
+   M2 :: cargo test -p minga-node --lib -- a_volume_source_that_is_a_path_creates_no_directory :: exit 101
+      containerd::runtime::tests::a_volume_source_that_is_a_path_creates_no_directory ... FAILED
+-- M3 volume check only after the default-tenant return
+   M3 :: cargo test -p minga-api --lib -- a_volume_source_that_is_a_path :: exit 101
+      server::tests::a_volume_source_that_is_a_path_is_refused_for_every_tenant ... FAILED
+-- M4 node adoption check ignores volume names
+   M4 :: cargo test -p minga-node --lib -- startup_stops_a_running_container_whose_volume_source_is_a_path :: exit 101
+      supervisor::assignment_tests::startup_stops_a_running_container_whose_volume_source_is_a_path ... FAILED
+-- restored
+   restored :: cargo test -p minga-api --lib -- a_volume_source_that_is_a_path :: exit 0
+      server::tests::a_volume_source_that_is_a_path_is_refused_for_every_tenant ... ok
+   restored :: cargo test -p minga-node --lib -- volume_source :: exit 0
+      containerd::runtime::tests::a_volume_source_that_is_a_path_creates_no_directory ... ok
+      supervisor::assignment_tests::startup_stops_a_running_container_whose_volume_source_is_a_path ... ok
+
+== Throwaway probes (not committed)
+Every string up to 6 chars over {a . / ~ \ space newline NUL é} against a split-on-slash oracle:
+  597871 checked, 299590 accepted, 0 disagreements, every accepted name a direct child of the volume dir.
+Existing legacy-bind tests rerun with the mount switched to a volume sourced /var/lib/minga/secrets:
+  server.rs:3013 update, deploy/scale/stop proposals, approval, rollback refused; removal accepted   ok
+  server.rs:4613 cluster import and forged rollback revision refused, nothing written                ok
+
+== Not run
+No real containerd start: the node checks run against a fake socket and the mock runtime.

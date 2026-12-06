@@ -1673,16 +1673,16 @@ impl Supervisor {
 
     /// Whether a container this process did not start must be stopped instead
     /// of adopted: its egress token died with the previous process, or this
-    /// node refuses its bind mounts.
+    /// node refuses its mounts.
     fn must_replace(&self, spec: &TaskSpec) -> bool {
         spec.uses_egress_proxy() || self.runtime.check_mounts(spec).is_err()
     }
 
-    /// Puts why the node refuses `spec`'s bind mounts, if it does, on the
+    /// Puts why the node refuses `spec`'s mounts, if it does, on the
     /// status of a task whose container is being stopped for it.
     async fn record_refused_mounts(&self, task_id: &TaskId, spec: &TaskSpec) {
         if let Err(error) = self.runtime.check_mounts(spec) {
-            tracing::warn!(task = %task_id, %error, "stopping a container whose bind mount is refused");
+            tracing::warn!(task = %task_id, %error, "stopping a container whose mount is refused");
             let failure = failure::start_error(&error, &[]);
             self.mark_task(task_id, TaskState::Failed, Some(failure))
                 .await;
@@ -2573,6 +2573,25 @@ mod assignment_tests {
         assert!(supervisor.running_tasks().await.is_empty());
         assert!(container_of(&runtime, "refused").await.is_empty());
         assert_refused(&acme_status(&bus, "refused").await);
+    }
+
+    #[tokio::test]
+    async fn startup_stops_a_running_container_whose_volume_source_is_a_path() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        leftover(&runtime, "escaped").await;
+        let mut escaped = assignment("escaped");
+        escaped.spec.mounts = vec![minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Volume,
+            source: "/etc".to_string(),
+            target: "/s".to_string(),
+            read_only: false,
+        }];
+        write_assignment(&bus, &escaped).await;
+
+        // One stopped, none adopted.
+        assert_eq!(supervisor.recover_running_containers().await, 1);
+        assert!(supervisor.running_tasks().await.is_empty());
+        assert!(container_of(&runtime, "escaped").await.is_empty());
     }
 
     #[tokio::test]

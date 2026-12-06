@@ -937,6 +937,7 @@ impl ContainerdRuntime {
         for m in &mut spec.mounts {
             match m.kind {
                 minga_state::types::MountKind::Volume => {
+                    m.check_volume_name().map_err(RuntimeError::Start)?;
                     let root = self.volume_dir.as_ref().ok_or_else(|| {
                         RuntimeError::Start(format!(
                             "task mounts named volume `{}` but no node volume dir is configured",
@@ -1952,6 +1953,48 @@ mod tests {
 
         spec.labels.remove(REQUIRED_EGRESS_LABEL);
         assert!(task_egress_policy(&spec, None).is_err(), "label must match");
+    }
+
+    #[tokio::test]
+    async fn a_volume_source_that_is_a_path_creates_no_directory() {
+        use minga_state::types::{MountKind, ServiceMount};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("c.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let volumes = dir.path().join("volumes");
+        std::fs::create_dir(&volumes).unwrap();
+        let client = ContainerdClient::connect(socket).await.unwrap();
+        let runtime = ContainerdRuntime::with_client(client).with_volume_dir(&volumes);
+        let spec = |source: String| TaskSpec {
+            mounts: vec![ServiceMount {
+                kind: MountKind::Volume,
+                source,
+                target: "/s".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+
+        let absolute = dir.path().join("absolute").display().to_string();
+        for source in [absolute.as_str(), "../climbed", "a/b", "..", ".", ""] {
+            let error = runtime
+                .resolve_mounts(&spec(source.into()))
+                .await
+                .unwrap_err();
+            let named = format!("volume mount source `{source}` is refused");
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+        assert!(!dir.path().join("absolute").exists());
+        assert!(!dir.path().join("climbed").exists());
+        assert_eq!(std::fs::read_dir(&volumes).unwrap().count(), 0);
+
+        let resolved = runtime
+            .resolve_mounts(&spec("shop_data".into()))
+            .await
+            .unwrap();
+        let expected = volumes.join("shop_data");
+        assert_eq!(resolved.mounts[0].source, expected.display().to_string());
+        assert!(expected.is_dir());
     }
 
     #[test]
