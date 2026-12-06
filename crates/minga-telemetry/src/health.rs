@@ -194,4 +194,42 @@ mod tests {
 
         assert!(ReadyState::without_bus().live().is_ok(), "no supervisor");
     }
+
+    async fn healthz_status(addr: std::net::SocketAddr) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn metrics_port_healthz_answers_503_once_the_supervisor_stalls() {
+        let stalled = SupervisorProgress {
+            start: Instant::now()
+                .checked_sub(SUPERVISOR_STALL + Duration::from_secs(1))
+                .expect("uptime past the stall window"),
+            last_pass_ms: Arc::default(),
+        };
+        let addr = crate::serve(
+            "127.0.0.1:0",
+            ReadyState::new().with_supervisor(stalled.clone()),
+        )
+        .await
+        .unwrap();
+        let response = healthz_status(addr).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(
+            response.contains("supervisor has not finished a pass"),
+            "{response}"
+        );
+
+        stalled.pass_finished();
+        let response = healthz_status(addr).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
 }
