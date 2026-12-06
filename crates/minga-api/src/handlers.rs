@@ -1323,10 +1323,16 @@ pub async fn import_state(
     // The restored keys are published from this replica's state, which only the
     // leader has applied through its own writes (a follower may not have
     // applied what it forwarded), so refuse before anything is written.
-    let default_record = snapshot.tenants.iter().find(|t| t.id == DEFAULT_TENANT_ID);
-    let restores_default = default_record.is_some();
-    let publishes_revocations = default_record
-        .is_some_and(|tenant| !tenant.nats_revoked_user_public_keys.is_empty())
+    let default_record = snapshot
+        .tenants
+        .iter()
+        .find(|t| t.id == DEFAULT_TENANT_ID)
+        .cloned();
+    // Any tenant of the file may carry keys: a new one stores them as created.
+    let publishes_revocations = snapshot
+        .tenants
+        .iter()
+        .any(|tenant| !tenant.nats_revoked_user_public_keys.is_empty())
         && app.nats_credential_issuer.is_some()
         && app.bus.is_some();
     if publishes_revocations && !app.store.is_leader().await {
@@ -1360,6 +1366,12 @@ pub async fn import_state(
                 .await
                 .map_err(|error| partial_import(&provisioned, error))?;
             provisioned.push(format!("tenant {}", tenant.id));
+            // Stored with the tenant, so a stop before the publish below still
+            // gets them published by the leader probe.
+            if publishes_revocations && !tenant.nats_revoked_user_public_keys.is_empty() {
+                app.nats_revocations_stale
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     // The store must not create a tenant that skipped the bus claim above.
@@ -1386,8 +1398,18 @@ pub async fn import_state(
         imported,
         Ok(_) | Err(minga_state::StateError::PartialImport { .. })
     ) {
-        if restores_default && app.bus.is_some() {
-            if let Err(error) = apply_default_quota_to_bus(&app).await {
+        // The quota the import wrote, not a read of this replica: a follower
+        // may not have applied the write it forwarded. The store writes it last
+        // and names it, so a stop before that leaves the old quota in place.
+        let quota_written = match &imported {
+            Ok(_) => true,
+            Err(minga_state::StateError::PartialImport { written, .. }) => {
+                written.contains(&format!("tenant {DEFAULT_TENANT_ID}"))
+            }
+            Err(_) => false,
+        };
+        if let Some(default) = default_record.filter(|_| quota_written && app.bus.is_some()) {
+            if let Err(error) = configure_tenant_bus(&app, &default).await {
                 unfinished.push(format!(
                     "the default tenant's quota was not applied to its bus streams ({error}); \
                      update the tenant to apply it"
@@ -1442,16 +1464,6 @@ pub async fn import_state(
         "cluster state imported via API"
     );
     Ok(ok_message(format!("imported {services} service(s)")))
-}
-
-/// Applies the stored `default` tenant's quotas to its bus streams.
-async fn apply_default_quota_to_bus(app: &AppState) -> ApiResult<()> {
-    let default = app
-        .store
-        .get_tenant(DEFAULT_TENANT_ID)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("tenant default not found".into()))?;
-    configure_tenant_bus(app, &default).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4433,9 +4445,13 @@ mod tests {
         assert_eq!(bus.account_claim_updates().len(), 1);
     }
 
-    #[tokio::test]
-    async fn a_follower_refuses_a_file_with_revoked_keys_before_writing() {
-        let (_app, _bus, snapshot, _key, _dir) = restore_fixture(true).await;
+    /// A follower of a 3-node cluster that knows its leader, and the other
+    /// stores and directories that keep the cluster alive.
+    async fn follower_of_a_cluster() -> (
+        Arc<StateStore>,
+        Vec<Arc<StateStore>>,
+        Vec<tempfile::TempDir>,
+    ) {
         let ports: [std::net::TcpListener; 3] =
             std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let addrs = ports.map(|port| port.local_addr().unwrap().to_string());
@@ -4467,6 +4483,34 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let follower = follower.expect("a follower that knows its leader");
+        (follower, stores.to_vec(), dirs.into())
+    }
+
+    #[tokio::test]
+    async fn a_new_tenants_revoked_keys_are_published_when_default_has_none() {
+        let (app, bus, mut snapshot, key, _dir) = restore_fixture(false).await;
+        snapshot["tenants"] = serde_json::json!([{
+            "id": "acme",
+            "name": "Acme",
+            "quotas": {},
+            "created_at": 1,
+            "generation": 1,
+            "nats_revoked_user_public_keys": [key],
+        }]);
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        let acme = app.store.get_tenant("acme").await.unwrap().unwrap();
+        assert_eq!(
+            acme.nats_revoked_user_public_keys,
+            std::slice::from_ref(&key)
+        );
+        let updates = bus.account_claim_updates();
+        assert!(claim_revokes(updates.last().expect("a claim update"), &key));
+    }
+
+    #[tokio::test]
+    async fn a_follower_refuses_a_file_with_revoked_keys_before_writing() {
+        let (_app, _bus, snapshot, _key, _dir) = restore_fixture(true).await;
+        let (follower, _cluster, _dirs) = follower_of_a_cluster().await;
         let issuer = Arc::new(crate::nats_credentials::test_issuer("default"));
         let app = Arc::new(
             AppState::with_bus(follower, MemoryBus::new()).with_nats_credential_issuer(issuer),
@@ -4477,6 +4521,43 @@ mod tests {
         };
         assert!(message.contains("Raft leader"), "{message}");
         assert!(app.store.get_service("web").await.unwrap().is_none());
+    }
+
+    /// Proves the quota comes from the import, not from the follower's replica,
+    /// only as far as replication is quick enough to leave a window: the test
+    /// cannot hold a follower back, so it passes on a replica that has caught up.
+    #[tokio::test]
+    async fn a_follower_applies_the_quota_its_import_wrote_to_the_bus() {
+        let (_app, _bus, mut snapshot, _key, _dir) = restore_fixture(false).await;
+        snapshot["tenants"][0]["nats_revoked_user_public_keys"] = serde_json::json!([]);
+        snapshot["tenants"][0]["quotas"]["jetstream_age_secs"] = serde_json::json!(60);
+        let (follower, _cluster, _dirs) = follower_of_a_cluster().await;
+        let bus = MemoryBus::new();
+        let app = Arc::new(AppState::with_bus(follower, bus.clone()));
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        let configured = bus
+            .configured_quotas("default")
+            .expect("default configured");
+        assert_eq!(configured.jetstream_age_secs, Some(60));
+    }
+
+    #[tokio::test]
+    async fn an_import_that_stops_before_the_default_quota_leaves_the_bus_quota_alone() {
+        let (app, bus, mut snapshot, _key, _dir) = restore_fixture(true).await;
+        snapshot["tenants"][0]["quotas"]["jetstream_age_secs"] = serde_json::json!(60);
+        let default = app.store.get_tenant("default").await.unwrap().unwrap();
+        let quotas = minga_state::types::TenantQuotas {
+            services: Some(0),
+            ..default.quotas
+        };
+        app.store
+            .update_tenant("default", default.name, quotas)
+            .await
+            .unwrap();
+        // The service write fails first, so the file's quota is never stored.
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert!(bus.configured_quotas("default").is_none());
     }
 
     #[tokio::test]

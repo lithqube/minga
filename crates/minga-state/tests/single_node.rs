@@ -1153,6 +1153,8 @@ async fn an_import_that_stops_partway_names_what_it_wrote() {
     assert!(message.contains("overwrite"), "{message}");
     // Removing what was written does not undo a replaced `default`.
     assert!(message.contains("backup"), "{message}");
+    // And the revoked keys it added stay.
+    assert!(message.contains("stay revoked"), "{message}");
     store.shutdown().await.unwrap();
 }
 

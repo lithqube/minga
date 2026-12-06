@@ -70,11 +70,13 @@ pub enum StateError {
     /// upsert, so importing the same file again with overwrite finishes it.
     /// `written` cannot tell an object the import created from one it
     /// replaced, so removing them undoes the import only if it replaced none.
+    /// Revoked NATS keys it added stay either way.
     #[error(
         "{error}; the import stopped partway after writing {}. Fix the cause and import the \
          same file again with overwrite to finish. To undo it instead, remove the ones it \
          created, but only if it replaced nothing: a replaced object, and `default`, come \
-         back only from a backup taken before the import",
+         back only from a backup taken before the import. Revoked NATS user keys it added \
+         stay revoked: removing objects or importing an earlier file does not lift them",
         written.join(", ")
     )]
     PartialImport {
