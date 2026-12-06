@@ -75,6 +75,16 @@ impl From<minga_state::StateError> for ApiError {
             E::NotFound(_) => ApiError::NotFound(e.to_string()),
             E::InvalidTenant(_) | E::BadSnapshot(_) => ApiError::BadRequest(e.to_string()),
             E::QuotaExceeded(_) => ApiError::QuotaExceeded(e.to_string()),
+            // The cause's own mapping, so a port conflict stays generic.
+            E::PartialImport { written, error } => {
+                let cause = ApiError::from(*error);
+                let message = E::PartialImport {
+                    written,
+                    error: Box::new(E::BadSnapshot(cause.to_string())),
+                }
+                .to_string();
+                ApiError::Conflict(message)
+            }
             _ => ApiError::State(e.to_string()),
         }
     }

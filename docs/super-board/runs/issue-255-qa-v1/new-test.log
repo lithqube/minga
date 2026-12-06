@@ -1,0 +1,8 @@
+   Compiling thiserror-impl v2.0.21
+   Compiling thiserror v2.0.21
+   Compiling anyerror v0.1.13
+test importing_a_snapshot_keeps_existing_tenant_quotas ... ok
+test an_import_that_stops_partway_names_what_it_wrote ... ok
+test importing_the_same_file_again_with_overwrite_finishes_a_partial_import ... ok
+test an_import_restores_the_default_tenants_quotas_and_revocations ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 2.13s

@@ -1414,6 +1414,11 @@ impl StateStore {
                 )));
             }
         }
+        for tenant in &snapshot.tenants {
+            tenant
+                .validate()
+                .map_err(|error| StateError::InvalidTenant(error.into()))?;
+        }
         if snapshot.format_version < want {
             for s in &snapshot.services {
                 check_legacy_shape(s, snapshot.format_version)?;
@@ -1446,44 +1451,88 @@ impl StateStore {
         Ok(())
     }
 
-    /// Writes a snapshot through Raft, tenants before their resources.
-    /// Nothing is written when the snapshot is refused. Existing tenant,
+    /// Writes a snapshot through Raft, tenants before their resources, and
+    /// returns what it wrote. Nothing is written when [`Self::check_import`]
+    /// refuses the snapshot; a write refused after that returns
+    /// [`StateError::PartialImport`] naming what was already written. Existing
     /// network, volume, secret and config records are upserted; existing
-    /// services make this fail with [`StateError::Conflict`] unless
-    /// `overwrite` is set.
-    pub async fn import(&self, snapshot: StateSnapshot, overwrite: bool) -> Result<(), StateError> {
+    /// services make this fail with [`StateError::Conflict`] unless `overwrite`
+    /// is set.
+    pub async fn import(
+        &self,
+        snapshot: StateSnapshot,
+        overwrite: bool,
+    ) -> Result<Vec<String>, StateError> {
         self.check_import(&snapshot, overwrite).await?;
+        let mut written = Vec::new();
+        match self.import_writes(snapshot, &mut written).await {
+            Ok(()) => Ok(written),
+            Err(error) if written.is_empty() => Err(error),
+            Err(error) => Err(StateError::PartialImport {
+                written,
+                error: Box::new(error),
+            }),
+        }
+    }
+
+    /// The writes of [`Self::import`], recording each object in `written`.
+    async fn import_writes(
+        &self,
+        snapshot: StateSnapshot,
+        written: &mut Vec<String>,
+    ) -> Result<(), StateError> {
         let legacy = snapshot.format_version < crate::codec::FORMAT_VERSION;
         let mut tenants = snapshot.tenants;
-        if !tenants.iter().any(|tenant| tenant.id == DEFAULT_TENANT_ID) {
-            tenants.push(Tenant {
-                nats_revoked_user_public_keys: Vec::new(),
-                id: DEFAULT_TENANT_ID.to_string(),
-                name: DEFAULT_TENANT_ID.to_string(),
-                quotas: TenantQuotas::default(),
-                created_at: crate::types::unix_now(),
-                generation: 0,
-            });
-        }
-        // Existing tenants keep their quotas and name: a snapshot (or a
-        // pre-v8 one with a synthesized `default`) only adds missing tenants.
+        let file_default = tenants
+            .iter()
+            .position(|t| t.id == DEFAULT_TENANT_ID)
+            .map(|at| tenants.remove(at));
+        // Other existing tenants keep their quotas and name: a snapshot only
+        // adds missing ones.
         for tenant in tenants {
+            let id = tenant.id.clone();
             match self.create_tenant(tenant).await {
-                Ok(()) | Err(StateError::Conflict(_)) => {}
+                Ok(()) => written.push(format!("tenant {id}")),
+                Err(StateError::Conflict(_)) => {}
                 Err(error) => return Err(error),
             }
         }
+        // Every start seeds `default`, so the file's record goes over the seed
+        // (#255); a pre-v8 file has none and leaves it alone. Revocations go
+        // first and are only added: a restore never lets a revoked NATS
+        // identity back in. Its name and quotas go last (below), so the
+        // resources the file holds are checked against the quota the target
+        // has, which an operator can raise to finish a stopped import.
+        let mut default_record = None;
+        if let Some(default) = file_default {
+            for key in default.nats_revoked_user_public_keys {
+                self.record_nats_user_revocation(key).await?;
+                let note = format!("revoked NATS keys of tenant {DEFAULT_TENANT_ID}");
+                if !written.contains(&note) {
+                    written.push(note);
+                }
+            }
+            default_record = Some((default.name, default.quotas));
+        }
         for n in snapshot.networks {
+            let id = n.id.clone();
             self.upsert_network(n).await?;
+            written.push(format!("network {id}"));
         }
         for s in snapshot.secrets {
+            let id = s.id.clone();
             self.upsert_secret(s).await?;
+            written.push(format!("secret {id}"));
         }
         for c in snapshot.configs {
+            let id = c.id.clone();
             self.upsert_config(c).await?;
+            written.push(format!("config {id}"));
         }
         for v in snapshot.volumes {
+            let id = v.id.clone();
             self.upsert_volume(v).await?;
+            written.push(format!("volume {id}"));
         }
         // An older snapshot's services grow when re-encoded (v9 adds agent
         // capabilities, v10 the egress policy), so a tenant at its byte
@@ -1493,6 +1542,7 @@ impl StateStore {
         // latest growth counts.
         let mut growth: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for s in snapshot.services {
+            let id = s.id.clone();
             if legacy {
                 let tenant = growth.entry(s.tenant_id.clone()).or_default();
                 tenant.insert(s.id.clone(), legacy_growth(&s, snapshot.format_version)?);
@@ -1505,6 +1555,13 @@ impl StateStore {
             } else {
                 self.upsert_service(s).await?;
             }
+            written.push(format!("service {id}"));
+        }
+        // After the resources: a backup taken with a quota below the usage
+        // (nothing stops that) restores as it was and then limits new writes.
+        if let Some((name, quotas)) = default_record {
+            self.update_tenant(DEFAULT_TENANT_ID, name, quotas).await?;
+            written.push(format!("tenant {DEFAULT_TENANT_ID}"));
         }
         Ok(())
     }
