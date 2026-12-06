@@ -518,19 +518,22 @@ async fn ensure_rule_last(table: &str, chain: &str, rule: &[&str]) -> Result<(),
     ensure_rule_at(table, chain, "-A", rule).await
 }
 
+async fn rule_exists(table: &str, chain: &str, rule: &[&str]) -> bool {
+    tokio::process::Command::new("iptables")
+        .args(["-w", "5", "-t", table, "-C", chain])
+        .args(rule)
+        .output()
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
 async fn ensure_rule_at(
     table: &str,
     chain: &str,
     position: &str,
     rule: &[&str],
 ) -> Result<(), NetError> {
-    let exists = tokio::process::Command::new("iptables")
-        .args(["-w", "5", "-t", table, "-C", chain])
-        .args(rule)
-        .output()
-        .await
-        .is_ok_and(|o| o.status.success());
-    if exists {
+    if rule_exists(table, chain, rule).await {
         return Ok(());
     }
     let args = [&["-w", "5", "-t", table, position, chain], rule].concat();
@@ -1385,6 +1388,90 @@ impl NetworkSetup {
         keep_wireguard_forward_first().await?;
         Ok(())
     }
+
+    /// Re-installs the bridge and source-guard rules a firewall reload or
+    /// flush removed (#247). Costs two `iptables -C` per network when nothing
+    /// is missing.
+    pub async fn restore_task_firewall(&self, networks: &[(String, Cidr)]) -> Result<(), NetError> {
+        let mut missing = Vec::new();
+        for (network_id, subnet) in networks {
+            // shortcut: probes one hook rule per table, not each rule; a
+            // reload or flush drops whole tables, so both go together.
+            let br = bridge_name(network_id);
+            let cidr = subnet.to_string();
+            let nat = ["-s", cidr.as_str(), "-j", TASK_MASQUERADE_CHAIN];
+            let filter = ["-i", br.as_str(), "-j", "ACCEPT"];
+            if !rule_exists("nat", "POSTROUTING", &nat).await
+                || !rule_exists("filter", "FORWARD", &filter).await
+            {
+                missing.push((network_id, subnet));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(
+            networks = missing.len(),
+            "bridge firewall rules are missing, re-installing them"
+        );
+        // Source guards first, so the bridge accepts never pass spoofed traffic.
+        self.restore_task_source_rules().await?;
+        for (network_id, subnet) in missing {
+            self.ensure_bridge(network_id, subnet).await?;
+        }
+        Ok(())
+    }
+
+    /// Re-installs each live task's source guard from its state file. Unlike
+    /// `reconcile_task_source_filters` it reclaims and unblocks nothing, so it
+    /// is safe beside a task setup or teardown in flight.
+    async fn restore_task_source_rules(&self) -> Result<(), NetError> {
+        let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let namespaces = output("ip", &["netns", "list"]).await?;
+        let live: HashSet<&str> = namespaces
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(namespace) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let task_id = namespace.strip_prefix("minga-").unwrap_or(namespace);
+            if !live.contains(namespace)
+                || tokio::fs::try_exists(self.teardown_marker(task_id))
+                    .await
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let raw = match tokio::fs::read(&path).await {
+                Ok(raw) => raw,
+                // Torn down since the listing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let state: TaskNetState = serde_json::from_slice(&raw)?;
+            if state.veths.len() != state.ips.len() {
+                return Err(NetError::Command {
+                    cmd: format!("read task state {}", path.display()),
+                    stderr: "task veths do not match its IPs".into(),
+                });
+            }
+            for (veth, ip) in state.veths.iter().zip(&state.ips) {
+                ensure_task_source_rules(veth, *ip).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Configures bridge proxy ARP and source-checked forwarding for the
     /// WireGuard mesh. The dedicated chain stays ahead of the broad bridge
     /// accepts installed by `ensure_bridge`.
