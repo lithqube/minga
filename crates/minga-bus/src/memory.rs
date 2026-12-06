@@ -109,6 +109,10 @@ pub struct MemoryBus {
     /// Tenants whose assignment writes fail, set by [`MemoryBus::fail_tenant`]
     /// or [`MemoryBus::fail_tenant_assignments`].
     failing_assignments: Mutex<HashSet<String>>,
+    /// Tenants whose audit appends fail, set by [`MemoryBus::fail_audit`].
+    failing_audit: Mutex<HashSet<String>>,
+    /// Set by [`MemoryBus::fail_account_claim_updates`].
+    failing_account_claims: AtomicBool,
 }
 struct Lease {
     refreshed_at: Instant,
@@ -133,6 +137,8 @@ impl MemoryBus {
             events_tx,
             tenant_resources: Mutex::new(HashMap::new()),
             failing_abort: AtomicBool::new(false),
+            failing_audit: Mutex::new(HashSet::new()),
+            failing_account_claims: AtomicBool::new(false),
             tenant_events: Mutex::new(VecDeque::new()),
             tenant_markers: Mutex::new(HashMap::new()),
             marker_revision: AtomicU64::new(0),
@@ -214,6 +220,19 @@ impl MemoryBus {
             .lock()
             .unwrap()
             .insert(tenant_id.to_owned());
+    }
+
+    /// Makes every audit append of one tenant fail until the process ends.
+    pub fn fail_audit(&self, tenant_id: &str) {
+        self.failing_audit
+            .lock()
+            .unwrap()
+            .insert(tenant_id.to_owned());
+    }
+
+    /// Makes account claim updates fail (`true`) or succeed again (`false`).
+    pub fn fail_account_claim_updates(&self, fail: bool) {
+        self.failing_account_claims.store(fail, Ordering::SeqCst);
     }
 
     /// Ends the faults set for a tenant.
@@ -683,6 +702,7 @@ impl EventBus for MemoryBus {
 
     async fn append_audit(&self, record: crate::AuditRecord) -> Result<()> {
         validate_tenant_id(&record.tenant_id)?;
+        Self::check_fault(&self.failing_audit, &record.tenant_id)?;
         let mut audit = self.tenant_audit.lock().unwrap();
         let records = audit.entry(record.tenant_id.clone()).or_default();
         records.push_back(record);
@@ -885,6 +905,9 @@ impl EventBus for MemoryBus {
     }
 
     async fn update_account_claim(&self, account_jwt: &str) -> Result<()> {
+        if self.failing_account_claims.load(Ordering::SeqCst) {
+            return Err(BusError::Other("injected account claim fault".to_string()));
+        }
         if account_jwt.trim().is_empty() {
             return Err(BusError::Other(
                 "account JWT update cannot be empty".to_string(),
