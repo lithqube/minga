@@ -1,0 +1,1037 @@
+   Compiling typenum v1.20.1
+   Compiling foldhash v0.2.0
+   Compiling smallvec v1.16.3
+   Compiling slab v0.4.12
+   Compiling futures-channel v0.3.34
+   Compiling libm v0.2.16
+   Compiling either v1.19.0
+   Compiling rand v0.8.8
+   Compiling allocator-api2 v0.2.21
+   Compiling crossbeam-utils v0.8.23
+   Compiling hashbrown v0.17.1
+   Compiling parking_lot_core v0.9.12
+   Compiling futures-util v0.3.34
+   Compiling try-lock v0.2.5
+   Compiling want v0.3.2
+   Compiling icu_normalizer v2.4.0
+   Compiling parking_lot v0.12.5
+   Compiling sync_wrapper v1.0.2
+   Compiling base64 v0.23.1
+   Compiling bumpalo v3.20.3
+   Compiling tokio v1.53.2
+   Compiling indexmap v2.14.2
+   Compiling idna_adapter v1.2.2
+   Compiling cranelift-codegen-shared v0.137.2
+   Compiling opaque-debug v0.3.1
+   Compiling cobs v0.3.0
+   Compiling leb128fmt v0.1.0
+   Compiling idna v1.1.0
+   Compiling hashbrown v0.16.1
+   Compiling target-lexicon v0.13.6
+   Compiling generic-array v0.14.7
+   Compiling postcard v1.1.3
+   Compiling rustc-hash v2.1.3
+   Compiling arbitrary v1.5.0
+   Compiling regalloc2 v0.15.3
+   Compiling url v2.5.8
+   Compiling wasmtime-internal-core v50.0.2
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling inout v0.1.4
+   Compiling universal-hash v0.5.1
+   Compiling digest v0.10.7
+   Compiling cipher v0.4.4
+   Compiling poly1305 v0.8.0
+   Compiling sha2 v0.10.9
+   Compiling curve25519-dalek v4.1.3
+   Compiling cranelift-bitset v0.137.2
+   Compiling signature v2.2.0
+   Compiling cranelift-entity v0.137.2
+   Compiling salsa20 v0.10.2
+   Compiling aead v0.5.2
+   Compiling gimli v0.33.0
+   Compiling ed25519 v2.2.3
+   Compiling crypto_secretbox v0.1.1
+   Compiling pulley-interpreter v50.0.2
+   Compiling signatory v0.27.1
+   Compiling cranelift-control v0.137.2
+   Compiling cranelift-bforest v0.137.2
+   Compiling hybrid-array v0.4.15
+   Compiling chrono v0.4.45
+   Compiling crypto_box v0.9.1
+   Compiling ed25519-dalek v2.2.0
+   Compiling cranelift-assembler-x64 v0.137.2
+   Compiling itertools v0.14.0
+   Compiling semver v1.0.28
+   Compiling outref v0.5.2
+   Compiling futures-executor v0.3.34
+   Compiling axum-core v0.4.5
+   Compiling vsimd v0.8.0
+   Compiling darling_core v0.20.11
+   Compiling base64-simd v0.8.0
+   Compiling cranelift-codegen-meta v0.137.2
+   Compiling tracing-subscriber v0.3.23
+   Compiling openraft-macros v0.9.25
+   Compiling futures v0.3.34
+   Compiling wasmparser v0.261.0
+   Compiling x509-parser v0.16.0
+   Compiling nkeys v0.4.5
+   Compiling x25519-dalek v2.0.1
+   Compiling crc32fast v1.5.3
+   Compiling tokio-util v0.7.20
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.6
+   Compiling h2 v0.4.20
+   Compiling tokio-stream v0.1.19
+   Compiling cranelift-codegen v0.137.2
+   Compiling crossbeam-channel v0.5.17
+   Compiling bytes-utils v0.1.4
+   Compiling termcolor v1.4.1
+   Compiling cmov v0.5.4
+   Compiling tracing-appender v0.2.5
+   Compiling aws-smithy-types v1.9.4
+   Compiling ctutils v0.4.8
+   Compiling tokio-websockets v0.10.1
+   Compiling darling_macro v0.20.11
+   Compiling openraft v0.9.25
+   Compiling object v0.40.0
+   Compiling aws-smithy-async v1.3.1
+   Compiling tryhard v0.5.2
+   Compiling minga-net v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-net)
+   Compiling prometheus v0.13.4
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling hmac v0.12.1
+   Compiling wasm-encoder v0.261.0
+   Compiling nuid v0.5.0
+   Compiling const-oid v0.10.3
+   Compiling wasmtime-internal-component-util v50.0.2
+   Compiling digest v0.11.3
+   Compiling async-nats v0.50.0
+   Compiling aws-smithy-runtime-api v1.22.0
+   Compiling crossbeam-deque v0.8.8
+   Compiling darling v0.20.11
+   Compiling hyper v1.12.0
+   Compiling wasm-encoder v0.262.0
+   Compiling unicode-width v0.2.2
+   Compiling mach2 v0.6.0
+   Compiling wasmprinter v0.261.0
+   Compiling foldhash v0.1.5
+   Compiling hyper-util v0.1.21
+   Compiling hashbrown v0.15.5
+   Compiling wast v262.0.0
+   Compiling derive_builder_core v0.20.2
+   Compiling rayon-core v1.13.0
+   Compiling axum v0.7.9
+   Compiling rustix v1.1.5
+   Compiling wasmtime v50.0.2
+   Compiling prost-derive v0.13.5
+   Compiling wasmtime-environ v50.0.2
+   Compiling cpufeatures v0.3.1
+   Compiling hashbrown v0.12.3
+   Compiling serde_yaml v0.9.34+deprecated
+   Compiling prost v0.13.5
+   Compiling sha2 v0.11.1
+   Compiling indexmap v1.9.3
+   Compiling rayon v1.12.0
+   Compiling hyper-rustls v0.27.10
+   Compiling derive_builder_macro v0.20.2
+   Compiling lru v0.12.5
+   Compiling aws-credential-types v1.3.1
+   Compiling aws-smithy-http v0.64.3
+   Compiling hmac v0.13.0
+   Compiling tower-http v0.6.11
+   Compiling wasmtime-internal-jit-icache-coherence v50.0.2
+   Compiling hex v0.4.3
+   Compiling async-stream v0.3.6
+   Compiling aws-sigv4 v1.6.6
+   Compiling reqwest v0.12.28
+   Compiling derive_builder v0.20.2
+   Compiling minga-compose v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-compose)
+   Compiling minga-telemetry v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-telemetry)
+   Compiling wat v1.262.0
+   Compiling tower v0.4.13
+   Compiling hyper-timeout v0.5.2
+   Compiling socket2 v0.5.10
+   Compiling minga-api v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-api)
+   Compiling minga-state v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-state)
+   Compiling nats-jwt-rs v0.1.1
+   Compiling tonic v0.12.3
+   Compiling prost-types v0.13.5
+   Compiling pem v3.0.6
+   Compiling yasna v0.5.2
+   Compiling tempfile v3.27.0
+   Compiling rcgen v0.13.2
+   Compiling minga-bus v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-bus)
+   Compiling minga-egress v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-egress)
+   Compiling minga-scheduler v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-scheduler)
+   Compiling cranelift-native v0.137.2
+   Compiling cranelift-frontend v0.137.2
+   Compiling wasmtime-internal-unwinder v50.0.2
+   Compiling wasmtime-internal-cranelift v50.0.2
+   Compiling minga-sandbox v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-sandbox)
+   Compiling minga-node v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-node)
+   Compiling minga-cli v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.31s
+     Running unittests src/main.rs (target/debug/deps/minga-0ba866158d313269)
+
+running 75 tests
+test mcp::tests::an_oversized_message_is_skipped_without_buffering_it ... ok
+test mcp::tests::agent_gets_only_a_proposal_write_tool ... ok
+test bus::tests::tls_url_without_material_is_rejected ... ok
+test mcp::tests::event_projection_keeps_metadata_and_omits_payload ... ok
+test mcp::tests::output_projections_omit_environment_and_task_errors_and_sort_rows ... ok
+test mcp::tests::mcp_tools_are_read_only_and_have_closed_argument_schemas ... ok
+test bus::tests::a_tenant_a_delete_holds_does_not_stop_manager_startup ... ok
+test bus::tests::any_other_provisioning_failure_still_stops_manager_startup ... ok
+test bus::tests::manager_startup_stops_when_default_cannot_be_released ... ok
+test bus::tests::manager_startup_releases_a_held_default_tenant ... ok
+test bus::tests::credentials_file_requires_owner_only_permissions ... ok
+test mcp::tests::every_tool_list_matches_the_mcp_tool_shape ... ok
+test mcp::tests::task_arguments_reject_path_injection_and_unknown_fields ... ok
+test mcp::tests::the_log_budget_keeps_the_newest_bytes ... ok
+test private::tests::new_and_existing_paths_end_up_owner_only ... ok
+test mcp::tests::the_tenant_comes_from_the_certificate_not_the_arguments ... ok
+test mcp::tests::initialize_and_tools_list_use_mcp_jsonrpc_shapes ... ok
+test mcp::tests::tool_arguments_cannot_add_unlisted_reads ... ok
+test mcp::tests::tool_calls_outside_the_allow_list_are_refused ... ok
+test sidecar::tests::config_contains_required_fields ... ok
+test sidecar::tests::config_enables_operator_jwt_resolver_without_certificate_mapping ... ok
+test sidecar::tests::certificate_mapping_does_not_create_static_worker_users ... ok
+test sidecar::tests::config_honours_restricted_listen_address ... ok
+test sidecar::tests::config_never_embeds_key_material ... ok
+test sidecar::tests::config_uses_custom_ports ... ok
+test sidecar::tests::config_with_cluster_tls_emits_separate_route_block ... ok
+test sidecar::tests::config_with_tls_emits_client_tls_block ... ok
+test sidecar::tests::config_without_tls_has_no_tls_block ... ok
+test sidecar::tests::default_options ... ok
+test sidecar::tests::find_nats_server_returns_path ... ok
+test sidecar::tests::find_nats_server_env_var ... ok
+test sidecar::tests::jwt_auth_rejects_missing_tls ... ok
+test sidecar::tests::plaintext_sidecar_rejects_public_listener ... ok
+test tests::a_bare_compose_file_name_resolves_against_the_current_directory ... ok
+test tests::api_command_parses_as_retired_command ... ok
+test tests::loopback_binds_are_recognised ... ok
+test tests::manager_api_flags_parse ... ok
+test tests::both_roles_take_an_absolute_tenant_bind_root ... ok
+test tests::cas_overlap_detects_a_shared_certificate ... ok
+test tests::manager_certificate_names_cover_local_sidecar_tls_without_expanding_worker_identity ... ok
+test tests::manager_join_and_route_tls_flags_parse ... ok
+test tests::manager_refuses_an_empty_api_token ... ok
+test tests::manager_only_flag_table_matches_the_manager_parser ... ok
+test tests::manager_refuses_the_worker_only_join_token_env_var ... ok
+test tests::manager_rejects_route_port_without_route_tls ... ok
+test tests::manager_refuses_tokenless_api_beyond_loopback ... ok
+test tests::manager_refuses_the_worker_only_join_token_file_flag ... ok
+test tests::managers_require_wireguard_endpoint_when_joining_or_multi_node ... ok
+test tests::migration_command_defaults_to_dry_run_and_requires_manager_ids ... ok
+test tests::net_create_rejects_per_network_wg_port ... ok
+test tests::node_with_the_mock_runtime_named_still_starts_checks ... ok
+test tests::node_without_runtime_is_a_usage_error_not_the_mock_runtime ... ok
+test tests::migrate_v1_does_not_use_http_proxy ... ok
+test tests::only_wildcard_binds_reach_task_bridge_gateways ... ok
+test tests::owner_only_reader_rejects_a_fifo_without_blocking ... ok
+test tests::only_manager_certificates_carry_the_route_name ... ok
+test tests::plaintext_raft_beyond_loopback_is_refused ... ok
+test tests::migrate_v1_works_against_loopback_api ... ok
+test tests::port_of_reads_the_bind_port ... ok
+test tests::shipped_unit_starts_a_worker_when_the_role_is_worker ... ok
+test tests::shipped_unit_starts_a_manager_when_the_role_is_manager ... ok
+test tests::tls_init_join_key_creates_a_private_key_and_refuses_overwrite ... ok
+test tests::wireguard_node_options_parse ... ok
+test tests::worker_accepts_repeatable_agent_directory_roots ... ok
+test tests::worker_ignores_empty_manager_only_env_vars_and_shared_ones ... ok
+test tests::worker_refuses_manager_only_env_vars_naming_each ... ok
+test tests::worker_help_lists_no_manager_only_flag ... ok
+test tests::worker_refuses_every_manager_only_flag_by_name ... ok
+[4874] 2026/12/05 22:31:35.613045 [INF] Starting nats-server
+[4871] 2026/12/05 22:31:35.613039 [INF] Starting nats-server
+[4871] 2026/12/05 22:31:35.613168 [INF]   Version:  2.15.3
+[4874] 2026/12/05 22:31:35.613162 [INF]   Version:  2.15.3
+[4874] 2026/12/05 22:31:35.613183 [INF]   Git:      [not set]
+[4874] 2026/12/05 22:31:35.613189 [INF]   Name:     minga-1
+[4874] 2026/12/05 22:31:35.613194 [INF]   Node:     11lljj8r
+[4871] 2026/12/05 22:31:35.613174 [INF]   Git:      [not set]
+[4871] 2026/12/05 22:31:35.613211 [INF]   Name:     minga-1
+[4871] 2026/12/05 22:31:35.613218 [INF]   Node:     11lljj8r
+[4871] 2026/12/05 22:31:35.613222 [INF]   ID:       ND47BWDAHWG3CRRJ3NQICH6QPPYDVOHC5ZCP6JZGQI3DP5ULHWUGYS4O
+[4874] 2026/12/05 22:31:35.613199 [INF]   ID:       NCS6LYDJE4MQD2775ED6CMW3WKZ5E4TGRY2FGSU5L2B25KLUEOKTLXQR
+[4869] 2026/12/05 22:31:35.613044 [INF] Starting nats-server
+[4869] 2026/12/05 22:31:35.613267 [INF]   Version:  2.15.3
+[4869] 2026/12/05 22:31:35.613284 [INF]   Git:      [not set]
+[4869] 2026/12/05 22:31:35.613289 [INF]   Cluster:  minga-test
+[4869] 2026/12/05 22:31:35.613293 [INF]   Name:     minga-1
+[4869] 2026/12/05 22:31:35.613297 [INF]   Node:     11lljj8r
+[4869] 2026/12/05 22:31:35.613300 [INF]   ID:       NBY7YXGXJGAXLTGPGTLGH2ODM5DP2HV3TVTACNPIHBPJMYYLMJFJSL6C
+[4862] 2026/12/05 22:31:35.613217 [INF] Starting nats-server
+[4862] 2026/12/05 22:31:35.613325 [INF]   Version:  2.15.3
+[4874] 2026/12/05 22:31:35.613269 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/data/nats/server.conf (sha256:015acfaf1fc5e78871eb6c207d3fa583357ebb2dca3a871b48a04756d6d2080b)
+[4862] 2026/12/05 22:31:35.613331 [INF]   Git:      [not set]
+[4874] 2026/12/05 22:31:35.613379 [INF] Trusted Operators
+[4874] 2026/12/05 22:31:35.613459 [INF]   System  : ""
+[4873] 2026/12/05 22:31:35.613295 [INF] Starting nats-server
+[4862] 2026/12/05 22:31:35.613463 [INF]   Name:     minga-1
+[4869] 2026/12/05 22:31:35.613324 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmp58fEmC/nats/server.conf (sha256:1cad08481b2116b72da1a5878947a4c1039ccdb73275a58db8d3bb86134a3015)
+[4862] 2026/12/05 22:31:35.613499 [INF]   Node:     11lljj8r
+[4874] 2026/12/05 22:31:35.613463 [INF]   Operator: "Minga"
+[4874] 2026/12/05 22:31:35.613560 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4862] 2026/12/05 22:31:35.613546 [INF]   ID:       NC7P5CBEVAX4N6AGJNELUT5NQIZTUAG6V4LUUJHD5XJMPTPRGDITQQ7P
+[4871] 2026/12/05 22:31:35.613282 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/data/nats/server.conf (sha256:618906575dca898b69e541f34945171425961d5441807b0e746f2b116d8e8fea)
+[4871] 2026/12/05 22:31:35.613623 [INF] Trusted Operators
+[4871] 2026/12/05 22:31:35.613641 [INF]   System  : ""
+[4871] 2026/12/05 22:31:35.613648 [INF]   Operator: "Minga"
+[4871] 2026/12/05 22:31:35.613652 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4871] 2026/12/05 22:31:35.613665 [INF]   Expires : Never
+[4862] 2026/12/05 22:31:35.613665 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/data/nats/server.conf (sha256:ebb00d13afd9a9ee6072ffb37b0534ce3a55fe54b70c776464c11812eaf63ae8)
+[4862] 2026/12/05 22:31:35.613682 [INF] Trusted Operators
+[4862] 2026/12/05 22:31:35.613690 [INF]   System  : ""
+[4862] 2026/12/05 22:31:35.613695 [INF]   Operator: "Minga"
+[4862] 2026/12/05 22:31:35.613700 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4862] 2026/12/05 22:31:35.613717 [INF]   Expires : Never
+[4873] 2026/12/05 22:31:35.613487 [INF]   Version:  2.15.3
+[4873] 2026/12/05 22:31:35.613755 [INF]   Git:      [not set]
+[4873] 2026/12/05 22:31:35.613761 [INF]   Name:     minga-1
+[4873] 2026/12/05 22:31:35.613766 [INF]   Node:     11lljj8r
+[4873] 2026/12/05 22:31:35.613771 [INF]   ID:       NCPOG7RFQZJ5IA6B7P7RFPWFDBOZXOO2NQ4PKIWH7HFF7VPJCTQ5AJZ2
+[4873] 2026/12/05 22:31:35.613782 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/data/nats/server.conf (sha256:459db07a131100db174edcb1650ab0f89c7b23df5f1b3f04dc96887ee70780b3)
+[4873] 2026/12/05 22:31:35.613788 [INF] Trusted Operators
+[4873] 2026/12/05 22:31:35.613792 [INF]   System  : ""
+[4873] 2026/12/05 22:31:35.613796 [INF]   Operator: "Minga"
+[4873] 2026/12/05 22:31:35.613882 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4873] 2026/12/05 22:31:35.613894 [INF]   Expires : Never
+[4874] 2026/12/05 22:31:35.613575 [INF]   Expires : Never
+[4862] 2026/12/05 22:31:35.614912 [INF] Starting http monitor on 127.0.0.1:61146
+[4871] 2026/12/05 22:31:35.614978 [INF] Starting http monitor on 127.0.0.1:61148
+[4873] 2026/12/05 22:31:35.615102 [INF] Starting http monitor on 127.0.0.1:61150
+[4874] 2026/12/05 22:31:35.615105 [INF] Starting http monitor on 127.0.0.1:61152
+[4869] 2026/12/05 22:31:35.615372 [INF] Starting http monitor on 127.0.0.1:61137
+[4871] 2026/12/05 22:31:35.615398 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/resolver
+[4869] 2026/12/05 22:31:35.615453 [INF] Starting JetStream
+[4874] 2026/12/05 22:31:35.615504 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/resolver
+[4862] 2026/12/05 22:31:35.615519 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/resolver
+[4873] 2026/12/05 22:31:35.615456 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/resolver
+[4871] 2026/12/05 22:31:35.615588 [INF] Starting JetStream
+[4873] 2026/12/05 22:31:35.615615 [INF] Starting JetStream
+[4862] 2026/12/05 22:31:35.615592 [INF] Starting JetStream
+[4874] 2026/12/05 22:31:35.615592 [INF] Starting JetStream
+[4869] 2026/12/05 22:31:35.615792 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4869] 2026/12/05 22:31:35.615803 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4869] 2026/12/05 22:31:35.615810 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4869] 2026/12/05 22:31:35.615815 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4869] 2026/12/05 22:31:35.615821 [INF] 
+[4869] 2026/12/05 22:31:35.615827 [INF]          https://docs.nats.io/jetstream
+[4869] 2026/12/05 22:31:35.615831 [INF] 
+[4869] 2026/12/05 22:31:35.615835 [INF] ---------------- JETSTREAM ----------------
+[4869] 2026/12/05 22:31:35.615839 [INF]   Strict:          true
+[4869] 2026/12/05 22:31:35.615861 [INF]   Max Memory:      64.00 MB
+[4869] 2026/12/05 22:31:35.615867 [INF]   Max Storage:     8.00 GB
+[4869] 2026/12/05 22:31:35.615872 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmp58fEmC/nats/jetstream/jetstream"
+[4869] 2026/12/05 22:31:35.615880 [INF]   API Level:       5
+[4869] 2026/12/05 22:31:35.615885 [INF] -------------------------------------------
+[4871] 2026/12/05 22:31:35.615968 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4874] 2026/12/05 22:31:35.615996 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4874] 2026/12/05 22:31:35.616010 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4862] 2026/12/05 22:31:35.616054 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4873] 2026/12/05 22:31:35.616010 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4873] 2026/12/05 22:31:35.616093 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4873] 2026/12/05 22:31:35.616101 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4873] 2026/12/05 22:31:35.616106 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4873] 2026/12/05 22:31:35.616111 [INF] 
+[4871] 2026/12/05 22:31:35.616006 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4871] 2026/12/05 22:31:35.616133 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4874] 2026/12/05 22:31:35.616097 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4873] 2026/12/05 22:31:35.616116 [INF]          https://docs.nats.io/jetstream
+[4873] 2026/12/05 22:31:35.616164 [INF] 
+[4873] 2026/12/05 22:31:35.616177 [INF] ---------------- JETSTREAM ----------------
+[4873] 2026/12/05 22:31:35.616187 [INF]   Strict:          true
+[4873] 2026/12/05 22:31:35.616200 [INF]   Max Memory:      64.00 MB
+[4873] 2026/12/05 22:31:35.616210 [INF]   Max Storage:     8.00 GB
+[4874] 2026/12/05 22:31:35.616146 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4874] 2026/12/05 22:31:35.616226 [INF] 
+[4871] 2026/12/05 22:31:35.616139 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4871] 2026/12/05 22:31:35.616239 [INF] 
+[4871] 2026/12/05 22:31:35.616243 [INF]          https://docs.nats.io/jetstream
+[4862] 2026/12/05 22:31:35.616107 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4862] 2026/12/05 22:31:35.616259 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4862] 2026/12/05 22:31:35.616265 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4862] 2026/12/05 22:31:35.616269 [INF] 
+[4862] 2026/12/05 22:31:35.616277 [INF]          https://docs.nats.io/jetstream
+[4862] 2026/12/05 22:31:35.616281 [INF] 
+[4862] 2026/12/05 22:31:35.616285 [INF] ---------------- JETSTREAM ----------------
+[4862] 2026/12/05 22:31:35.616289 [INF]   Strict:          true
+[4873] 2026/12/05 22:31:35.616220 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/data/nats/jetstream/jetstream"
+[4873] 2026/12/05 22:31:35.616315 [INF]   API Level:       5
+[4871] 2026/12/05 22:31:35.616247 [INF] 
+[4873] 2026/12/05 22:31:35.616321 [INF] -------------------------------------------
+[4874] 2026/12/05 22:31:35.616232 [INF]          https://docs.nats.io/jetstream
+[4862] 2026/12/05 22:31:35.616308 [INF]   Max Memory:      64.00 MB
+[4871] 2026/12/05 22:31:35.616349 [INF] ---------------- JETSTREAM ----------------
+[4871] 2026/12/05 22:31:35.616391 [INF]   Strict:          true
+[4871] 2026/12/05 22:31:35.616400 [INF]   Max Memory:      64.00 MB
+[4862] 2026/12/05 22:31:35.616394 [INF]   Max Storage:     8.00 GB
+[4862] 2026/12/05 22:31:35.616414 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/data/nats/jetstream/jetstream"
+[4862] 2026/12/05 22:31:35.616419 [INF]   API Level:       5
+[4862] 2026/12/05 22:31:35.616423 [INF] -------------------------------------------
+[4871] 2026/12/05 22:31:35.616406 [INF]   Max Storage:     8.00 GB
+[4871] 2026/12/05 22:31:35.616442 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/data/nats/jetstream/jetstream"
+[4871] 2026/12/05 22:31:35.616486 [INF]   API Level:       5
+[4871] 2026/12/05 22:31:35.616493 [INF] -------------------------------------------
+[4874] 2026/12/05 22:31:35.616371 [INF] 
+[4874] 2026/12/05 22:31:35.616539 [INF] ---------------- JETSTREAM ----------------
+[4874] 2026/12/05 22:31:35.616544 [INF]   Strict:          true
+[4874] 2026/12/05 22:31:35.616552 [INF]   Max Memory:      64.00 MB
+[4874] 2026/12/05 22:31:35.616559 [INF]   Max Storage:     8.00 GB
+[4874] 2026/12/05 22:31:35.616564 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/data/nats/jetstream/jetstream"
+[4874] 2026/12/05 22:31:35.616571 [INF]   API Level:       5
+[4874] 2026/12/05 22:31:35.616575 [INF] -------------------------------------------
+[4873] 2026/12/05 22:31:35.616575 [INF] Took 946.542µs to start JetStream
+[4873] 2026/12/05 22:31:35.616627 [INF] Listening for client connections on 127.0.0.1:61149
+[4873] 2026/12/05 22:31:35.616634 [INF] TLS required for client connections
+[4873] 2026/12/05 22:31:35.616640 [INF] Server is ready
+[4871] 2026/12/05 22:31:35.616654 [INF] Took 1.056375ms to start JetStream
+[4871] 2026/12/05 22:31:35.616715 [INF] Listening for client connections on 127.0.0.1:61147
+[4871] 2026/12/05 22:31:35.616722 [INF] TLS required for client connections
+[4871] 2026/12/05 22:31:35.616732 [INF] Server is ready
+[4862] 2026/12/05 22:31:35.616726 [INF] Took 964.291µs to start JetStream
+[4874] 2026/12/05 22:31:35.616770 [INF] Took 1.029125ms to start JetStream
+[4862] 2026/12/05 22:31:35.616785 [INF] Listening for client connections on 127.0.0.1:61145
+[4862] 2026/12/05 22:31:35.616791 [INF] TLS required for client connections
+[4874] 2026/12/05 22:31:35.616799 [INF] Listening for client connections on 127.0.0.1:61151
+[4874] 2026/12/05 22:31:35.616807 [INF] TLS required for client connections
+[4862] 2026/12/05 22:31:35.616800 [INF] Server is ready
+[4874] 2026/12/05 22:31:35.616818 [INF] Server is ready
+[4869] 2026/12/05 22:31:35.618212 [INF] Starting JetStream cluster
+[4869] 2026/12/05 22:31:35.623502 [INF] Creating JetStream metadata controller
+[4869] 2026/12/05 22:31:35.661306 [INF] JetStream cluster bootstrapping
+[4862] 2026/12/05 22:31:35.665510 [ERR] 127.0.0.1:61164 - cid:5 - TLS handshake error: read tcp 127.0.0.1:61145->127.0.0.1:61164: read: connection reset by peer
+[4871] 2026/12/05 22:31:35.669398 [ERR] 127.0.0.1:61166 - cid:5 - TLS handshake error: EOF
+[4869] 2026/12/05 22:31:35.673223 [INF] Took 57.76275ms to start JetStream
+[4869] 2026/12/05 22:31:35.673287 [INF] Listening for client connections on 127.0.0.1:61133
+[4869] 2026/12/05 22:31:35.673296 [INF] Server is ready
+[4869] 2026/12/05 22:31:35.673387 [INF] Cluster name is minga-test
+[4869] 2026/12/05 22:31:35.673503 [INF] Listening for route connections on 0.0.0.0:61141
+[4884] 2026/12/05 22:31:35.684223 [INF] Starting nats-server
+[4884] 2026/12/05 22:31:35.684291 [INF]   Version:  2.15.3
+[4884] 2026/12/05 22:31:35.684296 [INF]   Git:      [not set]
+[4884] 2026/12/05 22:31:35.684300 [INF]   Name:     minga-1
+[4884] 2026/12/05 22:31:35.684303 [INF]   Node:     11lljj8r
+[4884] 2026/12/05 22:31:35.684307 [INF]   ID:       NDTEKZ4QU5U644LZ3WSQHFPHXJYR5HCKZTTKO3HCMGTFU7IZ5674J5GU
+[4884] 2026/12/05 22:31:35.684317 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/data/nats/server.conf (sha256:0aab55549eddb20b18f4d9520f66c7f1a89a0ec40dc884dbf4e401621d2e181d)
+[4884] 2026/12/05 22:31:35.684322 [INF] Trusted Operators
+[4884] 2026/12/05 22:31:35.684324 [INF]   System  : ""
+[4884] 2026/12/05 22:31:35.684328 [INF]   Operator: "Minga"
+[4884] 2026/12/05 22:31:35.684331 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4884] 2026/12/05 22:31:35.684339 [INF]   Expires : Never
+[4884] 2026/12/05 22:31:35.684556 [INF] Starting http monitor on 127.0.0.1:61172
+[4884] 2026/12/05 22:31:35.684643 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/resolver
+[4884] 2026/12/05 22:31:35.684658 [INF] Starting JetStream
+[4884] 2026/12/05 22:31:35.684977 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4884] 2026/12/05 22:31:35.684985 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4884] 2026/12/05 22:31:35.684988 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4884] 2026/12/05 22:31:35.684992 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4884] 2026/12/05 22:31:35.684997 [INF] 
+[4884] 2026/12/05 22:31:35.685001 [INF]          https://docs.nats.io/jetstream
+[4884] 2026/12/05 22:31:35.685004 [INF] 
+[4884] 2026/12/05 22:31:35.685007 [INF] ---------------- JETSTREAM ----------------
+[4884] 2026/12/05 22:31:35.685010 [INF]   Strict:          true
+[4884] 2026/12/05 22:31:35.685019 [INF]   Max Memory:      64.00 MB
+[4884] 2026/12/05 22:31:35.685025 [INF]   Max Storage:     8.00 GB
+[4884] 2026/12/05 22:31:35.685028 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpYFPrNe/data/nats/jetstream/jetstream"
+[4884] 2026/12/05 22:31:35.685032 [INF]   API Level:       5
+[4884] 2026/12/05 22:31:35.685035 [INF] -------------------------------------------
+[4884] 2026/12/05 22:31:35.685232 [INF] Took 568.458µs to start JetStream
+[4884] 2026/12/05 22:31:35.685276 [INF] Listening for client connections on 127.0.0.1:61171
+[4884] 2026/12/05 22:31:35.685281 [INF] TLS required for client connections
+[4884] 2026/12/05 22:31:35.685290 [INF] Server is ready
+[4869] 2026/12/05 22:31:35.776061 [WRN] Waiting for routing to be established...
+test sidecar::jwt_tests::restart_with_an_unchanged_account_jwt_keeps_the_resolver_claim ... ok
+[4902] 2026/12/05 22:31:35.782767 [INF] Starting nats-server
+[4902] 2026/12/05 22:31:35.784757 [INF]   Version:  2.15.3
+[4902] 2026/12/05 22:31:35.784774 [INF]   Git:      [not set]
+[4902] 2026/12/05 22:31:35.784778 [INF]   Cluster:  minga-test
+[4902] 2026/12/05 22:31:35.784782 [INF]   Name:     minga-2
+[4902] 2026/12/05 22:31:35.784788 [INF]   Node:     dCnd6u0M
+[4902] 2026/12/05 22:31:35.784792 [INF]   ID:       NCCHDQBO7ORBUYTHACAMDGEG7FS7KYKQIKOE2Z2RRGCEJ75OVFPD54GV
+[4902] 2026/12/05 22:31:35.784808 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmprltKMJ/nats/server.conf (sha256:4669e9e0e243aa6e8e04e0fc4765593c7e1dac771a6785981d658a68a7d14ae7)
+[4902] 2026/12/05 22:31:35.785045 [INF] Starting http monitor on 127.0.0.1:61138
+[4902] 2026/12/05 22:31:35.785123 [INF] Starting JetStream
+[4902] 2026/12/05 22:31:35.788759 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4902] 2026/12/05 22:31:35.788775 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4902] 2026/12/05 22:31:35.788779 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4902] 2026/12/05 22:31:35.788783 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4902] 2026/12/05 22:31:35.788787 [INF] 
+[4902] 2026/12/05 22:31:35.788794 [INF]          https://docs.nats.io/jetstream
+[4902] 2026/12/05 22:31:35.788868 [INF] 
+[4902] 2026/12/05 22:31:35.788877 [INF] ---------------- JETSTREAM ----------------
+[4902] 2026/12/05 22:31:35.788882 [INF]   Strict:          true
+[4902] 2026/12/05 22:31:35.788896 [INF]   Max Memory:      64.00 MB
+[4902] 2026/12/05 22:31:35.788900 [INF]   Max Storage:     8.00 GB
+[4902] 2026/12/05 22:31:35.788906 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmprltKMJ/nats/jetstream/jetstream"
+[4902] 2026/12/05 22:31:35.788913 [INF]   API Level:       5
+[4902] 2026/12/05 22:31:35.788917 [INF] -------------------------------------------
+[4902] 2026/12/05 22:31:35.789287 [INF] Starting JetStream cluster
+[4902] 2026/12/05 22:31:35.789298 [INF] Creating JetStream metadata controller
+[4902] 2026/12/05 22:31:35.817023 [INF] JetStream cluster bootstrapping
+[4902] 2026/12/05 22:31:35.834049 [INF] Took 48.825375ms to start JetStream
+[4902] 2026/12/05 22:31:35.834129 [INF] Listening for client connections on 127.0.0.1:61134
+[4902] 2026/12/05 22:31:35.834141 [INF] Server is ready
+[4902] 2026/12/05 22:31:35.834163 [INF] Cluster name is minga-test
+[4902] 2026/12/05 22:31:35.837903 [INF] Listening for route connections on 0.0.0.0:61142
+[4902] 2026/12/05 22:31:35.840499 [INF] 127.0.0.1:61141 - rid:8 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:35.841019 [INF] 127.0.0.1:61189 - rid:11 - Route connection created
+[4869] 2026/12/05 22:31:35.841163 [ERR] 127.0.0.1:61189 - rid:11 - authentication error
+[4869] 2026/12/05 22:31:35.842913 [INF] 127.0.0.1:61189 - rid:11 - Router connection closed: Authentication Failure
+[4869] 2026/12/05 22:31:35.841311 [INF] 127.0.0.1:61188 - rid:12 - Route connection created
+[4869] 2026/12/05 22:31:35.841410 [ERR] 127.0.0.1:61188 - rid:12 - authentication error
+[4869] 2026/12/05 22:31:35.842987 [INF] 127.0.0.1:61188 - rid:12 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:35.840835 [INF] 127.0.0.1:61141 - rid:9 - Route connection created (127.0.0.1:61141)
+[4902] 2026/12/05 22:31:35.843216 [ERR] 127.0.0.1:61141 - rid:9 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:35.843263 [INF] 127.0.0.1:61141 - rid:9 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4902] 2026/12/05 22:31:35.843238 [ERR] 127.0.0.1:61141 - rid:8 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:35.843329 [INF] 127.0.0.1:61141 - rid:8 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4915] 2026/12/05 22:31:35.863399 [INF] Starting nats-server
+[4915] 2026/12/05 22:31:35.863788 [INF]   Version:  2.15.3
+[4915] 2026/12/05 22:31:35.863797 [INF]   Git:      [not set]
+[4915] 2026/12/05 22:31:35.863804 [INF]   Name:     minga-1
+[4915] 2026/12/05 22:31:35.863812 [INF]   Node:     11lljj8r
+[4915] 2026/12/05 22:31:35.863819 [INF]   ID:       NDCU735ALWPNENKLHQQGZQCJX3ZNNEVCKR4WRVPMOVANUK5OHHMGWLZT
+[4915] 2026/12/05 22:31:35.863836 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/data/nats/server.conf (sha256:5b5548ad5721631572bcfa4f447a372b49e3389385f941448aeb5f71d6ccff9d)
+[4915] 2026/12/05 22:31:35.863844 [INF] Trusted Operators
+[4915] 2026/12/05 22:31:35.863848 [INF]   System  : ""
+[4915] 2026/12/05 22:31:35.863851 [INF]   Operator: "Minga"
+[4915] 2026/12/05 22:31:35.863856 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4915] 2026/12/05 22:31:35.863864 [INF]   Expires : Never
+[4915] 2026/12/05 22:31:35.864056 [INF] Starting http monitor on 127.0.0.1:61191
+[4915] 2026/12/05 22:31:35.864381 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/resolver
+[4915] 2026/12/05 22:31:35.864402 [INF] Starting JetStream
+[4915] 2026/12/05 22:31:35.867939 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4915] 2026/12/05 22:31:35.867955 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4915] 2026/12/05 22:31:35.867963 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4915] 2026/12/05 22:31:35.867970 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4915] 2026/12/05 22:31:35.868048 [INF] 
+[4915] 2026/12/05 22:31:35.868054 [INF]          https://docs.nats.io/jetstream
+[4915] 2026/12/05 22:31:35.868057 [INF] 
+[4915] 2026/12/05 22:31:35.868061 [INF] ---------------- JETSTREAM ----------------
+[4915] 2026/12/05 22:31:35.868071 [INF]   Strict:          true
+[4915] 2026/12/05 22:31:35.868081 [INF]   Max Memory:      64.00 MB
+[4915] 2026/12/05 22:31:35.868086 [INF]   Max Storage:     8.00 GB
+[4915] 2026/12/05 22:31:35.868090 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOlLbOB/data/nats/jetstream/jetstream"
+[4915] 2026/12/05 22:31:35.868094 [INF]   API Level:       5
+[4915] 2026/12/05 22:31:35.868097 [INF] -------------------------------------------
+[4915] 2026/12/05 22:31:35.868336 [INF] Took 3.926958ms to start JetStream
+[4915] 2026/12/05 22:31:35.868399 [INF] Listening for client connections on 127.0.0.1:61190
+[4915] 2026/12/05 22:31:35.868408 [INF] TLS required for client connections
+[4915] 2026/12/05 22:31:35.868415 [INF] Server is ready
+[4869] 2026/12/05 22:31:35.879343 [ERR] 127.0.0.1:61143 - rid:8 - TLS route handshake error: read tcp 127.0.0.1:61174->127.0.0.1:61143: read: connection reset by peer
+[4869] 2026/12/05 22:31:35.879371 [INF] 127.0.0.1:61143 - rid:8 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61143
+[4869] 2026/12/05 22:31:35.879415 [ERR] 127.0.0.1:61143 - rid:9 - TLS route handshake error: read tcp 127.0.0.1:61175->127.0.0.1:61143: read: connection reset by peer
+[4869] 2026/12/05 22:31:35.879447 [INF] 127.0.0.1:61143 - rid:9 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61143
+[4923] 2026/12/05 22:31:35.888099 [INF] Starting nats-server
+[4923] 2026/12/05 22:31:35.888180 [INF]   Version:  2.15.3
+[4923] 2026/12/05 22:31:35.888186 [INF]   Git:      [not set]
+[4923] 2026/12/05 22:31:35.888190 [INF]   Cluster:  minga-test
+[4923] 2026/12/05 22:31:35.888193 [INF]   Name:     minga-3
+[4923] 2026/12/05 22:31:35.888197 [INF]   Node:     dGQUVNbB
+[4923] 2026/12/05 22:31:35.888201 [INF]   ID:       NB4A3I6MC6VVL5EJUIRSDOYNWI6YRKMPNUA6WGNNKMY7CRFMR2FC3UZI
+[4923] 2026/12/05 22:31:35.888219 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpd9FQUV/nats/server.conf (sha256:4eb01d88c2cf33c4c1a96455de825fbe646478bfe066e4b54da1352324c66489)
+[4923] 2026/12/05 22:31:35.888532 [INF] Starting http monitor on 127.0.0.1:61139
+[4923] 2026/12/05 22:31:35.888619 [INF] Starting JetStream
+[4923] 2026/12/05 22:31:35.888791 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4923] 2026/12/05 22:31:35.888797 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4923] 2026/12/05 22:31:35.888801 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4923] 2026/12/05 22:31:35.888805 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4923] 2026/12/05 22:31:35.888809 [INF] 
+[4923] 2026/12/05 22:31:35.888812 [INF]          https://docs.nats.io/jetstream
+[4923] 2026/12/05 22:31:35.888815 [INF] 
+[4923] 2026/12/05 22:31:35.888818 [INF] ---------------- JETSTREAM ----------------
+[4923] 2026/12/05 22:31:35.888821 [INF]   Strict:          true
+[4923] 2026/12/05 22:31:35.888834 [INF]   Max Memory:      64.00 MB
+[4923] 2026/12/05 22:31:35.888838 [INF]   Max Storage:     8.00 GB
+[4923] 2026/12/05 22:31:35.888841 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpd9FQUV/nats/jetstream/jetstream"
+[4923] 2026/12/05 22:31:35.888847 [INF]   API Level:       5
+[4923] 2026/12/05 22:31:35.888850 [INF] -------------------------------------------
+[4923] 2026/12/05 22:31:35.889127 [INF] Starting JetStream cluster
+[4923] 2026/12/05 22:31:35.889133 [INF] Creating JetStream metadata controller
+[4923] 2026/12/05 22:31:35.890233 [INF] JetStream cluster bootstrapping
+[4923] 2026/12/05 22:31:35.897996 [INF] Took 9.36825ms to start JetStream
+[4923] 2026/12/05 22:31:35.898067 [INF] Listening for client connections on 127.0.0.1:61135
+[4923] 2026/12/05 22:31:35.898080 [INF] Server is ready
+[4923] 2026/12/05 22:31:35.898093 [INF] Cluster name is minga-test
+[4923] 2026/12/05 22:31:35.898232 [INF] Listening for route connections on 0.0.0.0:61143
+[4923] 2026/12/05 22:31:35.899567 [INF] 127.0.0.1:61141 - rid:8 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:35.899852 [INF] 127.0.0.1:61198 - rid:14 - Route connection created
+[4923] 2026/12/05 22:31:35.899885 [INF] 127.0.0.1:61141 - rid:9 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:35.900222 [INF] 127.0.0.1:61197 - rid:13 - Route connection created
+[4923] 2026/12/05 22:31:35.901208 [INF] 127.0.0.1:61141 - rid:10 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:35.901517 [INF] 127.0.0.1:61199 - rid:15 - Route connection created
+[4923] 2026/12/05 22:31:35.902678 [INF] 127.0.0.1:61141 - rid:11 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:35.903017 [INF] 127.0.0.1:61200 - rid:16 - Route connection created
+[4931] 2026/12/05 22:31:35.919045 [INF] Starting nats-server
+[4931] 2026/12/05 22:31:35.919132 [INF]   Version:  2.15.3
+[4931] 2026/12/05 22:31:35.919139 [INF]   Git:      [not set]
+[4931] 2026/12/05 22:31:35.919143 [INF]   Name:     minga-1
+[4931] 2026/12/05 22:31:35.919147 [INF]   Node:     11lljj8r
+[4931] 2026/12/05 22:31:35.919150 [INF]   ID:       NC6USPG365NRXLR2OW774SETM55PJRKPM4VKDB6W3ERSN37KJQJMFHVF
+[4931] 2026/12/05 22:31:35.919163 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/data/nats/server.conf (sha256:425a8e4b17bcaf0526670d14ce91961cb80a40b953e5156c885d9787aba7ac4b)
+[4931] 2026/12/05 22:31:35.919171 [INF] Trusted Operators
+[4931] 2026/12/05 22:31:35.919175 [INF]   System  : ""
+[4931] 2026/12/05 22:31:35.919178 [INF]   Operator: "Minga"
+[4931] 2026/12/05 22:31:35.919183 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4931] 2026/12/05 22:31:35.919195 [INF]   Expires : Never
+[4931] 2026/12/05 22:31:35.919430 [INF] Starting http monitor on 127.0.0.1:61202
+[4931] 2026/12/05 22:31:35.919560 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/resolver
+[4931] 2026/12/05 22:31:35.919571 [INF] Starting JetStream
+[4931] 2026/12/05 22:31:35.919843 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4931] 2026/12/05 22:31:35.919850 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4931] 2026/12/05 22:31:35.919853 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4931] 2026/12/05 22:31:35.919857 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4931] 2026/12/05 22:31:35.919860 [INF] 
+[4931] 2026/12/05 22:31:35.919863 [INF]          https://docs.nats.io/jetstream
+[4931] 2026/12/05 22:31:35.919866 [INF] 
+[4931] 2026/12/05 22:31:35.919870 [INF] ---------------- JETSTREAM ----------------
+[4931] 2026/12/05 22:31:35.919872 [INF]   Strict:          true
+[4931] 2026/12/05 22:31:35.919880 [INF]   Max Memory:      64.00 MB
+[4931] 2026/12/05 22:31:35.919884 [INF]   Max Storage:     8.00 GB
+[4931] 2026/12/05 22:31:35.919888 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpjkHcSN/data/nats/jetstream/jetstream"
+[4931] 2026/12/05 22:31:35.919894 [INF]   API Level:       5
+[4931] 2026/12/05 22:31:35.919897 [INF] -------------------------------------------
+[4931] 2026/12/05 22:31:35.920063 [INF] Took 487µs to start JetStream
+[4931] 2026/12/05 22:31:35.920095 [INF] Listening for client connections on 127.0.0.1:61201
+[4931] 2026/12/05 22:31:35.920100 [INF] TLS required for client connections
+[4931] 2026/12/05 22:31:35.920111 [INF] Server is ready
+[4902] 2026/12/05 22:31:35.936233 [WRN] Waiting for routing to be established...
+[4915] 2026/12/05 22:31:35.958230 [ERR] 127.0.0.1:61204 - cid:5 - TLS handshake error: EOF
+[4869] 2026/12/05 22:31:35.978711 [WRN] JetStream has not established contact with a meta leader
+[4944] 2026/12/05 22:31:35.992369 [INF] Starting nats-server
+[4944] 2026/12/05 22:31:35.995739 [INF]   Version:  2.15.3
+[4944] 2026/12/05 22:31:35.995762 [INF]   Git:      [not set]
+[4944] 2026/12/05 22:31:35.995768 [INF]   Cluster:  minga-test
+[4944] 2026/12/05 22:31:35.995773 [INF]   Name:     minga-4
+[4944] 2026/12/05 22:31:35.995789 [INF]   Node:     QAie30p1
+[4944] 2026/12/05 22:31:35.995792 [INF]   ID:       NB37NDMGBRDYCHEVXP32TK23E34WEMXEVLRBFG4YPJC4XBTXEHZCECGB
+[4944] 2026/12/05 22:31:35.995810 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmp3lJz4E/nats/server.conf (sha256:c2adcec1febc6b0246a1e4e23f2cc1e764483dd629abbd982178756d9bcc0fc6)
+[4944] 2026/12/05 22:31:35.996092 [INF] Starting http monitor on 127.0.0.1:61140
+[4944] 2026/12/05 22:31:35.996176 [INF] Starting JetStream
+[4944] 2026/12/05 22:31:35.999930 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4944] 2026/12/05 22:31:35.999943 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4944] 2026/12/05 22:31:35.999947 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4944] 2026/12/05 22:31:35.999950 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4944] 2026/12/05 22:31:35.999954 [INF] 
+[4944] 2026/12/05 22:31:35.999957 [INF]          https://docs.nats.io/jetstream
+[4944] 2026/12/05 22:31:35.999960 [INF] 
+[4944] 2026/12/05 22:31:35.999963 [INF] ---------------- JETSTREAM ----------------
+[4944] 2026/12/05 22:31:35.999966 [INF]   Strict:          true
+[4944] 2026/12/05 22:31:35.999977 [INF]   Max Memory:      64.00 MB
+[4944] 2026/12/05 22:31:35.999981 [INF]   Max Storage:     8.00 GB
+[4944] 2026/12/05 22:31:35.999985 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmp3lJz4E/nats/jetstream/jetstream"
+[4944] 2026/12/05 22:31:35.999992 [INF]   API Level:       5
+[4944] 2026/12/05 22:31:35.999996 [INF] -------------------------------------------
+[4923] 2026/12/05 22:31:36.000148 [WRN] Waiting for routing to be established...
+[4923] 2026/12/05 22:31:36.000241 [WRN] JetStream has not established contact with a meta leader
+[4944] 2026/12/05 22:31:36.000325 [INF] Starting JetStream cluster
+[4944] 2026/12/05 22:31:36.000335 [INF] Creating JetStream metadata controller
+[4944] 2026/12/05 22:31:36.001802 [INF] JetStream cluster bootstrapping
+[4931] 2026/12/05 22:31:36.013942 [ERR] 127.0.0.1:61209 - cid:5 - TLS handshake error: EOF
+[4944] 2026/12/05 22:31:36.019312 [INF] Took 19.575666ms to start JetStream
+[4944] 2026/12/05 22:31:36.019402 [INF] Listening for client connections on 127.0.0.1:61136
+[4944] 2026/12/05 22:31:36.019416 [INF] Server is ready
+[4944] 2026/12/05 22:31:36.019428 [INF] Cluster name is minga-test
+[4944] 2026/12/05 22:31:36.019607 [INF] Listening for route connections on 0.0.0.0:61144
+[4944] 2026/12/05 22:31:36.024176 [INF] 127.0.0.1:61141 - rid:8 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:36.024479 [INF] 127.0.0.1:61215 - rid:18 - Route connection created
+[4869] 2026/12/05 22:31:36.024904 [INF] 127.0.0.1:61214 - rid:17 - Route connection created
+[4944] 2026/12/05 22:31:36.024596 [INF] 127.0.0.1:61141 - rid:9 - Route connection created (127.0.0.1:61141)
+[4944] 2026/12/05 22:31:36.026892 [INF] 127.0.0.1:61141 - rid:11 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:36.027295 [INF] 127.0.0.1:61218 - rid:19 - Route connection created
+[4923] 2026/12/05 22:31:36.027780 [INF] 127.0.0.1:61144 - rid:14 - Route connection created (127.0.0.1:61144)
+[4944] 2026/12/05 22:31:36.028144 [INF] 127.0.0.1:61217 - rid:10 - Route connection created
+[4923] 2026/12/05 22:31:36.027876 [INF] 127.0.0.1:61144 - rid:13 - Route connection created (127.0.0.1:61144)
+[4923] 2026/12/05 22:31:36.029416 [INF] 127.0.0.1:61144 - rid:15 - Route connection created (127.0.0.1:61144)
+[4944] 2026/12/05 22:31:36.028210 [INF] 127.0.0.1:61216 - rid:12 - Route connection created
+[4869] 2026/12/05 22:31:36.028998 [INF] 127.0.0.1:61219 - rid:20 - Route connection created
+[4944] 2026/12/05 22:31:36.028664 [INF] 127.0.0.1:61141 - rid:13 - Route connection created (127.0.0.1:61141)
+[4944] 2026/12/05 22:31:36.029714 [INF] 127.0.0.1:61220 - rid:14 - Route connection created
+[4944] 2026/12/05 22:31:36.031139 [INF] 127.0.0.1:61221 - rid:15 - Route connection created
+[4923] 2026/12/05 22:31:36.030834 [INF] 127.0.0.1:61144 - rid:16 - Route connection created (127.0.0.1:61144)
+test deploy::tests::a_deploy_stores_the_labels_of_the_objects_the_stack_owns ... ok
+test sidecar::jwt_tests::restart_accepts_a_changed_manager_credentials_file ... ok
+[4944] 2026/12/05 22:31:36.119767 [WRN] Waiting for routing to be established...
+[4944] 2026/12/05 22:31:36.120826 [WRN] JetStream has not established contact with a meta leader
+test sidecar::jwt_tests::restart_accepts_a_signer_added_by_a_rotated_account_jwt ... ok
+[4965] 2026/12/05 22:31:36.217361 [INF] Starting nats-server
+[4965] 2026/12/05 22:31:36.218781 [INF]   Version:  2.15.3
+[4965] 2026/12/05 22:31:36.218795 [INF]   Git:      [not set]
+[4965] 2026/12/05 22:31:36.218801 [INF]   Cluster:  minga-test
+[4965] 2026/12/05 22:31:36.218805 [INF]   Name:     minga-1
+[4965] 2026/12/05 22:31:36.218813 [INF]   Node:     11lljj8r
+[4965] 2026/12/05 22:31:36.218817 [INF]   ID:       NBA3YTDBRQBMNQ3DUFGISG7JIAQWY7VOBLXG343MATRPOMPCSTAHFI5C
+[4965] 2026/12/05 22:31:36.218834 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmplqBsBT/nats/server.conf (sha256:62d06412440a9fe52fba017c8e70693cd9343f538a35833f4f5dc6610bc1c785)
+[4965] 2026/12/05 22:31:36.219149 [INF] Starting http monitor on 127.0.0.1:61124
+[4965] 2026/12/05 22:31:36.219229 [INF] Starting JetStream
+[4965] 2026/12/05 22:31:36.219411 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4965] 2026/12/05 22:31:36.219417 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4965] 2026/12/05 22:31:36.219421 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4965] 2026/12/05 22:31:36.219424 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4965] 2026/12/05 22:31:36.219428 [INF] 
+[4965] 2026/12/05 22:31:36.219431 [INF]          https://docs.nats.io/jetstream
+[4965] 2026/12/05 22:31:36.219434 [INF] 
+[4965] 2026/12/05 22:31:36.219437 [INF] ---------------- JETSTREAM ----------------
+[4965] 2026/12/05 22:31:36.219442 [INF]   Strict:          true
+[4965] 2026/12/05 22:31:36.219450 [INF]   Max Memory:      64.00 MB
+[4965] 2026/12/05 22:31:36.219455 [INF]   Max Storage:     8.00 GB
+[4965] 2026/12/05 22:31:36.219458 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmplqBsBT/nats/jetstream/jetstream"
+[4965] 2026/12/05 22:31:36.219461 [INF]   API Level:       5
+[4965] 2026/12/05 22:31:36.219464 [INF] -------------------------------------------
+[4965] 2026/12/05 22:31:36.219821 [INF] Starting JetStream cluster
+[4965] 2026/12/05 22:31:36.219828 [INF] Creating JetStream metadata controller
+[4965] 2026/12/05 22:31:36.223716 [INF] JetStream cluster bootstrapping
+[4965] 2026/12/05 22:31:36.241966 [INF] Took 22.729208ms to start JetStream
+[4965] 2026/12/05 22:31:36.242056 [INF] Listening for client connections on 127.0.0.1:61121
+[4965] 2026/12/05 22:31:36.242071 [INF] Server is ready
+[4965] 2026/12/05 22:31:36.242081 [INF] Cluster name is minga-test
+[4965] 2026/12/05 22:31:36.242202 [INF] Listening for route connections on 0.0.0.0:61127
+[4965] 2026/12/05 22:31:36.321283 [ERR] 127.0.0.1:61128 - rid:9 - TLS route handshake error: read tcp 127.0.0.1:61249->127.0.0.1:61128: read: connection reset by peer
+[4965] 2026/12/05 22:31:36.321308 [INF] 127.0.0.1:61128 - rid:9 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61128
+[4965] 2026/12/05 22:31:36.321292 [ERR] 127.0.0.1:61128 - rid:8 - TLS route handshake error: read tcp 127.0.0.1:61247->127.0.0.1:61128: read: connection reset by peer
+[4965] 2026/12/05 22:31:36.321365 [INF] 127.0.0.1:61128 - rid:8 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61128
+[4971] 2026/12/05 22:31:36.330016 [INF] Starting nats-server
+[4971] 2026/12/05 22:31:36.330125 [INF]   Version:  2.15.3
+[4971] 2026/12/05 22:31:36.330134 [INF]   Git:      [not set]
+[4971] 2026/12/05 22:31:36.330138 [INF]   Cluster:  minga-test
+[4971] 2026/12/05 22:31:36.330142 [INF]   Name:     minga-2
+[4971] 2026/12/05 22:31:36.330147 [INF]   Node:     dCnd6u0M
+[4971] 2026/12/05 22:31:36.330150 [INF]   ID:       NDFXIEMDGEZSOVQRAXZKRS3OQ67NQL5A3CTFPWJ76S6WSV3FTSGGPXRK
+[4971] 2026/12/05 22:31:36.330167 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOdYfzB/nats/server.conf (sha256:d59ee4477588adb17a8720d855a279438bdabfc831871e4654d0f57289a6a7e7)
+[4971] 2026/12/05 22:31:36.330446 [INF] Starting http monitor on 127.0.0.1:61125
+[4971] 2026/12/05 22:31:36.330528 [INF] Starting JetStream
+[4971] 2026/12/05 22:31:36.330708 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4971] 2026/12/05 22:31:36.330714 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4971] 2026/12/05 22:31:36.330722 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4971] 2026/12/05 22:31:36.330726 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4971] 2026/12/05 22:31:36.330729 [INF] 
+[4971] 2026/12/05 22:31:36.330733 [INF]          https://docs.nats.io/jetstream
+[4971] 2026/12/05 22:31:36.330736 [INF] 
+[4971] 2026/12/05 22:31:36.330739 [INF] ---------------- JETSTREAM ----------------
+[4971] 2026/12/05 22:31:36.330741 [INF]   Strict:          true
+[4971] 2026/12/05 22:31:36.330749 [INF]   Max Memory:      64.00 MB
+[4971] 2026/12/05 22:31:36.330753 [INF]   Max Storage:     8.00 GB
+[4971] 2026/12/05 22:31:36.330756 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpOdYfzB/nats/jetstream/jetstream"
+[4971] 2026/12/05 22:31:36.330762 [INF]   API Level:       5
+[4971] 2026/12/05 22:31:36.330765 [INF] -------------------------------------------
+[4971] 2026/12/05 22:31:36.331054 [INF] Starting JetStream cluster
+[4971] 2026/12/05 22:31:36.331060 [INF] Creating JetStream metadata controller
+[4971] 2026/12/05 22:31:36.332234 [INF] JetStream cluster bootstrapping
+[4971] 2026/12/05 22:31:36.342449 [INF] Took 11.913166ms to start JetStream
+[4971] 2026/12/05 22:31:36.342526 [INF] Listening for client connections on 127.0.0.1:61122
+[4971] 2026/12/05 22:31:36.342536 [INF] Server is ready
+[4971] 2026/12/05 22:31:36.342544 [INF] Cluster name is minga-test
+[4971] 2026/12/05 22:31:36.342660 [INF] Listening for route connections on 0.0.0.0:61128
+[4965] 2026/12/05 22:31:36.343394 [WRN] Waiting for routing to be established...
+[4971] 2026/12/05 22:31:36.344275 [INF] 127.0.0.1:61127 - rid:8 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.344446 [INF] 127.0.0.1:61255 - rid:13 - Route connection created
+[4971] 2026/12/05 22:31:36.344571 [INF] 127.0.0.1:61127 - rid:9 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.344768 [INF] 127.0.0.1:61257 - rid:14 - Route connection created
+[4971] 2026/12/05 22:31:36.346183 [INF] 127.0.0.1:61127 - rid:12 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.346370 [INF] 127.0.0.1:61258 - rid:15 - Route connection created
+[4971] 2026/12/05 22:31:36.347389 [INF] 127.0.0.1:61127 - rid:13 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.347572 [INF] 127.0.0.1:61259 - rid:16 - Route connection created
+[4965] 2026/12/05 22:31:36.429244 [ERR] 127.0.0.1:61129 - rid:11 - TLS route handshake error: read tcp 127.0.0.1:61246->127.0.0.1:61129: read: connection reset by peer
+[4971] 2026/12/05 22:31:36.429265 [ERR] 127.0.0.1:61129 - rid:11 - TLS route handshake error: read tcp 127.0.0.1:61254->127.0.0.1:61129: read: connection reset by peer
+[4965] 2026/12/05 22:31:36.429280 [INF] 127.0.0.1:61129 - rid:11 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:36.429292 [INF] 127.0.0.1:61129 - rid:11 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61129
+[4965] 2026/12/05 22:31:36.429317 [ERR] 127.0.0.1:61129 - rid:10 - TLS route handshake error: read tcp 127.0.0.1:61248->127.0.0.1:61129: read: connection reset by peer
+[4971] 2026/12/05 22:31:36.429328 [ERR] 127.0.0.1:61129 - rid:10 - TLS route handshake error: read tcp 127.0.0.1:61256->127.0.0.1:61129: read: connection reset by peer
+[4965] 2026/12/05 22:31:36.429340 [INF] 127.0.0.1:61129 - rid:10 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:36.429355 [INF] 127.0.0.1:61129 - rid:10 - Router connection closed: TLS Handshake Failure - Host: 127.0.0.1:61129
+[4944] 2026/12/05 22:31:36.434684 [INF] JetStream cluster new metadata leader: minga-1/minga-test
+[4974] 2026/12/05 22:31:36.438410 [INF] Starting nats-server
+[4974] 2026/12/05 22:31:36.438598 [INF]   Version:  2.15.3
+[4974] 2026/12/05 22:31:36.438612 [INF]   Git:      [not set]
+[4974] 2026/12/05 22:31:36.438620 [INF]   Cluster:  minga-test
+[4923] 2026/12/05 22:31:36.438626 [INF] JetStream cluster new metadata leader: minga-1/minga-test
+[4974] 2026/12/05 22:31:36.438672 [INF]   Name:     minga-3
+[4974] 2026/12/05 22:31:36.438681 [INF]   Node:     dGQUVNbB
+[4974] 2026/12/05 22:31:36.438685 [INF]   ID:       NAZULC35BSVG5LKPUDZV5RHZX6Y4GXURCMSRNNEXCKECFJAWKAQEJ3JP
+[4974] 2026/12/05 22:31:36.438701 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpICdVHA/nats/server.conf (sha256:f2f081dfd6aa4ef9a5e9a0aea49b6bf46575718fa71f780e05ad2abc3bbdec99)
+[4974] 2026/12/05 22:31:36.438980 [INF] Starting http monitor on 127.0.0.1:61126
+[4974] 2026/12/05 22:31:36.439069 [INF] Starting JetStream
+[4974] 2026/12/05 22:31:36.439240 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4974] 2026/12/05 22:31:36.442648 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4974] 2026/12/05 22:31:36.442662 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4974] 2026/12/05 22:31:36.442668 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4974] 2026/12/05 22:31:36.442674 [INF] 
+[4974] 2026/12/05 22:31:36.442679 [INF]          https://docs.nats.io/jetstream
+[4974] 2026/12/05 22:31:36.442685 [INF] 
+[4974] 2026/12/05 22:31:36.442690 [INF] ---------------- JETSTREAM ----------------
+[4974] 2026/12/05 22:31:36.442695 [INF]   Strict:          true
+[4974] 2026/12/05 22:31:36.442709 [INF]   Max Memory:      64.00 MB
+[4974] 2026/12/05 22:31:36.442717 [INF]   Max Storage:     8.00 GB
+[4974] 2026/12/05 22:31:36.442723 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmpICdVHA/nats/jetstream/jetstream"
+[4974] 2026/12/05 22:31:36.442736 [INF]   API Level:       5
+[4974] 2026/12/05 22:31:36.442741 [INF] -------------------------------------------
+[4974] 2026/12/05 22:31:36.443166 [INF] Starting JetStream cluster
+[4974] 2026/12/05 22:31:36.443172 [INF] Creating JetStream metadata controller
+[4971] 2026/12/05 22:31:36.443291 [WRN] Waiting for routing to be established...
+[4971] 2026/12/05 22:31:36.443359 [WRN] JetStream has not established contact with a meta leader
+[4965] 2026/12/05 22:31:36.445510 [WRN] JetStream has not established contact with a meta leader
+[4869] 2026/12/05 22:31:36.448269 [INF] Self is new JetStream cluster metadata leader
+[4974] 2026/12/05 22:31:36.463103 [INF] JetStream cluster bootstrapping
+[4974] 2026/12/05 22:31:36.480318 [INF] Took 41.240209ms to start JetStream
+[4974] 2026/12/05 22:31:36.485038 [INF] Listening for client connections on 127.0.0.1:61123
+[4974] 2026/12/05 22:31:36.489004 [INF] Server is ready
+[4974] 2026/12/05 22:31:36.489024 [INF] Cluster name is minga-test
+[4974] 2026/12/05 22:31:36.489164 [INF] Listening for route connections on 0.0.0.0:61129
+[4974] 2026/12/05 22:31:36.490571 [INF] 127.0.0.1:61127 - rid:8 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.490727 [INF] 127.0.0.1:61265 - rid:18 - Route connection created
+[4965] 2026/12/05 22:31:36.491061 [INF] 127.0.0.1:61267 - rid:17 - Route connection created
+[4974] 2026/12/05 22:31:36.490871 [INF] 127.0.0.1:61127 - rid:9 - Route connection created (127.0.0.1:61127)
+[4974] 2026/12/05 22:31:36.490880 [INF] 127.0.0.1:61128 - rid:11 - Route connection created (127.0.0.1:61128)
+[4974] 2026/12/05 22:31:36.491274 [INF] 127.0.0.1:61128 - rid:10 - Route connection created (127.0.0.1:61128)
+[4971] 2026/12/05 22:31:36.491074 [INF] 127.0.0.1:61264 - rid:15 - Route connection created
+[4971] 2026/12/05 22:31:36.491462 [INF] 127.0.0.1:61266 - rid:16 - Route connection created
+[4974] 2026/12/05 22:31:36.492990 [INF] 127.0.0.1:61127 - rid:12 - Route connection created (127.0.0.1:61127)
+[4965] 2026/12/05 22:31:36.493161 [INF] 127.0.0.1:61269 - rid:19 - Route connection created
+[4965] 2026/12/05 22:31:36.494446 [INF] 127.0.0.1:61270 - rid:20 - Route connection created
+[4971] 2026/12/05 22:31:36.493474 [INF] 127.0.0.1:61268 - rid:17 - Route connection created
+[4971] 2026/12/05 22:31:36.494803 [INF] 127.0.0.1:61271 - rid:18 - Route connection created
+[4974] 2026/12/05 22:31:36.493302 [INF] 127.0.0.1:61128 - rid:13 - Route connection created (127.0.0.1:61128)
+[4974] 2026/12/05 22:31:36.494263 [INF] 127.0.0.1:61127 - rid:14 - Route connection created (127.0.0.1:61127)
+[4974] 2026/12/05 22:31:36.494588 [INF] 127.0.0.1:61128 - rid:15 - Route connection created (127.0.0.1:61128)
+[4974] 2026/12/05 22:31:36.582388 [WRN] Waiting for routing to be established...
+[4974] 2026/12/05 22:31:36.582516 [WRN] JetStream has not established contact with a meta leader
+[4971] 2026/12/05 22:31:36.640165 [INF] JetStream cluster new metadata leader: minga-3/minga-test
+[4965] 2026/12/05 22:31:36.645174 [INF] JetStream cluster new metadata leader: minga-3/minga-test
+[4974] 2026/12/05 22:31:36.655554 [INF] Self is new JetStream cluster metadata leader
+[4978] 2026/12/05 22:31:36.785360 [INF] Starting nats-server
+[4978] 2026/12/05 22:31:36.785470 [INF]   Version:  2.15.3
+[4978] 2026/12/05 22:31:36.785477 [INF]   Git:      [not set]
+[4978] 2026/12/05 22:31:36.785482 [INF]   Name:     minga-1
+[4978] 2026/12/05 22:31:36.785488 [INF]   Node:     11lljj8r
+[4978] 2026/12/05 22:31:36.785492 [INF]   ID:       NBWNJYOKQP2CYM7BZNVX5WTD6JTFMDBCQ6ONOXVFYFGXQ7DA7XR5MC7G
+[4978] 2026/12/05 22:31:36.785511 [INF] Using configuration file: /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/data/nats/server.conf (sha256:faea3ba5da8f5fe3ec861fd13544ee489092b798378467885435d723b6af7eea)
+[4978] 2026/12/05 22:31:36.785520 [INF] Trusted Operators
+[4978] 2026/12/05 22:31:36.785525 [INF]   System  : ""
+[4978] 2026/12/05 22:31:36.785529 [INF]   Operator: "Minga"
+[4978] 2026/12/05 22:31:36.785533 [INF]   Issued  : 2026-12-05 22:31:35 +0100 CET
+[4978] 2026/12/05 22:31:36.785549 [INF]   Expires : Never
+[4978] 2026/12/05 22:31:36.785792 [INF] Starting http monitor on 127.0.0.1:61278
+[4978] 2026/12/05 22:31:36.785890 [INF] Managing all jwt in exclusive directory /var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/resolver
+[4978] 2026/12/05 22:31:36.785928 [INF] Starting JetStream
+[4978] 2026/12/05 22:31:36.786247 [INF]     _ ___ _____ ___ _____ ___ ___   _   __  __
+[4978] 2026/12/05 22:31:36.786253 [INF]  _ | | __|_   _/ __|_   _| _ \ __| /_\ |  \/  |
+[4978] 2026/12/05 22:31:36.786256 [INF] | || | _|  | | \__ \ | | |   / _| / _ \| |\/| |
+[4978] 2026/12/05 22:31:36.786260 [INF]  \__/|___| |_| |___/ |_| |_|_\___/_/ \_\_|  |_|
+[4978] 2026/12/05 22:31:36.786263 [INF] 
+[4978] 2026/12/05 22:31:36.786267 [INF]          https://docs.nats.io/jetstream
+[4978] 2026/12/05 22:31:36.786270 [INF] 
+[4978] 2026/12/05 22:31:36.786274 [INF] ---------------- JETSTREAM ----------------
+[4978] 2026/12/05 22:31:36.786277 [INF]   Strict:          true
+[4978] 2026/12/05 22:31:36.786286 [INF]   Max Memory:      64.00 MB
+[4978] 2026/12/05 22:31:36.786290 [INF]   Max Storage:     8.00 GB
+[4978] 2026/12/05 22:31:36.786294 [INF]   Store Directory: "/var/folders/24/wlt58ddx4l74l96pl4znxsv40000gp/T/.tmphp5beo/data/nats/jetstream/jetstream"
+[4978] 2026/12/05 22:31:36.786297 [INF]   API Level:       5
+[4978] 2026/12/05 22:31:36.786301 [INF] -------------------------------------------
+[4978] 2026/12/05 22:31:36.786528 [INF] Took 592.667µs to start JetStream
+[4978] 2026/12/05 22:31:36.786562 [INF] Listening for client connections on 127.0.0.1:61277
+[4978] 2026/12/05 22:31:36.786568 [INF] TLS required for client connections
+[4978] 2026/12/05 22:31:36.786575 [INF] Server is ready
+test sidecar::jwt_tests::restart_keeps_a_newer_resolver_claim_pushed_at_runtime ... ok
+[4869] 2026/12/05 22:31:36.890628 [INF] 127.0.0.1:61143 - rid:21 - Route connection created (127.0.0.1:61143)
+[4923] 2026/12/05 22:31:36.890966 [INF] 127.0.0.1:61281 - rid:17 - Route connection created
+[4869] 2026/12/05 22:31:36.891232 [INF] 127.0.0.1:61143 - rid:21 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61143
+[4923] 2026/12/05 22:31:36.891380 [INF] 127.0.0.1:61281 - rid:17 - Router connection closed: Client Closed
+[4869] 2026/12/05 22:31:36.908491 [INF] 127.0.0.1:61143 - rid:22 - Route connection created (127.0.0.1:61143)
+[4923] 2026/12/05 22:31:36.908821 [INF] 127.0.0.1:61282 - rid:18 - Route connection created
+[4869] 2026/12/05 22:31:36.909000 [INF] 127.0.0.1:61143 - rid:22 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61143
+[4923] 2026/12/05 22:31:36.909139 [INF] 127.0.0.1:61282 - rid:18 - Router connection closed: Client Closed
+[4902] 2026/12/05 22:31:36.929910 [INF] 127.0.0.1:61141 - rid:11 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:36.930510 [INF] 127.0.0.1:61283 - rid:23 - Route connection created
+[4869] 2026/12/05 22:31:36.930623 [ERR] 127.0.0.1:61283 - rid:23 - authentication error
+[4869] 2026/12/05 22:31:36.930653 [INF] 127.0.0.1:61283 - rid:23 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:36.930872 [ERR] 127.0.0.1:61141 - rid:11 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:36.930893 [INF] 127.0.0.1:61141 - rid:11 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4902] 2026/12/05 22:31:36.934622 [INF] 127.0.0.1:61141 - rid:12 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:36.935188 [INF] 127.0.0.1:61284 - rid:24 - Route connection created
+[4869] 2026/12/05 22:31:36.935238 [ERR] 127.0.0.1:61284 - rid:24 - authentication error
+[4869] 2026/12/05 22:31:36.935253 [INF] 127.0.0.1:61284 - rid:24 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:36.935463 [ERR] 127.0.0.1:61141 - rid:12 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:36.935479 [INF] 127.0.0.1:61141 - rid:12 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4965] 2026/12/05 22:31:37.362316 [INF] 127.0.0.1:61128 - rid:21 - Route connection created (127.0.0.1:61128)
+[4971] 2026/12/05 22:31:37.362492 [INF] 127.0.0.1:61285 - rid:19 - Route connection created
+[4965] 2026/12/05 22:31:37.362597 [INF] 127.0.0.1:61128 - rid:21 - Router connection closed: Duplicate Route - Remote: minga-2, Host: 127.0.0.1:61128
+[4971] 2026/12/05 22:31:37.362668 [INF] 127.0.0.1:61285 - rid:19 - Router connection closed: Client Closed
+[4965] 2026/12/05 22:31:37.422729 [INF] 127.0.0.1:61128 - rid:22 - Route connection created (127.0.0.1:61128)
+[4971] 2026/12/05 22:31:37.422947 [INF] 127.0.0.1:61286 - rid:20 - Route connection created
+[4965] 2026/12/05 22:31:37.423067 [INF] 127.0.0.1:61128 - rid:22 - Router connection closed: Duplicate Route - Remote: minga-2, Host: 127.0.0.1:61128
+[4971] 2026/12/05 22:31:37.423147 [INF] 127.0.0.1:61286 - rid:20 - Router connection closed: Client Closed
+[4965] 2026/12/05 22:31:37.430905 [INF] 127.0.0.1:61129 - rid:23 - Route connection created (127.0.0.1:61129)
+[4974] 2026/12/05 22:31:37.431097 [INF] 127.0.0.1:61287 - rid:17 - Route connection created
+[4965] 2026/12/05 22:31:37.431301 [INF] 127.0.0.1:61129 - rid:23 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61129
+[4974] 2026/12/05 22:31:37.431397 [INF] 127.0.0.1:61287 - rid:17 - Router connection closed: Client Closed
+[4965] 2026/12/05 22:31:37.442470 [INF] 127.0.0.1:61129 - rid:24 - Route connection created (127.0.0.1:61129)
+[4974] 2026/12/05 22:31:37.442658 [INF] 127.0.0.1:61288 - rid:18 - Route connection created
+[4965] 2026/12/05 22:31:37.442766 [INF] 127.0.0.1:61129 - rid:24 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61129
+[4974] 2026/12/05 22:31:37.442845 [INF] 127.0.0.1:61288 - rid:18 - Router connection closed: Client Closed
+[4971] 2026/12/05 22:31:37.450696 [INF] 127.0.0.1:61129 - rid:21 - Route connection created (127.0.0.1:61129)
+[4974] 2026/12/05 22:31:37.450863 [INF] 127.0.0.1:61289 - rid:19 - Route connection created
+[4971] 2026/12/05 22:31:37.450967 [INF] 127.0.0.1:61129 - rid:21 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61129
+[4974] 2026/12/05 22:31:37.451083 [INF] 127.0.0.1:61289 - rid:19 - Router connection closed: Client Closed
+[4971] 2026/12/05 22:31:37.488534 [INF] 127.0.0.1:61129 - rid:22 - Route connection created (127.0.0.1:61129)
+[4974] 2026/12/05 22:31:37.488760 [INF] 127.0.0.1:61290 - rid:20 - Route connection created
+[4971] 2026/12/05 22:31:37.488893 [INF] 127.0.0.1:61129 - rid:22 - Router connection closed: Duplicate Route - Remote: minga-3, Host: 127.0.0.1:61129
+[4974] 2026/12/05 22:31:37.488997 [INF] 127.0.0.1:61290 - rid:20 - Router connection closed: Client Closed
+[4902] 2026/12/05 22:31:37.855555 [WRN] Waiting for routing to be established...
+[4902] 2026/12/05 22:31:37.996473 [INF] 127.0.0.1:61141 - rid:13 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:37.996820 [INF] 127.0.0.1:61293 - rid:25 - Route connection created
+[4869] 2026/12/05 22:31:37.996923 [ERR] 127.0.0.1:61293 - rid:25 - authentication error
+[4869] 2026/12/05 22:31:37.996943 [INF] 127.0.0.1:61293 - rid:25 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:37.997015 [ERR] 127.0.0.1:61141 - rid:13 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:37.997026 [INF] 127.0.0.1:61141 - rid:13 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4902] 2026/12/05 22:31:38.016709 [INF] 127.0.0.1:61141 - rid:14 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:38.017088 [INF] 127.0.0.1:61294 - rid:26 - Route connection created
+[4869] 2026/12/05 22:31:38.017151 [ERR] 127.0.0.1:61294 - rid:26 - authentication error
+[4869] 2026/12/05 22:31:38.017166 [INF] 127.0.0.1:61294 - rid:26 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:38.017303 [ERR] 127.0.0.1:61141 - rid:14 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:38.017317 [INF] 127.0.0.1:61141 - rid:14 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+[4902] 2026/12/05 22:31:39.046544 [INF] 127.0.0.1:61141 - rid:15 - Route connection created (127.0.0.1:61141)
+[4869] 2026/12/05 22:31:39.046883 [INF] 127.0.0.1:61299 - rid:27 - Route connection created
+[4869] 2026/12/05 22:31:39.046963 [ERR] 127.0.0.1:61299 - rid:27 - authentication error
+[4869] 2026/12/05 22:31:39.046994 [INF] 127.0.0.1:61299 - rid:27 - Router connection closed: Authentication Failure
+[4902] 2026/12/05 22:31:39.047060 [ERR] 127.0.0.1:61141 - rid:15 - Route Error 'Authorization Violation'
+[4902] 2026/12/05 22:31:39.047075 [INF] 127.0.0.1:61141 - rid:15 - Router connection closed: Parse Error - Remote: minga-1, Host: 127.0.0.1:61141
+test sidecar::tests::route_peer_without_the_route_name_is_refused ... ok
+[4971] 2026/12/05 22:31:39.543105 [INF] JetStream cluster new stream leader for '$G > MINGA_LOGS'
+[4974] 2026/12/05 22:31:39.546115 [INF] JetStream cluster new stream leader for '$G > MINGA_EVENTS'
+[4965] 2026/12/05 22:31:39.549310 [INF] JetStream cluster new stream leader for '$G > KV_MINGA_STATUS'
+[4974] 2026/12/05 22:31:39.554256 [INF] JetStream cluster new stream leader for '$G > KV_MINGA_LEASES'
+[4974] 2026/12/05 22:31:39.563434 [WRN] JetStream cluster detected stream remapping for '$G > MINGA_EVENTS' from "S-R1F-S1exLpk0" to "S-R3F-aJ1baa9L"
+[4965] 2026/12/05 22:31:39.576206 [WRN] JetStream cluster detected stream remapping for '$G > KV_MINGA_STATUS' from "S-R1F-aW4ybDYP" to "S-R3F-KHlGggN0"
+[4974] 2026/12/05 22:31:39.588663 [WRN] JetStream cluster detected stream remapping for '$G > KV_MINGA_LEASES' from "S-R1F-c0M8Rm15" to "S-R3F-R3VftAxn"
+[4974] 2026/12/05 22:31:39.634421 [INF] JetStream cluster new stream leader for '$G > MINGA_EVENTS'
+[4965] 2026/12/05 22:31:39.648480 [INF] JetStream cluster new stream leader for '$G > KV_MINGA_STATUS'
+[4974] 2026/12/05 22:31:39.663473 [INF] JetStream cluster new stream leader for '$G > KV_MINGA_LEASES'
+[4971] 2026/12/05 22:31:44.633337 [INF] 127.0.0.1:61271 - rid:18 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4965] 2026/12/05 22:31:44.633397 [INF] 127.0.0.1:61267 - rid:17 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:44.633500 [INF] 127.0.0.1:61266 - rid:16 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4965] 2026/12/05 22:31:44.633404 [INF] 127.0.0.1:61265 - rid:18 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4965] 2026/12/05 22:31:44.633402 [INF] 127.0.0.1:61269 - rid:19 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:44.633498 [INF] 127.0.0.1:61264 - rid:15 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4965] 2026/12/05 22:31:44.633444 [INF] 127.0.0.1:61270 - rid:20 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:44.633520 [INF] 127.0.0.1:61268 - rid:17 - Router connection closed: Client Closed - Remote: minga-3, Host: 127.0.0.1:61129
+[4971] 2026/12/05 22:31:45.635134 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:45.644281 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:45.660008 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:45.662241 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:45.666688 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:45.683123 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:45.711854 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:45.730633 [ERR] Error trying to connect to route (attempt 1): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:46.636290 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:46.646561 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:46.662340 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:46.662499 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:46.667806 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:46.685507 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:46.714205 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:46.732882 [ERR] Error trying to connect to route (attempt 2): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:47.637187 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:47.647444 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:47.664684 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:47.664729 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:47.668868 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4965] 2026/12/05 22:31:47.686681 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:47.715713 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:47.733368 [ERR] Error trying to connect to route (attempt 3): dial tcp 127.0.0.1:61129: connect: connection refused
+[4971] 2026/12/05 22:31:48.501111 [INF] JetStream cluster new metadata leader: minga-1/minga-test
+[4965] 2026/12/05 22:31:48.501198 [INF] Self is new JetStream cluster metadata leader
+test sidecar::tests::clustered_sidecars_keep_jetstream_available_after_one_manager_stops ... ok
+
+test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.01s
+
+     Running tests/deploy_e2e.rs (target/debug/deps/deploy_e2e-4f8567139f56c6b8)
+
+running 6 tests
+test unreachable_api_fails_with_a_clear_message ... ok
+test unplaceable_service_fails_the_deploy ... ok
+test deploy_with_volumes_lands_and_mounts ... ok
+test deploy_lands_services_and_places_tasks ... ok
+test deploy_keeps_restart_policy_and_agent_spec ... ok
+test redeploy_is_idempotent ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+
+     Running tests/deploy_path_probe.rs (target/debug/deps/deploy_path_probe-bdd7ee42792626ec)
+
+running 5 tests
+test service_creation_fails_loudly_when_no_node_is_registered ... ok
+test docker_api_service_creation_lands_in_raft ... ok
+test a_registered_node_lets_the_service_run_end_to_end ... ok
+test a_deployed_service_is_assigned_its_bare_compose_name_for_dns ... ok
+test a_tenants_deployed_service_is_assigned_its_bare_compose_name_for_dns ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+     Running tests/deploy_plan_no_env_values.rs (target/debug/deps/deploy_plan_no_env_values-c6757ab1fa8bc8bb)
+
+running 1 test
+test deploy_plan_hides_env_value_and_shows_key ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/gpu_deploy_placement.rs (target/debug/deps/gpu_deploy_placement-52a26deb6663426c)
+
+running 1 test
+test compose_gpu_reservation_survives_deploy_and_places_only_on_a_gpu_node ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/peer_wg_endpoint_error.rs (target/debug/deps/peer_wg_endpoint_error-a261573c7f76254c)
+
+running 1 test
+test manager_with_peer_and_no_wg_endpoint_names_peer_in_error ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/phase0.rs (target/debug/deps/phase0-65a8f640dc60086e)
+
+running 1 test
+test phase0_gate_10_services_3_nodes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.71s
+
+     Running tests/restart_deploy.rs (target/debug/deps/restart_deploy-5105d2eff081d8c9)
+
+running 4 tests
+test empty_condition_is_unset ... ok
+test restart_policy_block_decides_over_restart ... ok
+test empty_restart_is_unset ... ok
+test zero_attempts_mean_unlimited_and_deploy ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/state_e2e.rs (target/debug/deps/state_e2e-afa87a05725b5ea7)
+
+running 6 tests
+test standalone_api_command_points_to_manager_api_bind ... ok
+test export_file_handling ... ok
+test import_conflicts_without_overwrite_and_replaces_with_it ... ok
+test import_refuses_other_format_versions ... ok
+test export_then_import_covers_every_tenant ... ok
+test export_then_import_restores_desired_state ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+
+     Running tests/validate.rs (target/debug/deps/validate-11e9f274de9db2c6)
+
+running 7 tests
+test validate_rejects_port_host_ip_that_is_not_an_ip_address ... ok
+test validate_rejects_unknown_legacy_restart ... ok
+test validate_rejects_unknown_restart_condition ... ok
+test validate_accepts_port_host_ip_long_syntax ... ok
+test validate_accepts_port_host_ip_short_syntax ... ok
+test validate_accepts_ports_without_host_ip ... ok
+test validate_accepts_known_restart_values ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+

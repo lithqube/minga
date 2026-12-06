@@ -1,0 +1,27 @@
+   Compiling minga-scheduler v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-scheduler)
+   Compiling minga-api v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-api)
+   Compiling minga-cli v1.3.0-rc.2 (/Users/admin/dev/minga/.claude/worktrees/issue-235-qa/crates/minga-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.81s
+     Running tests/restart_deploy.rs (target/debug/deps/restart_deploy-5105d2eff081d8c9)
+
+running 4 tests
+test empty_condition_is_unset ... FAILED
+test empty_restart_is_unset ... ok
+test restart_policy_block_decides_over_restart ... ok
+test zero_attempts_mean_unlimited_and_deploy ... ok
+
+failures:
+
+---- empty_condition_is_unset stdout ----
+
+thread 'empty_condition_is_unset' (2893695) panicked at crates/minga-cli/tests/restart_deploy.rs:13:64:
+translate: Service("web", "unknown deploy.restart_policy.condition \"\" (use none, on-failure or any)")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    empty_condition_is_unset
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p minga-cli --test restart_deploy`
