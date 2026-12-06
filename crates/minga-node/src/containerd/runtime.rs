@@ -948,7 +948,22 @@ impl ContainerdRuntime {
                     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
                         RuntimeError::Start(format!("create volume dir {}: {e}", dir.display()))
                     })?;
-                    m.source = dir.display().to_string();
+                    // A link already under the volume dir must not carry the mount
+                    // to a host path: mount what resolves, and only inside the root.
+                    let resolve = |p: &std::path::Path| {
+                        std::fs::canonicalize(p).map_err(|e| {
+                            RuntimeError::Start(format!("resolve volume dir {}: {e}", p.display()))
+                        })
+                    };
+                    let canonical_root = resolve(root)?;
+                    let canonical = resolve(&dir)?;
+                    if !canonical.starts_with(&canonical_root) {
+                        return Err(RuntimeError::Start(format!(
+                            "volume mount source `{}` resolves outside the volume dir",
+                            m.source
+                        )));
+                    }
+                    m.source = canonical.display().to_string();
                 }
                 minga_state::types::MountKind::Bind => {
                     // Mount what was checked, not the path as written.
@@ -1992,9 +2007,24 @@ mod tests {
             .resolve_mounts(&spec("shop_data".into()))
             .await
             .unwrap();
-        let expected = volumes.join("shop_data");
+        let expected = std::fs::canonicalize(volumes.join("shop_data")).unwrap();
         assert_eq!(resolved.mounts[0].source, expected.display().to_string());
         assert!(expected.is_dir());
+
+        // A link already in the volume dir must not point the mount at the host.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, volumes.join("escape")).unwrap();
+        let error = runtime
+            .resolve_mounts(&spec("escape".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("resolves outside the volume dir"),
+            "{error}"
+        );
     }
 
     #[test]
