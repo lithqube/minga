@@ -1018,3 +1018,258 @@ async fn concurrent_bridge_setups_keep_the_filter_jumps() {
         "concurrent ensure_bridge failed: {errors:?}"
     );
 }
+
+/// Deletes every rule in `table`/`chain` that `matches`, as a firewall reload
+/// would.
+fn delete_rules(table: &str, chain: &str, matches: impl Fn(&str) -> bool) {
+    let rules = sh("iptables", &["-w", "5", "-t", table, "-S", chain]).unwrap();
+    for rule in rules.lines().filter(|rule| matches(rule)) {
+        let Some(spec) = rule.strip_prefix("-A ") else {
+            continue;
+        };
+        let mut args = vec!["-w", "5", "-t", table, "-D"];
+        args.extend(spec.split_whitespace());
+        sh("iptables", &args).unwrap();
+    }
+}
+
+/// A firewall reload drops minga's bridge and source-guard rules; the next
+/// pass puts back task egress, network isolation and the source guard (#247).
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_task_firewall_reinstalls_rules_after_a_flush() {
+    if let Some(why) = unavailable() {
+        assert!(
+            std::env::var_os("MINGA_REQUIRE_NETNS").is_none(),
+            "required netns test cannot run: {why}"
+        );
+        eprintln!("SKIP: {why}");
+        return;
+    }
+
+    const NETWORK3: &str = "netns_test_reload";
+    const TASK: &str = "nstest-reload";
+    let state = tempfile::tempdir().unwrap();
+    let setup = NetworkSetup::new(state.path());
+    let subnet = Cidr::parse("10.236.1.0/24").unwrap();
+    let cidr = subnet.to_string();
+    let br = bridge_name(NETWORK3);
+    let attach = [TaskNetAttachment {
+        network_id: NETWORK3.into(),
+        ip: "10.236.1.10".parse().unwrap(),
+        subnet,
+    }];
+    setup.setup_task(TASK, &attach, &[], &[]).await.unwrap();
+
+    // Only this test's own rules: the shared MINGA_* jumps and chains belong
+    // to every test running in parallel in this binary.
+    let veth = ns_veth("minga-nstest-reload").unwrap();
+    let ours = |rule: &str| rule.contains(&br) || rule.contains(&cidr) || rule.contains(&veth);
+    delete_rules("filter", "FORWARD", ours);
+    delete_rules("filter", "INPUT", ours);
+    delete_rules("filter", "MINGA_TASK_SOURCE", ours);
+    delete_rules("nat", "POSTROUTING", ours);
+
+    let networks = [(NETWORK3.to_string(), subnet)];
+    let result = setup.restore_task_firewall(&networks).await;
+    let check = |table: &str, chain: &str, rule: &[&str]| {
+        let mut args = vec!["-w", "5", "-t", table, "-C", chain];
+        args.extend(rule);
+        sh("iptables", &args).map(|_| ())
+    };
+    let checks = [
+        // Egress.
+        check(
+            "nat",
+            "POSTROUTING",
+            &["-s", &cidr, "-j", "MINGA_MASQUERADE"],
+        ),
+        check("nat", "MINGA_MASQUERADE", &["-j", "MASQUERADE"]),
+        check("filter", "FORWARD", &["-i", &br, "-j", "ACCEPT"]),
+        // Isolation.
+        check(
+            "filter",
+            "FORWARD",
+            &[
+                "-i",
+                &br,
+                "-o",
+                "minga-+",
+                "-m",
+                "conntrack",
+                "!",
+                "--ctstate",
+                "DNAT",
+                "-j",
+                "DROP",
+            ],
+        ),
+        // Source guard.
+        check("filter", "FORWARD", &["-j", "MINGA_TASK_SOURCE"]),
+        sh("iptables", &["-w", "5", "-S", "MINGA_TASK_SOURCE"]).and_then(|rules| {
+            rules
+                .contains("10.236.1.10/32")
+                .then_some(())
+                .ok_or_else(|| format!("no source guard for the task: {rules}"))
+        }),
+    ];
+
+    let _ = setup.teardown_task(TASK).await;
+    let _ = sh("ip", &["link", "del", &br]);
+    result.unwrap();
+    let failed: Vec<_> = checks.into_iter().filter_map(Result::err).collect();
+    assert!(failed.is_empty(), "rules not restored: {failed:?}");
+}
+
+/// One shot of `CLIENT` from `ns`, no retries: for paths that must fail.
+fn fetch_once(ns: &str, addr: &str, port: u16) -> Result<String, String> {
+    sh(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            ns,
+            "python3",
+            "-c",
+            CLIENT,
+            addr,
+            &port.to_string(),
+        ],
+    )
+}
+
+/// Observes the traffic, not only the rules: after a flush of two networks'
+/// bridge rules, task egress is gone, and one restore brings egress back and
+/// keeps the networks isolated (#247). Touches only this test's own rules, so
+/// it is safe beside the other tests in this binary.
+async fn reload_traffic_scenario(setup: &NetworkSetup) -> Result<(), String> {
+    const EXT_PORT: u16 = 18094;
+    const B_PORT: u16 = 18095;
+    let a_subnet = Cidr::parse("10.236.2.0/24").unwrap();
+    let b_subnet = Cidr::parse("10.236.3.0/24").unwrap();
+
+    // An external host with no route back to the task subnets: a task
+    // reaches it only through the node's MASQUERADE.
+    sh("ip", &["netns", "add", RELOAD_EXT_NS])?;
+    sh(
+        "ip",
+        &[
+            "link", "add", "nstrlh", "type", "veth", "peer", "name", "nstrlc",
+        ],
+    )?;
+    sh("ip", &["link", "set", "nstrlc", "netns", RELOAD_EXT_NS])?;
+    sh("ip", &["addr", "add", "192.0.2.1/24", "dev", "nstrlh"])?;
+    sh("ip", &["link", "set", "nstrlh", "up"])?;
+    sh("ip", &["-n", RELOAD_EXT_NS, "link", "set", "lo", "up"])?;
+    sh("ip", &["-n", RELOAD_EXT_NS, "link", "set", "nstrlc", "up"])?;
+    sh(
+        "ip",
+        &[
+            "-n",
+            RELOAD_EXT_NS,
+            "addr",
+            "add",
+            "192.0.2.9/24",
+            "dev",
+            "nstrlc",
+        ],
+    )?;
+
+    for (task, network, ip, subnet) in [
+        ("nstest-rla", RELOAD_NET_A, "10.236.2.10", a_subnet),
+        ("nstest-rlb", RELOAD_NET_B, "10.236.3.10", b_subnet),
+    ] {
+        setup
+            .setup_task(
+                task,
+                &[TaskNetAttachment {
+                    network_id: network.into(),
+                    ip: ip.parse().unwrap(),
+                    subnet,
+                }],
+                &[],
+                &[],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let _ext = Server::start(RELOAD_EXT_NS, EXT_PORT, "external");
+    let _b = Server::start("minga-nstest-rlb", B_PORT, "b");
+
+    expect(
+        "before the flush: task -> external host",
+        fetch(Some("minga-nstest-rla"), "192.0.2.9", EXT_PORT),
+        "external",
+    )?;
+
+    // The reload: every rule naming either bridge or subnet is gone.
+    let ours = |rule: &str| {
+        [
+            bridge_name(RELOAD_NET_A),
+            bridge_name(RELOAD_NET_B),
+            a_subnet.to_string(),
+            b_subnet.to_string(),
+        ]
+        .iter()
+        .any(|needle| rule.contains(needle.as_str()))
+    };
+    delete_rules("filter", "FORWARD", ours);
+    delete_rules("filter", "INPUT", ours);
+    delete_rules("nat", "POSTROUTING", ours);
+
+    match fetch_once("minga-nstest-rla", "192.0.2.9", EXT_PORT) {
+        Err(_) => eprintln!("ok: after the flush, task egress is gone"),
+        Ok(body) => return Err(format!("flush left task egress working: {body:?}")),
+    }
+
+    setup
+        .restore_task_firewall(&[
+            (RELOAD_NET_A.to_string(), a_subnet),
+            (RELOAD_NET_B.to_string(), b_subnet),
+        ])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    expect(
+        "after one restore: task -> external host",
+        fetch(Some("minga-nstest-rla"), "192.0.2.9", EXT_PORT),
+        "external",
+    )?;
+    match fetch_once("minga-nstest-rla", "10.236.3.10", B_PORT) {
+        Err(_) => eprintln!("ok: after one restore, other network -> task IP is dropped"),
+        Ok(body) => {
+            return Err(format!(
+                "after one restore, another network reached the task: {body:?}"
+            ))
+        }
+    }
+    Ok(())
+}
+
+const RELOAD_NET_A: &str = "netns_test_rl_a";
+const RELOAD_NET_B: &str = "netns_test_rl_b";
+const RELOAD_EXT_NS: &str = "nstest-rlext";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_task_firewall_brings_back_egress_and_isolation() {
+    if let Some(why) = unavailable() {
+        assert!(
+            std::env::var_os("MINGA_REQUIRE_NETNS").is_none(),
+            "required netns test cannot run: {why}"
+        );
+        eprintln!("SKIP: {why}");
+        return;
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let setup = NetworkSetup::new(state.path());
+    let result = reload_traffic_scenario(&setup).await;
+
+    let _ = setup.teardown_task("nstest-rla").await;
+    let _ = setup.teardown_task("nstest-rlb").await;
+    let _ = sh("ip", &["netns", "del", RELOAD_EXT_NS]);
+    let _ = sh("ip", &["link", "del", "nstrlh"]);
+    for network in [RELOAD_NET_A, RELOAD_NET_B] {
+        let _ = sh("ip", &["link", "del", &bridge_name(network)]);
+    }
+    result.expect("egress and isolation after a flush and one restore");
+}

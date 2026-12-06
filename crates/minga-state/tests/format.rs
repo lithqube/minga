@@ -2601,11 +2601,17 @@ async fn importing_a_v8_portable_snapshot_grants_env_to_legacy_agents() {
 }
 
 /// Imports `snapshot` into an empty store whose `default` tenant has `limit`
-/// desired-state bytes, returning the result and the quota left afterwards.
+/// desired-state bytes, in the store and in the file (whose `default` record
+/// the import applies), returning the result and the quota left afterwards.
 async fn import_with_byte_quota(
-    snapshot: StateSnapshot,
+    mut snapshot: StateSnapshot,
     limit: u64,
 ) -> (Result<(), minga_state::StateError>, Option<u64>) {
+    for tenant in &mut snapshot.tenants {
+        if tenant.id == "default" {
+            tenant.quotas.desired_state_bytes = Some(limit);
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let store = StateStore::open(1, "127.0.0.1:0", &dir.path().join("data"), BTreeMap::new())
         .await
@@ -2619,7 +2625,7 @@ async fn import_with_byte_quota(
         .update_tenant("default", tenant.name, quotas)
         .await
         .unwrap();
-    let result = store.import(snapshot, true).await;
+    let result = store.import(snapshot, true).await.map(drop);
     let left = store
         .get_tenant("default")
         .await

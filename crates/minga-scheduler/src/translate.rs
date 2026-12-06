@@ -335,7 +335,8 @@ fn translate_service(
     };
 
     // Translate restart policy from Compose deploy.restart_policy.
-    let restart_policy = translate_restart_policy(&deploy.restart_policy, &svc.restart);
+    let restart_policy = translate_restart_policy(&deploy.restart_policy, &svc.restart)
+        .map_err(|e| TranslateError::Service(name.to_string(), e))?;
 
     // extra_hosts: `host-gateway` stays literal; the node turns it into the
     // host's address on the task's bridge when it writes /etc/hosts.
@@ -423,36 +424,68 @@ fn compose_update_config_to_policy(
 /// Translates Compose restart policy into Minga's `RestartPolicy`.
 ///
 /// Compose `deploy.restart_policy` takes precedence over the legacy
-/// `restart` string field.
+/// `restart` string field. With neither, or without a `condition` (or an
+/// empty one), the condition is `any`, as in Swarm and the Docker API path. An unknown
+/// value is refused so the file never deploys with a different meaning,
+/// and `restart` is checked even when `deploy.restart_policy` decides.
+/// An attempt limit of 0 means unlimited, as in the Docker API.
 fn translate_restart_policy(
     deploy_rp: &Option<minga_compose::RestartPolicy>,
     legacy_restart: &Option<String>,
-) -> minga_state::types::RestartPolicy {
+) -> Result<minga_state::types::RestartPolicy, String> {
     use minga_state::types::{RestartCondition, RestartPolicy};
 
-    // Start with defaults (no restart).
-    let mut policy = RestartPolicy::default();
+    let mut policy = RestartPolicy {
+        condition: RestartCondition::Any,
+        ..RestartPolicy::default()
+    };
+
+    // Legacy `restart:` field: "no", "always", "on-failure[:N]", "unless-stopped".
+    // Empty (e.g. `${RESTART:-}`) counts as unset, as in Docker Compose.
+    let legacy = match legacy_restart.as_deref() {
+        None | Some("") => None,
+        Some(restart) => Some(match restart.split_once(':') {
+            None => match restart {
+                "no" => (RestartCondition::None, None),
+                "always" | "unless-stopped" => (RestartCondition::Any, None),
+                "on-failure" => (RestartCondition::OnFailure, None),
+                _ => return Err(unknown_restart(restart)),
+            },
+            Some(("on-failure", n)) => {
+                let n: u32 = n.parse().map_err(|_| unknown_restart(restart))?;
+                (RestartCondition::OnFailure, Some(n))
+            }
+            Some(_) => return Err(unknown_restart(restart)),
+        }),
+    };
 
     if let Some(rp) = deploy_rp {
         policy.condition = match rp.condition.as_deref() {
+            // Empty (e.g. `${RESTART_CONDITION:-}`) counts as unset, as in Docker Compose.
+            None | Some("") | Some("any") | Some("always") => RestartCondition::Any,
             Some("on-failure") => RestartCondition::OnFailure,
-            Some("any") | Some("always") => RestartCondition::Any,
-            _ => RestartCondition::None,
+            Some("none") => RestartCondition::None,
+            Some(other) => {
+                return Err(format!(
+                "unknown deploy.restart_policy.condition {other:?} (use none, on-failure or any)"
+            ))
+            }
         };
         if let Some(delay) = &rp.delay {
             policy.delay_secs = parse_duration_secs(delay).unwrap_or(1);
         }
         policy.max_attempts = rp.max_attempts;
-    } else if let Some(restart) = legacy_restart {
-        // Legacy `restart:` field: "no", "always", "on-failure", "unless-stopped".
-        policy.condition = match restart.as_str() {
-            "always" | "unless-stopped" => RestartCondition::Any,
-            "on-failure" => RestartCondition::OnFailure,
-            _ => RestartCondition::None,
-        };
+    } else if let Some((condition, max_attempts)) = legacy {
+        policy.condition = condition;
+        policy.max_attempts = max_attempts;
     }
+    policy.max_attempts = policy.max_attempts.filter(|&n| n > 0);
 
-    policy
+    Ok(policy)
+}
+
+fn unknown_restart(value: &str) -> String {
+    format!("unknown restart {value:?} (use no, always, on-failure[:N] or unless-stopped)")
 }
 
 /// Parses a Go-style duration string (e.g. "5s", "1m30s") into seconds.
@@ -1171,13 +1204,75 @@ mod tests {
     }
 
     #[test]
-    fn restart_policy_default_is_none() {
-        let svc = make_compose_service("image: nginx:latest");
+    fn restart_policy_default_is_any() {
+        // Swarm and the Docker API path restart a service that sets nothing.
+        for yaml in [
+            "image: nginx:latest",
+            "image: nginx:latest\ndeploy:\n  restart_policy:\n    delay: 5s",
+        ] {
+            let svc = make_compose_service(yaml);
+            let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+            assert_eq!(
+                result.restart_policy.condition,
+                minga_state::types::RestartCondition::Any,
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_policy_none_and_no_stay_none() {
+        for yaml in [
+            "image: nginx:latest\ndeploy:\n  restart_policy:\n    condition: none",
+            "image: nginx:latest\nrestart: \"no\"",
+        ] {
+            let svc = make_compose_service(yaml);
+            let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+            assert_eq!(
+                result.restart_policy.condition,
+                minga_state::types::RestartCondition::None,
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_on_failure_with_count() {
+        let svc = make_compose_service("image: nginx:latest\nrestart: on-failure:3");
         let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
         assert_eq!(
             result.restart_policy.condition,
-            minga_state::types::RestartCondition::None
+            minga_state::types::RestartCondition::OnFailure
         );
+        assert_eq!(result.restart_policy.max_attempts, Some(3));
+    }
+
+    #[test]
+    fn restart_policy_unknown_value_is_refused() {
+        for (yaml, value) in [
+            (
+                "image: nginx:latest\ndeploy:\n  restart_policy:\n    condition: sometimes",
+                "\"sometimes\"",
+            ),
+            ("image: nginx:latest\nrestart: sometimes", "\"sometimes\""),
+            (
+                "image: nginx:latest\nrestart: sometimes\ndeploy:\n  restart_policy:\n    delay: 5s",
+                "\"sometimes\"",
+            ),
+            (
+                "image: nginx:latest\nrestart: on-failure:x",
+                "\"on-failure:x\"",
+            ),
+        ] {
+            let svc = make_compose_service(yaml);
+            let err = translate_service("web", &svc, "test", &empty_project(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("service `web`") && err.contains(value),
+                "{err}"
+            );
+        }
     }
 
     #[test]

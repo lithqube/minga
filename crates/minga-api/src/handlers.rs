@@ -39,6 +39,10 @@ pub struct AppState {
     pub nats_credential_issuer: Option<Arc<crate::nats_credentials::NatsCredentialIssuer>>,
     /// Serializes tenant create and delete inside this manager, see `create_tenant`.
     tenant_lifecycle: tokio::sync::Mutex<()>,
+    /// Set when a state import stored NATS revocations it could not publish, so
+    /// the leader probe publishes them again within a tick instead of waiting
+    /// for the next election.
+    nats_revocations_stale: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -49,6 +53,7 @@ impl AppState {
             join_token_key: None,
             nats_credential_issuer: None,
             tenant_lifecycle: tokio::sync::Mutex::new(()),
+            nats_revocations_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -59,6 +64,7 @@ impl AppState {
             join_token_key: None,
             nats_credential_issuer: None,
             tenant_lifecycle: tokio::sync::Mutex::new(()),
+            nats_revocations_stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1156,6 +1162,18 @@ pub async fn export_state(
     Ok(Json(app.store.export().await?))
 }
 
+/// `error`, naming the import's earlier `written` objects when there are any.
+fn partial_import(written: &[String], error: crate::error::ApiError) -> crate::error::ApiError {
+    if written.is_empty() {
+        return error;
+    }
+    minga_state::StateError::PartialImport {
+        written: written.to_vec(),
+        error: Box::new(minga_state::StateError::BadSnapshot(error.to_string())),
+    }
+    .into()
+}
+
 /// Query of `POST /v{version}/state`.
 #[derive(serde::Deserialize)]
 pub struct ImportQuery {
@@ -1229,6 +1247,15 @@ pub async fn import_state(
     }
     for tenant in &snapshot.tenants {
         tenant.validate().map_err(bad_request)?;
+        // One bad key would make every later revocation claim fail to sign.
+        for key in &tenant.nats_revoked_user_public_keys {
+            nkeys::KeyPair::from_public_key(key).map_err(|error| {
+                bad_request(format!(
+                    "tenant {}: invalid revoked NATS user public key: {error}",
+                    tenant.id
+                ))
+            })?;
+        }
     }
 
     for service in &snapshot.services {
@@ -1293,19 +1320,58 @@ pub async fn import_state(
             }
         }
     }
+    // The restored keys are published from this replica's state, which only the
+    // leader has applied through its own writes (a follower may not have
+    // applied what it forwarded), so refuse before anything is written.
+    let default_record = snapshot
+        .tenants
+        .iter()
+        .find(|t| t.id == DEFAULT_TENANT_ID)
+        .cloned();
+    // Any tenant of the file may carry keys: a new one stores them as created.
+    let publishes_revocations = snapshot
+        .tenants
+        .iter()
+        .any(|tenant| !tenant.nats_revoked_user_public_keys.is_empty())
+        && app.nats_credential_issuer.is_some()
+        && app.bus.is_some();
+    if publishes_revocations && !app.store.is_leader().await {
+        return Err(ApiError::Unavailable(
+            "a state file with revoked NATS user keys must be imported on the Raft leader; \
+             nothing was written"
+                .into(),
+        ));
+    }
     // A snapshot the store refuses must create no tenant and audit nothing.
     app.store.check_import(&snapshot, q.overwrite).await?;
+    let mut provisioned = Vec::new();
     {
         let _lifecycle = app.tenant_lifecycle.lock().await;
         for tenant in &snapshot.tenants {
             // Existing tenants keep their record.
-            if tenant.id == DEFAULT_TENANT_ID || app.store.get_tenant(&tenant.id).await?.is_some() {
+            if tenant.id == DEFAULT_TENANT_ID
+                || app
+                    .store
+                    .get_tenant(&tenant.id)
+                    .await
+                    .map_err(|error| partial_import(&provisioned, error.into()))?
+                    .is_some()
+            {
                 continue;
             }
             let mut tenant = tenant.clone();
             // A new incarnation on this cluster's bus, never the file's.
             tenant.generation = rand::random::<u64>() | 1;
-            provision_tenant(&app, &caller.name, &tenant).await?;
+            provision_tenant(&app, &caller.name, &tenant)
+                .await
+                .map_err(|error| partial_import(&provisioned, error))?;
+            provisioned.push(format!("tenant {}", tenant.id));
+            // Stored with the tenant, so a stop before the publish below still
+            // gets them published by the leader probe.
+            if publishes_revocations && !tenant.nats_revoked_user_public_keys.is_empty() {
+                app.nats_revocations_stale
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     // The store must not create a tenant that skipped the bus claim above.
@@ -1320,10 +1386,76 @@ pub async fn import_state(
             "state.import.requested",
             "/state",
         )
-        .await?;
+        .await
+        .map_err(|error| partial_import(&provisioned, error))?;
     }
     let services = snapshot.services.len();
-    app.store.import(snapshot, q.overwrite).await?;
+    let imported = app.store.import(snapshot, q.overwrite).await;
+    // What the store wrote reaches the bus and the credential resolver too, and
+    // a stop partway leaves some of it written: finish what was committed.
+    let mut unfinished = Vec::new();
+    if matches!(
+        imported,
+        Ok(_) | Err(minga_state::StateError::PartialImport { .. })
+    ) {
+        // The quota the import wrote, not a read of this replica: a follower
+        // may not have applied the write it forwarded. The store writes it last
+        // and names it, so a stop before that leaves the old quota in place.
+        let quota_written = match &imported {
+            Ok(_) => true,
+            Err(minga_state::StateError::PartialImport { written, .. }) => {
+                written.contains(&format!("tenant {DEFAULT_TENANT_ID}"))
+            }
+            Err(_) => false,
+        };
+        if let Some(default) = default_record.filter(|_| quota_written && app.bus.is_some()) {
+            if let Err(error) = configure_tenant_bus(&app, &default).await {
+                unfinished.push(format!(
+                    "the default tenant's quota was not applied to its bus streams ({error}); \
+                     update the tenant to apply it"
+                ));
+            }
+        }
+        if publishes_revocations {
+            let guard = NODE_CREDENTIALS.lock().await;
+            if let Err(error) = publish_nats_revocations(&app, &guard).await {
+                // The leader probe publishes again within a tick.
+                app.nats_revocations_stale
+                    .store(true, std::sync::atomic::Ordering::Release);
+                unfinished.push(format!(
+                    "the revoked NATS user keys were not published ({error}); the leader retries \
+                     every second"
+                ));
+            }
+        }
+    }
+    let written = match imported {
+        Ok(written) => provisioned.into_iter().chain(written).collect::<Vec<_>>(),
+        Err(minga_state::StateError::PartialImport { written, error }) => {
+            let error = if unfinished.is_empty() {
+                error
+            } else {
+                Box::new(minga_state::StateError::BadSnapshot(format!(
+                    "{error}; also unfinished: {}",
+                    unfinished.join("; ")
+                )))
+            };
+            return Err(minga_state::StateError::PartialImport {
+                written: provisioned.into_iter().chain(written).collect(),
+                error,
+            }
+            .into());
+        }
+        Err(error) => return Err(partial_import(&provisioned, error.into())),
+    };
+    if !unfinished.is_empty() {
+        return Err(ApiError::Unavailable(format!(
+            "the import is committed, do not undo it: it wrote {}; but {}. Import the same \
+             file again with overwrite to try again",
+            written.join(", "),
+            unfinished.join("; ")
+        )));
+    }
     tracing::info!(
         actor = %caller.name,
         tenants = ?owners,
@@ -1923,13 +2055,18 @@ pub(crate) async fn sync_nats_revocations(
     if !is_leader || app.nats_credential_issuer.is_none() || app.bus.is_none() {
         return false;
     }
-    if published {
+    use std::sync::atomic::Ordering;
+    let stale = app.nats_revocations_stale.load(Ordering::Acquire);
+    if published && !stale {
         return true;
     }
     let guard = NODE_CREDENTIALS.lock().await;
+    // Cleared before publishing: a failure sets it again.
+    app.nats_revocations_stale.store(false, Ordering::Release);
     match publish_nats_revocations(app, &guard).await {
         Ok(()) => true,
         Err(error) => {
+            app.nats_revocations_stale.store(true, Ordering::Release);
             tracing::warn!(%error, "cannot republish NATS credential revocations; retrying");
             false
         }
@@ -4163,6 +4300,337 @@ mod tests {
         assert_eq!(updates.len(), 1, "one publish per leadership term");
         let claim = Claims::<Account>::decode(&updates[0]).unwrap();
         assert!(claim.nats.revocations.unwrap().contains_key(&public_key));
+    }
+
+    #[tokio::test]
+    async fn a_restore_refuses_the_nats_credentials_its_backup_revoked() {
+        use nats_jwt_rs::{account::Account, Claims};
+
+        let (source, _source_dir) = app_with_node(1.0).await;
+        let issuer = Arc::new(crate::nats_credentials::test_issuer("default"));
+        let (public_key, _) = issuer.issue("default", 1).unwrap();
+        source
+            .store
+            .record_nats_user_revocation(public_key.clone())
+            .await
+            .unwrap();
+        let snapshot = serde_json::to_value(source.store.export().await.unwrap()).unwrap();
+
+        // A fresh cluster with the same account key, already past its leader's
+        // once-per-term publish.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let bus = MemoryBus::new();
+        let app =
+            Arc::new(AppState::with_bus(store, bus.clone()).with_nats_credential_issuer(issuer));
+        let import = |snapshot: serde_json::Value| {
+            import_state(
+                State(app.clone()),
+                default_caller(),
+                Query(ImportQuery { overwrite: false }),
+                Json(snapshot),
+            )
+        };
+        // A key that is not an NKey would stop every later claim from signing.
+        let mut bad = snapshot.clone();
+        bad["tenants"][0]["nats_revoked_user_public_keys"] = serde_json::json!(["UBAD"]);
+        assert!(matches!(import(bad).await, Err(ApiError::BadRequest(_))));
+        let _ = import(snapshot).await.unwrap();
+
+        let updates = bus.account_claim_updates();
+        let claim = Claims::<Account>::decode(updates.last().expect("a claim update")).unwrap();
+        assert!(claim.nats.revocations.unwrap().contains_key(&public_key));
+    }
+
+    /// A cluster with a bus, a NATS signer and an import caller, and a snapshot
+    /// of another cluster whose `default` revoked one NATS user key. The
+    /// snapshot also holds a `web` service when `with_service`.
+    async fn restore_fixture(
+        with_service: bool,
+    ) -> (
+        Arc<AppState>,
+        Arc<MemoryBus>,
+        serde_json::Value,
+        String,
+        tempfile::TempDir,
+    ) {
+        let (source, _source_dir) = app_with_node(1.0).await;
+        let issuer = Arc::new(crate::nats_credentials::test_issuer("default"));
+        let (public_key, _) = issuer.issue("default", 1).unwrap();
+        source
+            .store
+            .record_nats_user_revocation(public_key.clone())
+            .await
+            .unwrap();
+        let mut snapshot = serde_json::to_value(source.store.export().await.unwrap()).unwrap();
+        if with_service {
+            let service = translate::service_spec_to_state(&spec("web", 0)).unwrap();
+            snapshot["services"] = serde_json::json!([service]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StateStore::open(1, "127.0.0.1:0", dir.path(), BTreeMap::new())
+                .await
+                .unwrap(),
+        );
+        let bus = MemoryBus::new();
+        let app =
+            Arc::new(AppState::with_bus(store, bus.clone()).with_nats_credential_issuer(issuer));
+        (app, bus, snapshot, public_key, dir)
+    }
+
+    async fn import_snapshot(
+        app: &Arc<AppState>,
+        snapshot: serde_json::Value,
+        overwrite: bool,
+    ) -> ApiResult<Json<serde_json::Value>> {
+        import_state(
+            State(app.clone()),
+            default_caller(),
+            Query(ImportQuery { overwrite }),
+            Json(snapshot),
+        )
+        .await
+    }
+
+    fn claim_revokes(jwt: &str, public_key: &str) -> bool {
+        use nats_jwt_rs::{account::Account, Claims};
+        Claims::<Account>::decode(jwt)
+            .unwrap()
+            .nats
+            .revocations
+            .is_some_and(|revoked| revoked.contains_key(public_key))
+    }
+
+    #[tokio::test]
+    async fn a_restored_default_quota_reaches_the_bus_streams() {
+        let (app, bus, mut snapshot, _key, _dir) = restore_fixture(false).await;
+        snapshot["tenants"][0]["quotas"]["jetstream_age_secs"] = serde_json::json!(60);
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        let configured = bus
+            .configured_quotas("default")
+            .expect("default configured");
+        assert_eq!(configured.jetstream_age_secs, Some(60));
+    }
+
+    #[tokio::test]
+    async fn an_import_without_a_default_record_leaves_the_default_bus_quota_alone() {
+        let (app, bus, mut snapshot, _key, _dir) = restore_fixture(true).await;
+        snapshot["tenants"] = serde_json::json!([]);
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        assert!(bus.configured_quotas("default").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_revocation_publish_says_the_import_committed_and_is_retried() {
+        let (app, bus, snapshot, key, _dir) = restore_fixture(true).await;
+        bus.fail_account_claim_updates(true);
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        let ApiError::Unavailable(message) = &error else {
+            panic!("expected a 503, got {error:?}");
+        };
+        assert!(message.contains("committed"), "{message}");
+        assert!(message.contains("service web"), "{message}");
+        assert!(message.contains("revoked NATS user keys"), "{message}");
+        assert!(app.store.get_service("web").await.unwrap().is_some());
+
+        // The leader already published this term, yet it publishes again.
+        bus.fail_account_claim_updates(false);
+        assert!(sync_nats_revocations(&app, true, true).await);
+        let updates = bus.account_claim_updates();
+        assert!(claim_revokes(updates.last().expect("a claim update"), &key));
+        // And only once: the flag is cleared by the publish.
+        let before = bus.account_claim_updates().len();
+        assert!(sync_nats_revocations(&app, true, true).await);
+        assert_eq!(bus.account_claim_updates().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_partial_import_still_publishes_the_revocations_it_stored() {
+        let (app, bus, snapshot, key, _dir) = restore_fixture(true).await;
+        let default = app.store.get_tenant("default").await.unwrap().unwrap();
+        let quotas = minga_state::types::TenantQuotas {
+            services: Some(0),
+            ..default.quotas
+        };
+        app.store
+            .update_tenant("default", default.name, quotas)
+            .await
+            .unwrap();
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        let ApiError::Conflict(message) = &error else {
+            panic!("expected the partial-import 409, got {error:?}");
+        };
+        assert!(message.contains("stopped partway"), "{message}");
+        assert!(message.contains("revoked NATS keys"), "{message}");
+        let updates = bus.account_claim_updates();
+        assert!(claim_revokes(updates.last().expect("a claim update"), &key));
+    }
+
+    #[tokio::test]
+    async fn a_partial_import_that_cannot_publish_keeps_its_report_and_the_retry() {
+        let (app, bus, snapshot, _key, _dir) = restore_fixture(true).await;
+        let default = app.store.get_tenant("default").await.unwrap().unwrap();
+        let quotas = minga_state::types::TenantQuotas {
+            services: Some(0),
+            ..default.quotas
+        };
+        app.store
+            .update_tenant("default", default.name, quotas)
+            .await
+            .unwrap();
+        bus.fail_account_claim_updates(true);
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        let ApiError::Conflict(message) = &error else {
+            panic!("expected the partial-import 409, got {error:?}");
+        };
+        assert!(message.contains("stopped partway"), "{message}");
+        assert!(message.contains("tenant quota exceeded"), "{message}");
+        assert!(message.contains("were not published"), "{message}");
+        bus.fail_account_claim_updates(false);
+        assert!(sync_nats_revocations(&app, true, true).await);
+        assert_eq!(bus.account_claim_updates().len(), 1);
+    }
+
+    /// A follower of a 3-node cluster that knows its leader, and the other
+    /// stores and directories that keep the cluster alive.
+    async fn follower_of_a_cluster() -> (
+        Arc<StateStore>,
+        Vec<Arc<StateStore>>,
+        Vec<tempfile::TempDir>,
+    ) {
+        let ports: [std::net::TcpListener; 3] =
+            std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let addrs = ports.map(|port| port.local_addr().unwrap().to_string());
+        let dirs: [tempfile::TempDir; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let open = |i: usize| {
+            let peers = (0..3)
+                .filter(|&j| j != i)
+                .map(|j| (j as u64 + 1, addrs[j].clone()))
+                .collect();
+            StateStore::open(i as u64 + 1, &addrs[i], dirs[i].path(), peers)
+        };
+        let (one, two, three) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::try_join!(open(0), open(1), open(2))
+        })
+        .await
+        .expect("the cluster starts")
+        .unwrap();
+        let stores = [Arc::new(one), Arc::new(two), Arc::new(three)];
+        let mut follower = None;
+        for _ in 0..200 {
+            for store in &stores {
+                if !store.is_leader().await && store.current_leader().await.is_some() {
+                    follower = Some(store.clone());
+                }
+            }
+            if follower.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let follower = follower.expect("a follower that knows its leader");
+        (follower, stores.to_vec(), dirs.into())
+    }
+
+    #[tokio::test]
+    async fn a_new_tenants_revoked_keys_are_published_when_default_has_none() {
+        let (app, bus, mut snapshot, key, _dir) = restore_fixture(false).await;
+        snapshot["tenants"] = serde_json::json!([{
+            "id": "acme",
+            "name": "Acme",
+            "quotas": {},
+            "created_at": 1,
+            "generation": 1,
+            "nats_revoked_user_public_keys": [key],
+        }]);
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        let acme = app.store.get_tenant("acme").await.unwrap().unwrap();
+        assert_eq!(
+            acme.nats_revoked_user_public_keys,
+            std::slice::from_ref(&key)
+        );
+        let updates = bus.account_claim_updates();
+        assert!(claim_revokes(updates.last().expect("a claim update"), &key));
+    }
+
+    #[tokio::test]
+    async fn a_follower_refuses_a_file_with_revoked_keys_before_writing() {
+        let (_app, _bus, snapshot, _key, _dir) = restore_fixture(true).await;
+        let (follower, _cluster, _dirs) = follower_of_a_cluster().await;
+        let issuer = Arc::new(crate::nats_credentials::test_issuer("default"));
+        let app = Arc::new(
+            AppState::with_bus(follower, MemoryBus::new()).with_nats_credential_issuer(issuer),
+        );
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        let ApiError::Unavailable(message) = &error else {
+            panic!("expected a 503, got {error:?}");
+        };
+        assert!(message.contains("Raft leader"), "{message}");
+        assert!(app.store.get_service("web").await.unwrap().is_none());
+    }
+
+    /// Proves the quota comes from the import, not from the follower's replica,
+    /// only as far as replication is quick enough to leave a window: the test
+    /// cannot hold a follower back, so it passes on a replica that has caught up.
+    #[tokio::test]
+    async fn a_follower_applies_the_quota_its_import_wrote_to_the_bus() {
+        let (_app, _bus, mut snapshot, _key, _dir) = restore_fixture(false).await;
+        snapshot["tenants"][0]["nats_revoked_user_public_keys"] = serde_json::json!([]);
+        snapshot["tenants"][0]["quotas"]["jetstream_age_secs"] = serde_json::json!(60);
+        let (follower, _cluster, _dirs) = follower_of_a_cluster().await;
+        let bus = MemoryBus::new();
+        let app = Arc::new(AppState::with_bus(follower, bus.clone()));
+        let _ = import_snapshot(&app, snapshot, false).await.unwrap();
+        let configured = bus
+            .configured_quotas("default")
+            .expect("default configured");
+        assert_eq!(configured.jetstream_age_secs, Some(60));
+    }
+
+    #[tokio::test]
+    async fn an_import_that_stops_before_the_default_quota_leaves_the_bus_quota_alone() {
+        let (app, bus, mut snapshot, _key, _dir) = restore_fixture(true).await;
+        snapshot["tenants"][0]["quotas"]["jetstream_age_secs"] = serde_json::json!(60);
+        let default = app.store.get_tenant("default").await.unwrap().unwrap();
+        let quotas = minga_state::types::TenantQuotas {
+            services: Some(0),
+            ..default.quotas
+        };
+        app.store
+            .update_tenant("default", default.name, quotas)
+            .await
+            .unwrap();
+        // The service write fails first, so the file's quota is never stored.
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
+        assert!(bus.configured_quotas("default").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_audit_failure_after_a_tenant_was_created_names_the_tenant() {
+        let (app, bus, mut snapshot, _key, _dir) = restore_fixture(true).await;
+        snapshot["tenants"] = serde_json::json!([{
+            "id": "acme",
+            "name": "Acme",
+            "quotas": {},
+            "created_at": 1,
+            "generation": 1,
+            "nats_revoked_user_public_keys": [],
+        }]);
+        // `acme` is provisioned; then the audit line of the service's owner fails.
+        bus.fail_audit("default");
+        let error = import_snapshot(&app, snapshot, false).await.unwrap_err();
+        let ApiError::Conflict(message) = &error else {
+            panic!("expected the partial-import 409, got {error:?}");
+        };
+        assert!(message.contains("tenant acme"), "{message}");
+        assert!(app.store.get_tenant("acme").await.unwrap().is_some());
+        assert!(app.store.get_service("web").await.unwrap().is_none());
     }
 
     #[tokio::test]
