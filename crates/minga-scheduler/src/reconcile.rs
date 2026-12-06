@@ -17,7 +17,7 @@ use minga_state::types::{
     UpdateOrder,
 };
 
-use crate::placement::{is_eligible, place_around, slot_of, Claimed};
+use crate::placement::{place_around, slot_of, Claimed};
 
 /// An action the reconcile loop should take to converge the cluster.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,23 +88,14 @@ pub fn plan(
 
     // --- per-service: create missing, remove stale ----------------------------
     for service in services {
-        let mut desired = place_around(service, nodes, tasks, networks, &claimed);
+        // Placement keeps a slot on its stored node while that node has room.
+        let desired = place_around(service, nodes, tasks, networks, &claimed);
         let existing = existing_by_service
             .get(service.id.as_str())
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
         let existing_by_id: HashMap<&str, &Task> =
             existing.iter().map(|t| (t.id.as_str(), *t)).collect();
-        for task in &mut desired {
-            if let Some(previous) = existing_by_id.get(task.id.as_str()) {
-                if nodes
-                    .iter()
-                    .any(|node| node.id == previous.node_id && is_eligible(node, service))
-                {
-                    task.node_id = previous.node_id;
-                }
-            }
-        }
         let desired_ids: HashSet<&str> = desired.iter().map(|t| t.id.as_str()).collect();
         let desired_slots: HashSet<&str> = desired.iter().map(|t| slot_of(&t.id)).collect();
 
@@ -791,6 +782,94 @@ mod tests {
         let actions = plan(&[service], &existing, &[node(1), node(2)], &[], 0);
 
         assert!(actions.is_empty());
+    }
+
+    /// Runs a pass and applies it, a create replacing the stored task.
+    fn pass(service: &Service, tasks: &mut Vec<Task>, nodes: &[ClusterNode]) -> usize {
+        let actions = plan(std::slice::from_ref(service), tasks, nodes, &[], 0);
+        let count = actions.len();
+        for action in actions {
+            match action {
+                ReconcileAction::CreateTask(t) => {
+                    tasks.retain(|old| old.id != t.id);
+                    tasks.push(*t);
+                }
+                ReconcileAction::RemoveTask { task_id, .. } => tasks.retain(|t| t.id != task_id),
+                _ => {}
+            }
+        }
+        count
+    }
+
+    fn slot_nodes(tasks: &[Task]) -> Vec<u64> {
+        let mut nodes: Vec<u64> = tasks.iter().map(|t| t.node_id).collect();
+        nodes.sort();
+        nodes
+    }
+
+    #[test]
+    fn a_kept_replica_leaves_its_host_port_node_to_no_second_replica() {
+        let mut service = svc("web", 2);
+        service.ports[0].published = Some(8080);
+        service.ports[0].mode = minga_state::types::PortMode::Host;
+        let nodes = [node(1), node(2)];
+        // Slot 1 moved to node 2 while node 1 was down; slot 2 never placed.
+        let mut tasks = running(&service, &[node(2)]);
+        tasks.retain(|t| slot_of(&t.id) == "web.1");
+
+        pass(&service, &mut tasks, &nodes);
+
+        assert_eq!(slot_nodes(&tasks), [1, 2]);
+        assert_eq!(
+            pass(&service, &mut tasks, &nodes),
+            0,
+            "second pass moves nothing"
+        );
+    }
+
+    #[test]
+    fn two_replicas_already_stacked_on_one_host_port_node_spread_in_one_pass() {
+        let mut service = svc("web", 2);
+        service.ports[0].published = Some(8080);
+        service.ports[0].mode = minga_state::types::PortMode::Host;
+        let nodes = [node(1), node(2)];
+        // The state the old rewrite left behind: both slots stored on node 2.
+        let mut tasks = running(&service, &nodes);
+        tasks.iter_mut().for_each(|t| t.node_id = 2);
+
+        pass(&service, &mut tasks, &nodes);
+
+        assert_eq!(slot_nodes(&tasks), [1, 2]);
+        assert_eq!(
+            pass(&service, &mut tasks, &nodes),
+            0,
+            "second pass moves nothing"
+        );
+    }
+
+    #[test]
+    fn a_kept_replica_leaves_no_room_for_a_second_on_a_full_node() {
+        let mut service = svc("web", 2);
+        service.resources.cpus = 3.0;
+        let small = |id| ClusterNode {
+            capacity: ResourceSpec {
+                cpus: 4.0,
+                ..node(id).capacity
+            },
+            ..node(id)
+        };
+        let nodes = [small(1), small(2)];
+        let mut tasks = running(&service, &[small(2)]);
+        tasks.retain(|t| slot_of(&t.id) == "web.1");
+
+        pass(&service, &mut tasks, &nodes);
+
+        assert_eq!(slot_nodes(&tasks), [1, 2]);
+        assert_eq!(
+            pass(&service, &mut tasks, &nodes),
+            0,
+            "second pass moves nothing"
+        );
     }
 
     #[test]

@@ -1,0 +1,2 @@
+test reconcile::tests::a_kept_replica_leaves_no_room_for_a_second_on_a_full_node ... FAILED
+test result: FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.01s

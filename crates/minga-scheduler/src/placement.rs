@@ -335,48 +335,69 @@ pub(crate) fn place_around(
             }
         }
         ServiceMode::Replicated => {
+            let task_id = |slot: u32| format!("{}.{}.{revision}", service.id, slot);
+            // Takes the node's capacity and host ports for one replica, if it has them.
+            let claim = |candidates: &mut [(&ClusterNode, ResourceSpec)],
+                         held: &mut HashMap<NodeId, HashSet<(u16, String)>>,
+                         idx: usize| {
+                let (node, avail) = &mut candidates[idx];
+                if !fits(avail, &service.resources) || !host_ports_free(held, node.id) {
+                    return false;
+                }
+                consume(avail, &service.resources);
+                held.entry(node.id)
+                    .or_default()
+                    .extend(wanted_host_ports.iter().cloned());
+                true
+            };
+            let mut chosen: Vec<Option<usize>> = vec![None; service.replicas as usize];
+            // A slot keeps the node it runs on while that node still has room,
+            // before any other slot is spread, so a stable cluster moves nothing.
             for slot in 1..=service.replicas {
+                let Some(kept) = retained.get(task_id(slot).as_str()) else {
+                    continue;
+                };
+                let previous = candidates.iter().position(|(n, _)| n.id == kept.node_id);
+                chosen[slot as usize - 1] =
+                    previous.filter(|&idx| claim(&mut candidates, &mut held_host_ports, idx));
+            }
+            for slot in 1..=service.replicas {
+                if chosen[slot as usize - 1].is_some() {
+                    continue;
+                }
                 // Round-robin: start at `slot % len` and wrap around,
                 // picking the first node with enough resources.
-                let start = (slot as usize - 1) % candidates.len();
-                let mut placed = false;
-                for i in 0..candidates.len() {
-                    let idx = (start + i) % candidates.len();
-                    let (node, avail) = &mut candidates[idx];
-                    if fits(avail, &service.resources) && host_ports_free(&held_host_ports, node.id)
-                    {
-                        held_host_ports
-                            .entry(node.id)
-                            .or_default()
-                            .extend(wanted_host_ports.iter().cloned());
-                        let task_id = format!("{}.{}.{revision}", service.id, slot);
-                        let mut spec = spec.clone();
-                        let kept = retained.get(task_id.as_str()).copied();
-                        spec.ips = allocate_ips(&task_id, kept, &mut ipams);
-                        tasks.push(Task {
-                            id: task_id,
-                            tenant_id: service.tenant_id.clone(),
-                            service_id: service.id.clone(),
-                            node_id: node.id,
-                            state: TaskState::Pending,
-                            spec,
-                            restarts: 0,
-                            running_since_unix: None,
-                            last_error: None,
-                            last_exit_code: None,
-                        });
-                        consume(avail, &service.resources);
-                        placed = true;
-                        break;
-                    }
-                }
-                if !placed {
+                let len = candidates.len();
+                let start = (slot as usize - 1) % len;
+                chosen[slot as usize - 1] = (0..len)
+                    .map(|i| (start + i) % len)
+                    .find(|&idx| claim(&mut candidates, &mut held_host_ports, idx));
+                if chosen[slot as usize - 1].is_none() {
                     tracing::warn!(
                         service = %service.id,
                         slot,
                         "no node with enough resources for replica"
                     );
                 }
+            }
+            for (slot, idx) in (1..=service.replicas).zip(chosen) {
+                let Some(idx) = idx else { continue };
+                let task_id = task_id(slot);
+                let mut spec = spec.clone();
+                let kept = retained.get(task_id.as_str()).copied();
+                spec.ips = allocate_ips(&task_id, kept, &mut ipams);
+                tasks.push(Task {
+                    id: task_id,
+                    tenant_id: service.tenant_id.clone(),
+                    service_id: service.id.clone(),
+                    node_id: candidates[idx].0.id,
+                    state: TaskState::Pending,
+                    spec,
+                    restarts: 0,
+                    running_since_unix: None,
+                    last_error: None,
+                    last_exit_code: None,
+                });
             }
         }
     }
