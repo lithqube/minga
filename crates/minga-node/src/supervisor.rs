@@ -916,7 +916,10 @@ impl Supervisor {
                     .await
                 {
                     Ok(agent_id) => {
-                        minga_telemetry::METRICS.task_restarts_total.inc();
+                        minga_telemetry::METRICS
+                            .task_restarts_total
+                            .with_label_values(&[service_id.as_str()])
+                            .inc();
                         tracing::info!(
                             task = %task_id,
                             agent = %agent_id,
@@ -1170,7 +1173,10 @@ impl Supervisor {
                 {
                     Ok(new_container_id) => {
                         self.gave_up_unknown.lock().await.remove(&task_id);
-                        minga_telemetry::METRICS.task_restarts_total.inc();
+                        minga_telemetry::METRICS
+                            .task_restarts_total
+                            .with_label_values(&[service_id.as_str()])
+                            .inc();
                         tracing::info!(
                             task = %task_id,
                             container = %new_container_id,
@@ -1209,7 +1215,10 @@ impl Supervisor {
                         .await
                     {
                         Ok(agent_id) => {
-                            minga_telemetry::METRICS.task_restarts_total.inc();
+                            minga_telemetry::METRICS
+                                .task_restarts_total
+                                .with_label_values(&[service_id.as_str()])
+                                .inc();
                             tracing::info!(
                                 task = %task_id,
                                 agent = %agent_id,

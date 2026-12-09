@@ -118,11 +118,16 @@ pub fn summary(samples: &[Sample]) -> Vec<(String, String)> {
     for (label_text, name) in [
         ("task starts", "minga_task_starts_total"),
         ("task stops", "minga_task_stops_total"),
-        ("task restarts", "minga_task_restarts_total"),
     ] {
         if let Some(v) = first(samples, name) {
             rows.push((label_text.to_string(), v.to_string()));
         }
+    }
+    for s in named(samples, "minga_task_restarts_total") {
+        rows.push((
+            format!("task restarts {}", label(s, "service")),
+            s.value.to_string(),
+        ));
     }
     for s in named(samples, "minga_scheduler_placement_decisions_total") {
         rows.push((
@@ -139,8 +144,16 @@ pub fn summary(samples: &[Sample]) -> Vec<(String, String)> {
             if v == 1.0 { "yes" } else { "no" }.to_string(),
         ));
     }
-    if let Some(v) = first(samples, "minga_raft_replication_lag") {
-        rows.push(("raft replication lag".to_string(), v.to_string()));
+    for (label_text, name) in [
+        ("raft term", "minga_raft_term"),
+        ("raft commit index", "minga_raft_commit_index"),
+        ("raft applied index", "minga_raft_applied_index"),
+        ("raft replication lag", "minga_raft_replication_lag"),
+        ("nats connected", "minga_nats_connected"),
+    ] {
+        if let Some(v) = first(samples, name) {
+            rows.push((label_text.to_string(), v.to_string()));
+        }
     }
     for (s, avg) in averages(samples, "minga_bus_publish_latency_seconds") {
         rows.push((format!("bus publish avg {}", label(s, "topic")), ms(avg)));

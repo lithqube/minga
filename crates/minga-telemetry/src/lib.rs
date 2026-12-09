@@ -86,6 +86,10 @@ mod tests {
             .agent_usage_events_dropped_total
             .with_label_values(&["listener-private-tenant"])
             .inc();
+        METRICS
+            .task_restarts_total
+            .with_label_values(&["shop.web"])
+            .inc();
         let addr = serve("127.0.0.1:0", ReadyState::new()).await.unwrap();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
@@ -104,6 +108,14 @@ mod tests {
         assert!(
             response.contains("minga_agent_pool_total"),
             "node metrics remain available"
+        );
+        assert!(
+            response.contains("minga_raft_replication_lag"),
+            "raft metrics remain available on the unauthenticated listener"
+        );
+        assert!(
+            response.contains("minga_task_restarts_total{service=\"shop.web\"} 1"),
+            "service-labelled restarts carry no tenant label and remain available"
         );
         assert!(
             !response.contains("tenant="),

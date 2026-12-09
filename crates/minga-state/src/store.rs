@@ -104,6 +104,21 @@ pub struct RaftMemberDiagnostics {
     pub transport_reachable: Option<bool>,
 }
 
+/// This node's observed Raft state as plain numbers, for the metrics gauges.
+///
+/// openraft exposes no commit index, so on the leader it is the highest log
+/// index replicated to a quorum of voters; on a follower the last applied
+/// index is the highest index known to be committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaftMetricsSnapshot {
+    pub term: u64,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    /// On the leader, `last_log_index` minus the slowest voter's matched
+    /// index; on a follower, `last_log_index` minus the applied index.
+    pub replication_lag: u64,
+}
+
 /// The cluster state store. Owns the Raft instance and provides
 /// a high-level API for the rest of Minga.
 pub struct StateStore {
@@ -730,6 +745,64 @@ impl StateStore {
             .borrow()
             .purged
             .map(|log_id| log_id.index)
+    }
+
+    /// This node's Raft state as plain numbers, for the telemetry gauges.
+    pub fn raft_metrics_snapshot(&self) -> RaftMetricsSnapshot {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        let last_log = metrics.last_log_index.unwrap_or(0);
+        let applied = metrics.last_applied.map(|log_id| log_id.index).unwrap_or(0);
+        let voters: BTreeSet<NodeId> = metrics.membership_config.voter_ids().collect();
+        // The leader's commit index is the highest index replicated to a
+        // quorum: sort the voters' matched indexes (the leader's own log
+        // counts as matched at `last_log`) and take the median from the top.
+        let commit_index = match &metrics.replication {
+            Some(replication) if !voters.is_empty() => {
+                let mut matched: Vec<u64> = voters
+                    .iter()
+                    .map(|id| {
+                        if *id == self.node_id {
+                            last_log
+                        } else {
+                            replication
+                                .get(id)
+                                .and_then(|log_id| log_id.map(|l| l.index))
+                                .unwrap_or(0)
+                        }
+                    })
+                    .collect();
+                matched.sort_unstable_by(|a, b| b.cmp(a));
+                matched[voters.len() / 2]
+            }
+            _ => applied,
+        };
+        // Replication lag only means something on the leader, where the
+        // per-follower matched indexes live; a follower reports its local
+        // apply lag instead.
+        let replication_lag = match &metrics.replication {
+            Some(replication) if !voters.is_empty() => {
+                let slowest = voters
+                    .iter()
+                    .filter(|id| **id != self.node_id)
+                    .map(|id| {
+                        replication
+                            .get(id)
+                            .and_then(|log_id| log_id.map(|l| l.index))
+                            .unwrap_or(0)
+                    })
+                    .min()
+                    .unwrap_or(last_log);
+                last_log.saturating_sub(slowest)
+            }
+            _ => last_log.saturating_sub(applied),
+        };
+        RaftMetricsSnapshot {
+            term: metrics.current_term,
+            commit_index,
+            applied_index: applied,
+            replication_lag,
+        }
     }
 
     /// Shuts down the Raft instance and the RPC server.

@@ -1021,6 +1021,13 @@ impl ApiServer {
                     ready.set_raft_ready(store.raft_ready());
                     let leader = store.is_leader().await;
                     METRICS.raft_leader.set(if leader { 1.0 } else { 0.0 });
+                    let raft = store.raft_metrics_snapshot();
+                    METRICS.record_raft_state(
+                        raft.term,
+                        raft.commit_index,
+                        raft.applied_index,
+                        raft.replication_lag,
+                    );
                     revocations_published =
                         crate::handlers::sync_nats_revocations(&app, leader, revocations_published)
                             .await;
