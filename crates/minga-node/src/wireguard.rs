@@ -257,7 +257,24 @@ fn remove_interface() -> Result<(), WireGuardError> {
 fn wireguard_assignment_key(tenant_id: &str, node_id: u64) -> String {
     format!("{tenant_id}.node.{node_id}.wg")
 }
+
+/// First retry delay for a peer `wg` refused; doubles per consecutive failure.
+const PEER_RETRY_BASE: Duration = Duration::from_secs(5);
+/// Longest wait between retries of refused WireGuard peers.
+const PEER_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Delay before the next retry after `failures` consecutive applies that left
+/// peers behind: 5 s, 10 s, 20 s, ... capped at 5 minutes.
+fn peer_retry_delay(failures: u32) -> Duration {
+    PEER_RETRY_BASE
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+        .min(PEER_RETRY_MAX)
+}
+
 /// Watches this node's peer assignment and reconciles its WireGuard mesh.
+///
+/// A peer `wg` refuses once is retried on a timer with backoff, so a stable
+/// cluster still heals without a KV change.
 pub async fn run_wireguard_assignments(
     bus: Arc<dyn EventBus>,
     node_id: u64,
@@ -268,6 +285,11 @@ pub async fn run_wireguard_assignments(
 ) {
     let key = wireguard_assignment_key(tenant_id, node_id);
     let mut current = None;
+    // The last assignment seen, replayed by the retry timer when an apply
+    // left peers behind.
+    let mut last: Option<(Option<Vec<u8>>, bool)> = None;
+    let mut failures: u32 = 0;
+    let mut retry_at: Option<tokio::time::Instant> = None;
 
     loop {
         let mut assignments = match bus.watch_assignments(&key).await {
@@ -279,41 +301,65 @@ pub async fn run_wireguard_assignments(
             }
         };
 
-        while let Some(event) = assignments.next().await {
-            if event.key != key {
-                continue;
-            }
-            // `ip` and `wg` block; keep them off the runtime the scheduler
-            // and supervisor share.
-            let key_path = key_path.clone();
-            let runtime = tokio::runtime::Handle::current();
-            let mut current_state = current.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                runtime
-                    .block_on(apply_peer_assignment(
-                        node_id,
-                        event.value.as_deref(),
-                        event.op == KvOp::Delete,
-                        &key_path,
-                        listen_port,
-                        mtu,
-                        &mut current_state,
-                    ))
-                    .map(|()| current_state)
-            })
-            .await;
-            match result {
-                Ok(Ok(updated)) => current = updated,
-                Ok(Err(error)) => {
-                    tracing::warn!(node_id, error = %error, "cannot apply WireGuard peer assignment");
-                    // A failed apply may have changed the kernel partway; forget
-                    // the cached set so the retry re-applies every peer.
-                    current = None;
-                    break;
+        loop {
+            let next = tokio::select! {
+                event = assignments.next() => {
+                    let Some(event) = event else {
+                        break;
+                    };
+                    if event.key != key {
+                        continue;
+                    }
+                    let event = (event.value, event.op == KvOp::Delete);
+                    last = Some(event.clone());
+                    event
+                }
+                _ = wait_for_retry(retry_at) => {
+                    match last.clone() {
+                        Some(event) => event,
+                        None => {
+                            retry_at = None;
+                            continue;
+                        }
+                    }
+                }
+            };
+            match apply_assignment(
+                node_id,
+                next.0,
+                next.1,
+                &key_path,
+                listen_port,
+                mtu,
+                &mut current,
+            )
+            .await
+            {
+                Ok(failed) => {
+                    minga_telemetry::METRICS
+                        .wireguard_peers_failed
+                        .set(failed as f64);
+                    if failed > 0 {
+                        failures += 1;
+                        let delay = peer_retry_delay(failures);
+                        tracing::info!(
+                            node_id,
+                            failed,
+                            failures,
+                            ?delay,
+                            "WireGuard peers failed to apply; retry scheduled"
+                        );
+                        retry_at = Some(tokio::time::Instant::now() + delay);
+                    } else {
+                        failures = 0;
+                        retry_at = None;
+                    }
                 }
                 Err(error) => {
-                    tracing::warn!(node_id, error = %error, "WireGuard peer assignment task failed");
-                    current = None;
+                    tracing::warn!(node_id, error = %error, "cannot apply WireGuard peer assignment");
+                    minga_telemetry::METRICS.wireguard_peers_failed.set(0.0);
+                    // A failed apply may have changed the kernel partway; forget
+                    // the cached set so the retry re-applies every peer.
                     break;
                 }
             }
@@ -326,6 +372,65 @@ pub async fn run_wireguard_assignments(
     }
 }
 
+/// Sleeps until the scheduled retry; pends forever when none is scheduled.
+async fn wait_for_retry(retry_at: Option<tokio::time::Instant>) {
+    match retry_at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Applies one assignment event off the runtime thread. Returns the number of
+/// peers `wg` refused; those stay out of `current` and are retried by the loop.
+async fn apply_assignment(
+    node_id: u64,
+    value: Option<Vec<u8>>,
+    deleted: bool,
+    key_path: &Path,
+    listen_port: u16,
+    mtu: u16,
+    current: &mut Option<minga_net::wireguard::WireGuardPeerSet>,
+) -> Result<usize, WireGuardError> {
+    // `ip` and `wg` block; keep them off the runtime the scheduler
+    // and supervisor share.
+    let key_path = key_path.to_path_buf();
+    let runtime = tokio::runtime::Handle::current();
+    let mut current_state = current.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        runtime
+            .block_on(apply_peer_assignment(
+                node_id,
+                value.as_deref(),
+                deleted,
+                &key_path,
+                listen_port,
+                mtu,
+                &mut current_state,
+            ))
+            .map(|failed| (current_state, failed))
+    })
+    .await;
+    match result {
+        Ok(Ok((updated, failed))) => {
+            *current = updated;
+            Ok(failed)
+        }
+        Ok(Err(error)) => {
+            *current = None;
+            Err(error)
+        }
+        Err(error) => {
+            *current = None;
+            Err(WireGuardError::Command(format!(
+                "WireGuard peer assignment task failed: {error}"
+            )))
+        }
+    }
+}
+
+/// Applies one assignment. Returns how many peers `wg` refused; those stay
+/// out of the cached set so the next apply (KV event or retry timer) tries
+/// them again instead of matching `current`.
 #[cfg(target_os = "linux")]
 async fn apply_peer_assignment(
     node_id: u64,
@@ -335,7 +440,7 @@ async fn apply_peer_assignment(
     listen_port: u16,
     mtu: u16,
     current: &mut Option<minga_net::wireguard::WireGuardPeerSet>,
-) -> Result<(), WireGuardError> {
+) -> Result<usize, WireGuardError> {
     let set = if deleted {
         None
     } else {
@@ -350,54 +455,46 @@ async fn apply_peer_assignment(
     let set = set.map(|set| usable_peer_set(&set, node_id)).transpose()?;
     if set.as_ref() == current.as_ref() {
         match set.as_ref() {
-            Some(set) if set.peers.is_empty() => return Ok(()),
-            #[cfg(target_os = "linux")]
-            Some(_) if interface_is_up()? => return Ok(()),
-            #[cfg(not(target_os = "linux"))]
-            Some(_) => return Ok(()),
+            Some(set) if set.peers.is_empty() => return Ok(0),
+            Some(_) if interface_is_up()? => return Ok(0),
             _ => {}
         }
     }
 
     let network_setup = minga_node_network_setup(key_path);
     let Some(mut set) = set else {
-        #[cfg(target_os = "linux")]
         remove_interface()?;
         network_setup
             .teardown_wireguard_mesh()
             .await
             .map_err(|error| WireGuardError::Command(error.to_string()))?;
         *current = None;
-        return Ok(());
+        return Ok(0);
     };
     if set.peers.is_empty() {
-        #[cfg(target_os = "linux")]
         remove_interface()?;
         network_setup
             .setup_wireguard_mesh(&set.networks)
             .await
             .map_err(|error| WireGuardError::Command(error.to_string()))?;
         *current = Some(set);
-        return Ok(());
+        return Ok(0);
     }
 
-    #[cfg(target_os = "linux")]
     ensure_interface(key_path, listen_port, mtu, node_id, set.peers.len())?;
-    #[cfg(target_os = "linux")]
-    {
-        let failed = apply_peer_diff(&set, current.as_ref())?;
-        // A peer `wg` refused stays out of the applied set, so the next
-        // assignment retries it instead of matching `current`.
-        set.peers.retain(|peer| !failed.contains(&peer.public_key));
-        network_setup
-            .setup_wireguard_mesh(&set.networks)
-            .await
-            .map_err(|error| WireGuardError::Command(error.to_string()))?;
-        apply_routes(&set)?;
-    }
+    let failed = apply_peer_diff(&set, current.as_ref())?;
+    // A peer `wg` refused stays out of the applied set, so the retry
+    // re-applies it instead of matching `current`.
+    let failed_count = failed.len();
+    set.peers.retain(|peer| !failed.contains(&peer.public_key));
+    network_setup
+        .setup_wireguard_mesh(&set.networks)
+        .await
+        .map_err(|error| WireGuardError::Command(error.to_string()))?;
+    apply_routes(&set)?;
     *current = Some(set);
-    tracing::info!(node_id, "WireGuard peer assignment applied");
-    Ok(())
+    tracing::info!(node_id, failed_count, "WireGuard peer assignment applied");
+    Ok(failed_count)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -409,7 +506,7 @@ async fn apply_peer_assignment(
     listen_port: u16,
     mtu: u16,
     current: &mut Option<minga_net::wireguard::WireGuardPeerSet>,
-) -> Result<(), WireGuardError> {
+) -> Result<usize, WireGuardError> {
     let _ = (node_id, value, deleted, key_path, listen_port, mtu, current);
     Err(WireGuardError::UnsupportedPlatform)
 }
@@ -1044,5 +1141,64 @@ mod tests {
             }
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_refused_peer_is_retried_on_the_next_apply() {
+        let mut refused = shared_peer(2, "10.242.0.10/32");
+        refused.endpoint = Some("unresolvable.invalid:51820".into());
+        let reachable = shared_peer(3, "10.242.0.11/32");
+        let set = shared_set(vec![refused.clone(), reachable.clone()]);
+        // First apply: `wg` refuses one peer, the other applies.
+        let mut calls = Vec::new();
+        let failed = configure_peers(&set, None, &HashMap::new(), &HashMap::new(), |args| {
+            calls.push(args.join(" "));
+            if args.contains(&"unresolvable.invalid:51820") {
+                Err(WireGuardError::Command("Name or service not known".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(failed, HashSet::from([refused.public_key.clone()]));
+        // The cached set drops the refused peer, like apply_peer_assignment does,
+        // and the kernel only has the peer that applied.
+        let mut applied = set.clone();
+        applied
+            .peers
+            .retain(|peer| !failed.contains(&peer.public_key));
+        let existing = HashMap::from([(
+            reachable.public_key.clone(),
+            vec!["10.242.0.11/32".to_owned()],
+        )]);
+        // Second apply with no assignment change: the refused peer must be
+        // retried, not skipped as unchanged.
+        calls.clear();
+        let failed = configure_peers(&set, Some(&applied), &existing, &HashMap::new(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert!(failed.is_empty());
+        assert!(
+            calls.iter().any(|call| call.contains(&refused.public_key)),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains(&reachable.public_key)),
+            "the applied peer must not be reconfigured: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn peer_retry_delay_doubles_per_failure_and_caps() {
+        assert_eq!(peer_retry_delay(1), Duration::from_secs(5));
+        assert_eq!(peer_retry_delay(2), Duration::from_secs(10));
+        assert_eq!(peer_retry_delay(3), Duration::from_secs(20));
+        assert_eq!(peer_retry_delay(6), Duration::from_secs(160));
+        assert_eq!(peer_retry_delay(7), Duration::from_secs(300));
+        assert_eq!(peer_retry_delay(100), Duration::from_secs(300));
     }
 }
