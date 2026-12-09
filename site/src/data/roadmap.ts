@@ -171,10 +171,7 @@ export const milestones: Milestone[] = [
     status: 'proposed',
     title: 'Not scheduled yet',
     features: [],
-    security: [
-      'A server-side audit trail with the tenant (ADR 0005, ADR 0008)',
-      'A seccomp profile for containers',
-    ],
+    security: ['A server-side audit trail with the tenant (ADR 0005, ADR 0008)', 'A seccomp profile for containers'],
     source: 'docs/adr/0005-api-identity-and-roles.md',
   },
 ];
