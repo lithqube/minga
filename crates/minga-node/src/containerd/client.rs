@@ -374,6 +374,48 @@ impl ContainerdClient {
         }
     }
 
+    /// List every image in the `minga` namespace.
+    pub async fn list_images(&mut self) -> Result<Vec<Image>, ClientError> {
+        let request = ListImagesRequest {};
+        let response: ListImagesResponse = self.unary(request, paths::IMAGE_LIST, "").await?;
+        Ok(response.images)
+    }
+
+    /// Delete an image record. Snapshots are the caller's to remove first
+    /// ([`ContainerdClient::remove_snapshot`]); a missing image is `Ok(())`.
+    pub async fn delete_image(&mut self, name: &str) -> Result<(), ClientError> {
+        let request = DeleteImageRequest {
+            name: name.to_string(),
+        };
+        match self
+            .unary::<DeleteImageRequest, DeleteImageResponse>(request, paths::IMAGE_DELETE, "")
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(ClientError::Grpc(status)) if status.code() == tonic::Code::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replace an image's labels (field mask `labels`), e.g. to mark an
+    /// image `minga/preloaded` when it was pulled on purpose.
+    pub async fn update_image_labels(
+        &mut self,
+        name: &str,
+        labels: std::collections::HashMap<String, String>,
+    ) -> Result<(), ClientError> {
+        let request = UpdateImageRequest {
+            image: Some(Image {
+                name: name.to_string(),
+                labels,
+                target: None,
+            }),
+            update_fields: vec!["labels".to_string()],
+        };
+        let _: UpdateImageResponse = self.unary(request, paths::IMAGE_UPDATE, "").await?;
+        Ok(())
+    }
+
     // --- Transfer and Streaming ---------------------------------------------
 
     /// Pulls `reference` into the image store and unpacks it with

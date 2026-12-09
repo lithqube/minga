@@ -220,6 +220,28 @@ enum ImageCommand {
         #[arg(long, default_value = "/run/containerd/containerd.sock")]
         containerd_socket: String,
     },
+    /// Reclaim unused images from the Minga containerd namespace.
+    ///
+    /// Lists what would be removed and removes nothing without `--yes`.
+    /// Never removes an image a container on this node uses, or one named
+    /// on stdin (one reference per line; `minga-ctl image prune` sends the
+    /// service and task images). An image pulled with `minga image pull`
+    /// is kept unless `--all` is given, because an air-gapped node cannot
+    /// pull it again. With `--yes`, each removed image's snapshots are
+    /// deleted first, freeing their disk. On stdout: one image reference
+    /// per line, the ones that would be (or were) removed; prose goes to
+    /// stderr.
+    Prune {
+        /// Also remove preloaded images that no service references.
+        #[arg(long)]
+        all: bool,
+        /// Actually remove; without it the command only lists.
+        #[arg(long)]
+        yes: bool,
+        /// Path to the containerd gRPC socket.
+        #[arg(long, default_value = "/run/containerd/containerd.sock")]
+        containerd_socket: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -3227,7 +3249,81 @@ async fn run_image(cmd: ImageCommand) -> ExitCode {
             .await
             {
                 Ok(()) => {
+                    // Mark the image as preloaded, so `image prune` keeps it
+                    // on an air-gapped node unless `--all` is given.
+                    let mut client = client;
+                    if let Err(e) = client
+                        .update_image_labels(
+                            &image_ref,
+                            std::collections::HashMap::from([(
+                                minga_node::containerd::prune::PRELOADED_LABEL.to_string(),
+                                "true".to_string(),
+                            )]),
+                        )
+                        .await
+                    {
+                        eprintln!("warning: pulled, but cannot label as preloaded: {e}");
+                    }
                     eprintln!("done");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ImageCommand::Prune {
+            all,
+            yes,
+            containerd_socket,
+        } => {
+            // Protected references (service specs, task images) arrive on
+            // stdin, one per line, so they never appear in a process listing.
+            let mut protected = Vec::new();
+            let mut line = String::new();
+            use std::io::Read as _;
+            if let Err(e) = std::io::stdin().lock().read_to_string(&mut line) {
+                eprintln!("error: cannot read protected image list from stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+            for raw in line.lines() {
+                let raw = raw.trim();
+                if !raw.is_empty() {
+                    protected.push(raw.to_string());
+                }
+            }
+            let mut client =
+                match minga_node::containerd::ContainerdClient::connect(containerd_socket).await {
+                    Ok(client) => client,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let options = minga_node::containerd::prune::PruneOptions {
+                remove: yes,
+                include_preloaded: all,
+                protected: &protected,
+                snapshotter: minga_node::containerd::DEFAULT_SNAPSHOTTER,
+            };
+            match minga_node::containerd::prune::prune(&mut client, &options).await {
+                Ok(report) => {
+                    let what = if yes { "removed" } else { "would remove" };
+                    for name in report.removals() {
+                        println!("{name}");
+                    }
+                    let kept = report.entries.len() - report.removals().len();
+                    eprintln!(
+                        "{}: {} image(s), kept {kept} (in use or preloaded)",
+                        what,
+                        report.removals().len()
+                    );
+                    if !yes {
+                        eprintln!(
+                            "dry run: nothing was removed; pass --yes to remove these images"
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
