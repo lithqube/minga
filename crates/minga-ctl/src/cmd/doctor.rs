@@ -496,27 +496,32 @@ pub async fn run(
 
 async fn collect_inventory(report: &mut DoctorReport, conn: &Connection, timeout: Duration) {
     match probe(timeout, conn.api.get("nodes", None)).await {
-        Ok(value) => match count_collection(&value, "nodes") {
-            Some(count) => {
-                report.inventory.node_count = Some(count);
-                report.findings.push(Finding::new(
+        Ok(value) => {
+            report
+                .findings
+                .extend(quarantined_namespace_findings(&value));
+            match count_collection(&value, "nodes") {
+                Some(count) => {
+                    report.inventory.node_count = Some(count);
+                    report.findings.push(Finding::new(
+                        "node-inventory",
+                        Severity::Info,
+                        Status::Ok,
+                        "node inventory retrieved",
+                        format!("{count} nodes"),
+                        "No action required.",
+                    ));
+                }
+                None => report.findings.push(Finding::new(
                     "node-inventory",
-                    Severity::Info,
-                    Status::Ok,
-                    "node inventory retrieved",
-                    format!("{count} nodes"),
-                    "No action required.",
-                ));
+                    Severity::Warning,
+                    Status::Unknown,
+                    "node inventory response was not a recognized collection",
+                    "Response structure omitted",
+                    "Upgrade minga-ctl or compare its version with the server release.",
+                )),
             }
-            None => report.findings.push(Finding::new(
-                "node-inventory",
-                Severity::Warning,
-                Status::Unknown,
-                "node inventory response was not a recognized collection",
-                "Response structure omitted",
-                "Upgrade minga-ctl or compare its version with the server release.",
-            )),
-        },
+        }
         Err(error) => report.findings.push(probe_finding(
             "node-inventory",
             "node inventory unavailable",
@@ -596,6 +601,43 @@ fn count_collection(value: &Value, key: &str) -> Option<usize> {
         .as_array()
         .or_else(|| value.get(key).and_then(Value::as_array))
         .map(|items| items.len())
+}
+
+/// One finding per node whose quarantine label names task namespaces that
+/// could not be recovered at start (issue #260). Their networking stays
+/// blocked; every other task on the node is unaffected.
+fn quarantined_namespace_findings(value: &Value) -> Vec<Finding> {
+    let Some(items) = value
+        .as_array()
+        .or_else(|| value.get("nodes").and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for node in items {
+        let Some(names) = node
+            .get("Spec")
+            .and_then(|spec| spec.get("Labels"))
+            .and_then(|labels| labels.get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL))
+            .and_then(Value::as_str)
+            .filter(|names| !names.is_empty())
+        else {
+            continue;
+        };
+        let node_id = node.get("ID").and_then(Value::as_str).unwrap_or("unknown");
+        findings.push(Finding::new(
+            "node-quarantined-netns",
+            Severity::Warning,
+            Status::Degraded,
+            format!("node {node_id} has quarantined task namespace(s): {names}"),
+            format!(
+                "node label {} = {names}",
+                minga_state::types::NODE_QUARANTINED_NETNS_LABEL
+            ),
+            "Check the node's log for the quarantine reason; free the namespace (stop the process inside it, or remove it) so the next recovery can reclaim it.",
+        ));
+    }
+    findings
 }
 
 fn task_counts(value: &Value) -> Option<TaskCounts> {
@@ -761,6 +803,41 @@ mod tests {
     use crate::config::{Context, Resolved};
     use crate::transport::Connection;
     use serde_json::json;
+
+    #[test]
+    fn quarantined_namespace_findings_name_each_node_and_namespace() {
+        let label = minga_state::types::NODE_QUARANTINED_NETNS_LABEL;
+        let mut quarantined = serde_json::Map::new();
+        quarantined.insert("zone".to_owned(), json!("a"));
+        quarantined.insert(label.to_owned(), json!("minga-t1,minga-t2"));
+        let mut cleared = serde_json::Map::new();
+        cleared.insert(label.to_owned(), json!(""));
+        let nodes = json!([
+            {"ID": "2", "Spec": {"Labels": quarantined}},
+            {"ID": "3", "Spec": {"Labels": {"zone": "b"}}},
+            {"ID": "4", "Spec": {"Labels": cleared}}
+        ]);
+        let findings = quarantined_namespace_findings(&nodes);
+        assert_eq!(
+            findings.len(),
+            1,
+            "only the labeled node reports: {findings:?}"
+        );
+        assert_eq!(findings[0].id, "node-quarantined-netns");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert!(
+            findings[0].summary.contains("node 2")
+                && findings[0].summary.contains("minga-t1,minga-t2"),
+            "the names must appear in the finding: {}",
+            findings[0].summary
+        );
+
+        // The {"nodes": [...]} wrapper shape is recognized too.
+        let wrapped = json!({"nodes": nodes.as_array().unwrap()});
+        assert_eq!(quarantined_namespace_findings(&wrapped).len(), 1);
+        assert!(quarantined_namespace_findings(&json!([])).is_empty());
+        assert!(quarantined_namespace_findings(&json!({"other": []})).is_empty());
+    }
 
     #[test]
     fn support_bundle_redacts_secrets_paths_and_endpoints() {

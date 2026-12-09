@@ -30,6 +30,8 @@ use std::path::PathBuf;
 use minga_net::Cidr;
 use minga_state::types::{NetworkId, PortMapping};
 
+use crate::registration::QuarantineState;
+
 pub use crate::netns_rules::NetfilterUnsupported;
 use crate::netns_rules::{
     egress_delete_args, egress_delete_script, egress_listener_script, egress_policy_script,
@@ -901,6 +903,8 @@ pub struct NetworkSetup {
     /// refuses their non-local queries. Kept with the egress state files:
     /// added when the rules are applied or recovered, removed at teardown.
     local_only_dns: minga_net::LocalOnlySources,
+    /// Namespaces quarantined by the last recovery pass.
+    quarantine: std::sync::Arc<QuarantineState>,
 }
 /// The netns handle path. `/var/run/netns` is the one location every tool
 /// (`ip`, runc, `nsenter`) agrees on; `IPNETNS_DIR` indirection proved
@@ -949,7 +953,26 @@ impl NetworkSetup {
             legacy_ingress_cleaned: std::sync::Mutex::new(false),
             egress_proxy_port: EGRESS_PROXY_PORT,
             local_only_dns: Default::default(),
+            quarantine: std::sync::Arc::new(QuarantineState::default()),
         }
+    }
+
+    /// Shares the quarantine state reported to the cluster, e.g. with the
+    /// node's lease publisher.
+    pub fn with_quarantine_state(mut self, quarantine: std::sync::Arc<QuarantineState>) -> Self {
+        self.quarantine = quarantine;
+        self
+    }
+
+    /// The shared quarantine state; names appear in the node label
+    /// `minga.io/quarantined-netns` and in `minga-ctl doctor`.
+    pub fn quarantine_state(&self) -> std::sync::Arc<QuarantineState> {
+        std::sync::Arc::clone(&self.quarantine)
+    }
+
+    /// Namespaces quarantined by the last recovery pass.
+    pub fn quarantined_namespaces(&self) -> Vec<String> {
+        self.quarantine.names()
     }
 
     /// The set the node's DNS server shares with this setup.
@@ -2073,20 +2096,27 @@ impl NetworkSetup {
         result
     }
     /// Reinstalls source-IP guards for tasks that survived a node restart.
+    ///
+    /// One namespace that cannot be recovered no longer blocks the others
+    /// (issue #260): it is quarantined — reported by name, kept blocked —
+    /// while every recoverable namespace gets its guards back and the
+    /// fail-closed block is lifted for the rest.
     pub async fn reconcile_task_source_filters(&self) -> Result<(), NetError> {
+        let mut quarantined = std::collections::BTreeSet::new();
         let mut entries = match tokio::fs::read_dir(&self.state_dir).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let namespaces = output("ip", &["netns", "list"]).await?;
-                self.reclaim_untracked_namespaces(
-                    namespaces
-                        .lines()
-                        .filter_map(|line| line.split_whitespace().next())
-                        .filter(|namespace| namespace.starts_with("minga-")),
-                )
-                .await?;
-                self.unblock_task_networking().await?;
-                return Ok(());
+                quarantined.extend(
+                    self.reclaim_untracked_namespaces(
+                        namespaces
+                            .lines()
+                            .filter_map(|line| line.split_whitespace().next())
+                            .filter(|namespace| namespace.starts_with("minga-")),
+                    )
+                    .await,
+                );
+                return self.finish_reconcile(quarantined).await;
             }
             Err(error) => return Err(error.into()),
         };
@@ -2118,97 +2148,146 @@ impl NetworkSetup {
             {
                 continue;
             }
-            let raw = tokio::fs::read(&path).await?;
-            let mut state: TaskNetState = serde_json::from_slice(&raw)?;
-            if state.format_version > TASK_NET_STATE_FORMAT_VERSION {
-                return Err(NetError::Command {
-                    cmd: format!("read task state {}", path.display()),
-                    stderr: format!(
-                        "unsupported task network state version {}",
-                        state.format_version
-                    ),
-                });
-            }
-            if state.veths.len() != state.ips.len() {
-                let task_links = output("ip", &["-n", namespace, "-o", "link", "show"]).await?;
-                let task_addresses =
-                    output("ip", &["-n", namespace, "-o", "-4", "addr", "show"]).await?;
-                state.veths = state
-                    .ips
-                    .iter()
-                    .map(|ip| task_veth_for_ip(&task_links, &task_addresses, &host_links, *ip))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| NetError::Command {
-                        cmd: format!("ip -n {namespace} -o -4 addr show"),
-                        stderr: "could not map a task IP to its host veth".into(),
-                    })?;
-            }
-            if state.format_version != TASK_NET_STATE_FORMAT_VERSION {
-                state.format_version = TASK_NET_STATE_FORMAT_VERSION;
-            }
-            write_atomic(&path, &serde_json::to_vec(&state)?).await?;
-            for (veth, ip) in state.veths.iter().zip(&state.ips) {
-                ensure_task_source_rules(veth, *ip).await?;
-            }
-            if state.required_egress {
-                self.set_local_only_dns(&state.ips, true);
-                if state.ips.len() != state.bridges.len()
-                    || state.ips.len() != state.gateways.len()
-                    || state.ips.len() != state.veths.len()
-                {
-                    return Err(NetError::Command {
-                        cmd: format!("nft egress policy for {namespace}"),
-                        stderr: "required-egress state is incomplete".into(),
-                    });
-                }
-                run(
-                    "ip",
-                    &[
-                        "netns",
-                        "exec",
-                        namespace,
-                        "sysctl",
-                        "-q",
-                        "-w",
-                        "net.ipv6.conf.all.disable_ipv6=1",
-                        "net.ipv6.conf.default.disable_ipv6=1",
-                    ],
-                )
-                .await?;
-                run_nft_script(&egress_policy_script(
-                    &egress_table_name(task_id),
-                    &state.ips,
-                    &state.bridges,
-                    &state.gateways,
-                    &state.veths,
-                    self.egress_proxy_port,
-                ))
-                .await?;
+            if let Err(error) = self.reconcile_one_task(namespace, &path, &host_links).await {
+                tracing::warn!(
+                    %namespace,
+                    %error,
+                    "cannot recover this task namespace; quarantining it, its networking stays blocked"
+                );
+                quarantined.insert(namespace.to_owned());
             }
         }
-        self.reclaim_untracked_namespaces(untracked_namespaces.iter().map(String::as_str))
+        quarantined.extend(
+            self.reclaim_untracked_namespaces(untracked_namespaces.iter().map(String::as_str))
+                .await,
+        );
+        self.finish_reconcile(quarantined).await
+    }
+
+    /// Recovers one tracked namespace: re-reads its state file and reinstalls
+    /// the source guards and egress policy. Any failure quarantines just this
+    /// namespace instead of failing the whole pass.
+    async fn reconcile_one_task(
+        &self,
+        namespace: &str,
+        path: &std::path::Path,
+        host_links: &str,
+    ) -> Result<(), NetError> {
+        let raw = tokio::fs::read(path).await?;
+        let mut state: TaskNetState = serde_json::from_slice(&raw)?;
+        if state.format_version > TASK_NET_STATE_FORMAT_VERSION {
+            return Err(NetError::Command {
+                cmd: format!("read task state {}", path.display()),
+                stderr: format!(
+                    "unsupported task network state version {}",
+                    state.format_version
+                ),
+            });
+        }
+        if state.veths.len() != state.ips.len() {
+            let task_links = output("ip", &["-n", namespace, "-o", "link", "show"]).await?;
+            let task_addresses =
+                output("ip", &["-n", namespace, "-o", "-4", "addr", "show"]).await?;
+            state.veths = state
+                .ips
+                .iter()
+                .map(|ip| task_veth_for_ip(&task_links, &task_addresses, host_links, *ip))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| NetError::Command {
+                    cmd: format!("ip -n {namespace} -o -4 addr show"),
+                    stderr: "could not map a task IP to its host veth".into(),
+                })?;
+        }
+        if state.format_version != TASK_NET_STATE_FORMAT_VERSION {
+            state.format_version = TASK_NET_STATE_FORMAT_VERSION;
+        }
+        write_atomic(path, &serde_json::to_vec(&state)?).await?;
+        for (veth, ip) in state.veths.iter().zip(&state.ips) {
+            ensure_task_source_rules(veth, *ip).await?;
+        }
+        if state.required_egress {
+            self.set_local_only_dns(&state.ips, true);
+            if state.ips.len() != state.bridges.len()
+                || state.ips.len() != state.gateways.len()
+                || state.ips.len() != state.veths.len()
+            {
+                return Err(NetError::Command {
+                    cmd: format!("nft egress policy for {namespace}"),
+                    stderr: "required-egress state is incomplete".into(),
+                });
+            }
+            run(
+                "ip",
+                &[
+                    "netns",
+                    "exec",
+                    namespace,
+                    "sysctl",
+                    "-q",
+                    "-w",
+                    "net.ipv6.conf.all.disable_ipv6=1",
+                    "net.ipv6.conf.default.disable_ipv6=1",
+                ],
+            )
             .await?;
-        self.unblock_task_networking().await?;
+            run_nft_script(&egress_policy_script(
+                &egress_table_name(namespace.strip_prefix("minga-").unwrap_or(namespace)),
+                &state.ips,
+                &state.bridges,
+                &state.gateways,
+                &state.veths,
+                self.egress_proxy_port,
+            ))
+            .await?;
+        }
         Ok(())
     }
 
-    /// Removes a `minga-*` namespace that has no state file (state wiped, or
-    /// a crash before the state write). No source guard can be rebuilt for
-    /// it, so it must not outlive start: left in place it would block every
-    /// task. A namespace some process still runs in is kept and refused, as
-    /// deleting its name would leave that process unguarded.
+    /// Lifts the fail-closed block for every task except the quarantined
+    /// namespaces, records them by name in the log and in the shared
+    /// quarantine state (surfaced by `minga-ctl doctor`), and keeps each
+    /// quarantined namespace's traffic dropped.
+    async fn finish_reconcile(
+        &self,
+        quarantined: std::collections::BTreeSet<String>,
+    ) -> Result<(), NetError> {
+        for namespace in &quarantined {
+            tracing::warn!(
+                %namespace,
+                "task namespace is quarantined: its networking stays blocked until it can be reclaimed"
+            );
+        }
+        if !quarantined.is_empty() {
+            tracing::error!(
+                namespaces = ?quarantined,
+                "quarantined task namespaces at start; all other task networking is unblocked"
+            );
+        }
+        self.quarantine.set(quarantined.iter().cloned());
+        self.unblock_task_networking_except(&quarantined).await
+    }
+
+    /// Removes every reclaimable `minga-*` namespace that has no state file,
+    /// and returns the names of the ones that could not be reclaimed (a live
+    /// process inside, or a failed teardown) so they can be quarantined
+    /// instead of blocking every other task.
     async fn reclaim_untracked_namespaces<'a>(
         &self,
         namespaces: impl Iterator<Item = &'a str>,
-    ) -> Result<(), NetError> {
-        // Every reclaimable one goes before the first refusal is reported.
-        let mut first_error = None;
+    ) -> Vec<String> {
+        // Every reclaimable one goes before the refusals are reported.
+        let mut refused = Vec::new();
         for namespace in namespaces {
             if let Err(error) = self.reclaim_untracked_namespace(namespace).await {
-                first_error.get_or_insert(error);
+                tracing::warn!(
+                    %namespace,
+                    %error,
+                    "cannot reclaim this task namespace; quarantining it"
+                );
+                refused.push(namespace.to_owned());
             }
         }
-        first_error.map_or(Ok(()), Err)
+        refused
     }
 
     async fn reclaim_untracked_namespace(&self, namespace: &str) -> Result<(), NetError> {
@@ -2292,6 +2371,177 @@ impl NetworkSetup {
         }
         Ok(())
     }
+
+    /// Flushes the fail-closed chains, then keeps each quarantined namespace
+    /// blocked: per host-veth drops when its veths can be found, per-bridge
+    /// drops otherwise. The quarantined namespace never gets its traffic
+    /// opened; every other task's does.
+    async fn unblock_task_networking_except(
+        &self,
+        quarantined: &std::collections::BTreeSet<String>,
+    ) -> Result<(), NetError> {
+        self.unblock_task_networking().await?;
+        for namespace in quarantined {
+            let (veths, bridges) = namespace_interfaces(namespace).await?;
+            // The chains may not exist yet when recovery runs without a prior
+            // fail-closed transition; create them so the drops have a home.
+            for chain in [TASK_FAIL_CLOSED_IN_CHAIN, TASK_FAIL_CLOSED_OUT_CHAIN] {
+                run_tolerated("iptables", &["-w", "5", "-t", "filter", "-N", chain]).await;
+            }
+            if !veths.is_empty() {
+                for veth in &veths {
+                    run(
+                        "iptables",
+                        &[
+                            "-w",
+                            "5",
+                            "-t",
+                            "filter",
+                            "-A",
+                            TASK_FAIL_CLOSED_IN_CHAIN,
+                            "-m",
+                            "physdev",
+                            "--physdev-in",
+                            veth,
+                            "-j",
+                            "DROP",
+                        ],
+                    )
+                    .await?;
+                    run(
+                        "iptables",
+                        &[
+                            "-w",
+                            "5",
+                            "-t",
+                            "filter",
+                            "-A",
+                            TASK_FAIL_CLOSED_OUT_CHAIN,
+                            "-m",
+                            "physdev",
+                            "--physdev-out",
+                            veth,
+                            "-j",
+                            "DROP",
+                        ],
+                    )
+                    .await?;
+                }
+            } else {
+                for bridge in &bridges {
+                    run(
+                        "iptables",
+                        &[
+                            "-w",
+                            "5",
+                            "-t",
+                            "filter",
+                            "-A",
+                            TASK_FAIL_CLOSED_IN_CHAIN,
+                            "-i",
+                            bridge,
+                            "-j",
+                            "DROP",
+                        ],
+                    )
+                    .await?;
+                    run(
+                        "iptables",
+                        &[
+                            "-w",
+                            "5",
+                            "-t",
+                            "filter",
+                            "-A",
+                            TASK_FAIL_CLOSED_OUT_CHAIN,
+                            "-o",
+                            bridge,
+                            "-j",
+                            "DROP",
+                        ],
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Maps a task namespace to its host-side veth ends and their bridges: the
+/// namespace's `ip -o link show` lists each container-side veth with its host
+/// peer index (`v…c@if<N>`); the host listing names that index and its
+/// `master` bridge. Pure parsing, split out for tests.
+fn parse_namespace_interfaces(inside: &str, host: &str) -> (Vec<String>, Vec<String>) {
+    let mut veths = Vec::new();
+    let mut bridges = Vec::new();
+    for line in inside.lines() {
+        let mut fields = line.split_whitespace();
+        let _ = fields.next();
+        let Some(name) = fields.next() else { continue };
+        if name == "lo:" {
+            continue;
+        }
+        let Some((_, peer)) = name.split_once("@if") else {
+            continue;
+        };
+        let Ok(peer_index) = peer.trim_end_matches(':').parse::<u32>() else {
+            continue;
+        };
+        for host_line in host.lines() {
+            let mut host_fields = host_line.split_whitespace();
+            let Some(index) = host_fields.next() else {
+                continue;
+            };
+            let Some(host_name) = host_fields.next() else {
+                continue;
+            };
+            if index.trim_end_matches(':').parse::<u32>() != Ok(peer_index) {
+                continue;
+            }
+            if host_name.contains("@if") {
+                veths.push(
+                    host_name
+                        .split('@')
+                        .next()
+                        .unwrap_or(host_name)
+                        .trim_end_matches(':')
+                        .to_owned(),
+                );
+            }
+            let rest: Vec<&str> = host_fields.collect();
+            if let Some(pos) = rest.iter().position(|field| *field == "master") {
+                if let Some(bridge) = rest.get(pos + 1) {
+                    let bridge = bridge.trim_end_matches(':');
+                    if bridge.starts_with("minga-") {
+                        bridges.push(bridge.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    veths.sort_unstable();
+    veths.dedup();
+    bridges.sort_unstable();
+    bridges.dedup();
+    (veths, bridges)
+}
+
+/// The host veth ends and bridges of a live task namespace. A namespace that
+/// is gone (or cannot be listed) yields no interfaces: it can pass no traffic.
+async fn namespace_interfaces(namespace: &str) -> Result<(Vec<String>, Vec<String>), NetError> {
+    let host = output("ip", &["-o", "link", "show"]).await?;
+    match output("ip", &["-n", namespace, "-o", "link", "show"]).await {
+        Ok(inside) => Ok(parse_namespace_interfaces(&inside, &host)),
+        Err(error) => {
+            tracing::warn!(
+                %namespace,
+                %error,
+                "cannot list interfaces of a quarantined namespace; no quarantine rules for it"
+            );
+            Ok((Vec::new(), Vec::new()))
+        }
+    }
 }
 
 /// Parses the first nameserver from /etc/resolv.conf, for upstream
@@ -2313,6 +2563,22 @@ pub fn system_upstream_resolver() -> Option<std::net::SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parse_namespace_interfaces_maps_container_veths_to_host_veths_and_bridges() {
+        let inside = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n\
+                      7: vabc123c@if8: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\n";
+        let host = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n\
+                    3: minga-9f2c1a04: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default\n\
+                    8: vabc123h@if7: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc master minga-9f2c1a04 state UP mode DEFAULT group default qlen 1000\n";
+        let (veths, bridges) = parse_namespace_interfaces(inside, host);
+        assert_eq!(veths, vec!["vabc123h".to_string()]);
+        assert_eq!(bridges, vec!["minga-9f2c1a04".to_string()]);
+
+        // A namespace with only loopback has no host interfaces to guard.
+        let (veths, bridges) = parse_namespace_interfaces(inside.lines().next().unwrap(), host);
+        assert!(veths.is_empty() && bridges.is_empty());
+    }
+
     #[test]
     fn declares_chain_reads_only_chain_declarations() {
         // `iptables -S` on the #204 staging host (iptables-nft beside legacy tables).

@@ -39,7 +39,9 @@ pub use agent::{
 pub use containerd::ContainerdRuntime;
 #[cfg(target_os = "linux")]
 pub use netns::{system_upstream_resolver, NetworkSetup, TaskNetAttachment};
-pub use registration::{host_capacity, run_node_registration, NodeIdentity, NodeMembership};
+pub use registration::{
+    host_capacity, run_node_registration, NodeIdentity, NodeMembership, QuarantineState,
+};
 pub use runtime::{
     shared_runtime, BindPolicy, ContainerInfo, ContainerStatus, MockRuntime, Runtime, RuntimeError,
 };

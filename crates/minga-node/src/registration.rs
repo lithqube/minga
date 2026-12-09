@@ -47,6 +47,41 @@ fn default_tenant_id() -> String {
     minga_state::types::DEFAULT_TENANT_ID.to_owned()
 }
 
+/// Task namespaces that could not be reclaimed or re-guarded at node start
+/// and were quarantined instead: their networking stays blocked while every
+/// other task is unblocked (issue #260). Shared with the node's lease
+/// publisher so the names reach `minga-ctl doctor` via the node label
+/// [`minga_state::types::NODE_QUARANTINED_NETNS_LABEL`].
+#[derive(Debug, Default)]
+pub struct QuarantineState {
+    names: std::sync::RwLock<std::collections::BTreeSet<String>>,
+}
+
+impl QuarantineState {
+    /// Replaces the quarantined set, e.g. after a recovery pass.
+    pub fn set(&self, names: impl IntoIterator<Item = String>) {
+        let mut guard = self.names.write().unwrap_or_else(|e| e.into_inner());
+        *guard = names.into_iter().collect();
+    }
+
+    /// The quarantined namespace names, sorted.
+    pub fn names(&self) -> Vec<String> {
+        self.names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The value for [`minga_state::types::NODE_QUARANTINED_NETNS_LABEL`],
+    /// or `None` when nothing is quarantined.
+    pub fn label_value(&self) -> Option<String> {
+        let names = self.names();
+        (!names.is_empty()).then(|| names.join(","))
+    }
+}
+
 impl NodeIdentity {
     /// Convert this advertised identity into the legacy default-tenant record.
     pub fn cluster_node(&self) -> ClusterNode {
@@ -112,13 +147,38 @@ impl NodeMembership {
             .await
     }
 
+    /// Like [`start`](Self::start), but the lease payload is rebuilt on every
+    /// refresh from the shared quarantine state, so quarantined task
+    /// namespaces appear in the node label without a restart (#260).
+    pub async fn start_with_quarantine(
+        bus: Arc<dyn EventBus>,
+        identity: NodeIdentity,
+        quarantine: Arc<QuarantineState>,
+    ) -> Result<Self, BusError> {
+        Self::start_inner(
+            bus,
+            identity,
+            Duration::from_secs(NODE_RENEW_INTERVAL_SECS),
+            Some(quarantine),
+        )
+        .await
+    }
+
     async fn start_with_interval(
         bus: Arc<dyn EventBus>,
         identity: NodeIdentity,
         interval: Duration,
     ) -> Result<Self, BusError> {
-        let registration = minga_state::codec::encode_wire(&identity)
-            .map_err(|error| BusError::Serialization(error.to_string()))?;
+        Self::start_inner(bus, identity, interval, None).await
+    }
+
+    async fn start_inner(
+        bus: Arc<dyn EventBus>,
+        identity: NodeIdentity,
+        interval: Duration,
+        quarantine: Option<Arc<QuarantineState>>,
+    ) -> Result<Self, BusError> {
+        let registration = registration_payload(&identity, quarantine.as_deref())?;
         bus.refresh_tenant_lease(&identity.tenant_id, identity.node_id, &registration)
             .await?;
 
@@ -132,13 +192,20 @@ impl NodeMembership {
             "node lease published"
         );
 
-        let tenant_id = identity.tenant_id;
+        let tenant_id = identity.tenant_id.clone();
         let node_id = identity.node_id;
         let renew_task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.tick().await;
             loop {
                 tick.tick().await;
+                let registration = match registration_payload(&identity, quarantine.as_deref()) {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        tracing::warn!(tenant_id, node_id, error = %error, "lease payload encoding failed");
+                        continue;
+                    }
+                };
                 if let Err(error) = bus
                     .refresh_tenant_lease(&tenant_id, node_id, &registration)
                     .await
@@ -158,6 +225,31 @@ impl NodeMembership {
         self.renew_task.abort();
         tracing::info!(node_id = self.node_id, "node lease renewal stopped");
     }
+}
+
+/// Encodes the lease payload, stamping the current quarantined-namespace
+/// label onto a copy of the identity so the leader can mirror it into the
+/// node record without touching user labels.
+fn registration_payload(
+    identity: &NodeIdentity,
+    quarantine: Option<&QuarantineState>,
+) -> Result<Vec<u8>, BusError> {
+    let mut identity = identity.clone();
+    match quarantine.and_then(QuarantineState::label_value) {
+        Some(value) => {
+            identity.labels.insert(
+                minga_state::types::NODE_QUARANTINED_NETNS_LABEL.to_owned(),
+                value,
+            );
+        }
+        None => {
+            identity
+                .labels
+                .remove(minga_state::types::NODE_QUARANTINED_NETNS_LABEL);
+        }
+    }
+    minga_state::codec::encode_wire(&identity)
+        .map_err(|error| BusError::Serialization(error.to_string()))
 }
 
 /// Registers first-seen node leases in Raft while this process is leader.
@@ -400,9 +492,38 @@ fn registration_changed(node: &ClusterNode, identity: &NodeIdentity) -> bool {
     let wireguard_changed = identity.wg_public_key.as_ref().is_some_and(|key| {
         node.wg_public_key.as_ref() != Some(key) || node.wg_endpoint != identity.wg_endpoint
     });
+    // Only the node-maintained quarantine label is compared: user labels are
+    // owned by the API, and a lease must never overwrite them (#260).
+    let quarantine_changed = node
+        .labels
+        .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL)
+        != identity
+            .labels
+            .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL);
     wireguard_changed
         || node.reserved_ports != identity.reserved_ports
         || node.role != identity.role
+        || quarantine_changed
+}
+
+/// Merges the node-maintained quarantine label into the stored record,
+/// leaving every user label untouched.
+fn merge_quarantine_label(node: &mut ClusterNode, identity: &NodeIdentity) {
+    match identity
+        .labels
+        .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL)
+    {
+        Some(value) => {
+            node.labels.insert(
+                minga_state::types::NODE_QUARANTINED_NETNS_LABEL.to_owned(),
+                value.clone(),
+            );
+        }
+        None => {
+            node.labels
+                .remove(minga_state::types::NODE_QUARANTINED_NETNS_LABEL);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -721,6 +842,7 @@ async fn register_pending_nodes_with_join(
                     }
                     node.reserved_ports = identity.reserved_ports.clone();
                     node.role = identity.role;
+                    merge_quarantine_label(&mut node, &identity);
                     if let Err(error) = store.upsert_node(node).await {
                         tracing::warn!(node_id, error = %error, "cannot update node registration");
                         continue;
@@ -1164,6 +1286,116 @@ mod tests {
         let stored = store.get_node(1).await.unwrap().unwrap();
         assert_eq!(stored.reserved_ports, renewed.reserved_ports);
         assert_eq!(stored.status, NodeStatus::Draining);
+        membership.leave().await;
+    }
+
+    #[test]
+    fn lease_payload_stamps_the_quarantine_label() {
+        let quarantine = QuarantineState::default();
+        let mut identity = identity(1);
+        identity.labels.insert("zone".to_string(), "a".to_string());
+        let payload = registration_payload(&identity, Some(&quarantine)).unwrap();
+        let decoded: NodeIdentity = minga_state::codec::decode_wire(&payload).unwrap();
+        assert_eq!(
+            decoded
+                .labels
+                .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL),
+            None,
+            "no quarantine, no label"
+        );
+        assert_eq!(decoded.labels.get("zone").map(String::as_str), Some("a"));
+
+        quarantine.set(["minga-t2".to_string(), "minga-t1".to_string()]);
+        let payload = registration_payload(&identity, Some(&quarantine)).unwrap();
+        let decoded: NodeIdentity = minga_state::codec::decode_wire(&payload).unwrap();
+        assert_eq!(
+            decoded
+                .labels
+                .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL)
+                .map(String::as_str),
+            Some("minga-t1,minga-t2"),
+            "names are sorted and comma-joined"
+        );
+        assert_eq!(
+            decoded.labels.get("zone").map(String::as_str),
+            Some("a"),
+            "user labels are untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_mirrors_the_quarantine_label_without_touching_user_labels() {
+        let (store, _dir) = store().await;
+        wait_for_leader(&store).await;
+        let bus = minga_bus::MemoryBus::with_lease_ttl(Duration::from_secs(1));
+        let mut stream = bus.watch_leases().await.unwrap();
+        let mut initial = identity(1);
+        initial.labels.insert("zone".to_string(), "a".to_string());
+        let membership = NodeMembership::start_with_interval(
+            bus.clone(),
+            initial.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let mut registered = load_registered_nodes(&store, bus.as_ref()).await.unwrap();
+        let mut pending = HashMap::new();
+        queue_node_registration(
+            &store,
+            next_lease(&mut stream).await,
+            &mut registered,
+            &mut pending,
+        )
+        .await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        let stored = store.get_node(1).await.unwrap().unwrap();
+        assert_eq!(stored.labels.get("zone").map(String::as_str), Some("a"));
+        assert!(!stored
+            .labels
+            .contains_key(minga_state::types::NODE_QUARANTINED_NETNS_LABEL));
+
+        // A renewal carrying the quarantine label mirrors only that label.
+        let mut renewed = initial.clone();
+        renewed.labels.insert(
+            minga_state::types::NODE_QUARANTINED_NETNS_LABEL.to_owned(),
+            "minga-t1".to_string(),
+        );
+        let payload = minga_state::codec::encode_wire(&renewed).unwrap();
+        bus.refresh_lease(1, &payload).await.unwrap();
+        queue_node_registration(
+            &store,
+            next_lease(&mut stream).await,
+            &mut registered,
+            &mut pending,
+        )
+        .await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        let stored = store.get_node(1).await.unwrap().unwrap();
+        assert_eq!(
+            stored
+                .labels
+                .get(minga_state::types::NODE_QUARANTINED_NETNS_LABEL)
+                .map(String::as_str),
+            Some("minga-t1")
+        );
+        assert_eq!(stored.labels.get("zone").map(String::as_str), Some("a"));
+
+        // A renewal without the label clears it again.
+        let payload = minga_state::codec::encode_wire(&initial).unwrap();
+        bus.refresh_lease(1, &payload).await.unwrap();
+        queue_node_registration(
+            &store,
+            next_lease(&mut stream).await,
+            &mut registered,
+            &mut pending,
+        )
+        .await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        let stored = store.get_node(1).await.unwrap().unwrap();
+        assert!(!stored
+            .labels
+            .contains_key(minga_state::types::NODE_QUARANTINED_NETNS_LABEL));
+        assert_eq!(stored.labels.get("zone").map(String::as_str), Some("a"));
         membership.leave().await;
     }
 
