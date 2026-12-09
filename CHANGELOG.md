@@ -30,6 +30,7 @@
     - If `<DIR>` covers directories a tenant could already write, stop that tenant's task containers before the upgrade: a node checks the stored path, not what an older container mounted.
 - **Breaking: `internal: true` on a network is refused (#270).** It used to be accepted and ignored, so the network had the same external egress as any other. `minga validate`, `minga deploy` and `minga-ctl stack deploy` now fail and name the network, and `POST /networks/create` with `Internal: true` answers 400. Remove the key or set it to `false`. A network created earlier with it is still not isolated.
 - **Containers have a process limit (#271).** Every new container may have at most 4096 processes and threads; before, minga set no limit. A workload that needs more now fails to start them, and the value cannot yet be set per service. Running containers get the limit when they are replaced. See [resource limits](docs/troubleshooting.md#task-will-not-start).
+- **Containers run under a default seccomp profile (#272).** Every container task's OCI spec now carries Moby's default seccomp profile (Apache-2.0) as `linux.seccomp`, enforced by runc on both arm64 and x86_64; before, minga set no syscall filter. There is no opt-out: the API still refuses an active `privileges.seccomp`, and no Compose key disables the profile, so a tenant cannot run a task unfiltered. A workload that needs a syscall the profile denies fails with `EPERM` when it makes it.
 
 ## [1.3.0-rc.2] — 2026-11-24
 
