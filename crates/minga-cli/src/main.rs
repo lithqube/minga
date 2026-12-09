@@ -502,6 +502,14 @@ struct ManagerOnlyArgs {
     /// Needs an external or sidecar NATS cluster.
     #[arg(long, env = "MINGA_NATS_REPLICAS", value_parser = clap::value_parser!(u8).range(1..=5))]
     nats_replicas: Option<u8>,
+    /// Manager only: JetStream file store cap, e.g. 8GB (suffixes KB–TB are
+    /// powers of 1024, as nats-server reads them; a plain number is bytes).
+    /// With the bundled sidecar this is the server's `max_file_store`; either
+    /// way it is also the cap tenant creation is checked against: a tenant
+    /// whose stream reservations would exceed it is refused with 409, so
+    /// raising this flag raises both the store and the tenant limit.
+    #[arg(long, env = "MINGA_NATS_MAX_FILE_STORE", default_value = "8GB")]
+    nats_max_file_store: String,
     /// Manager only: bind address for the Docker Engine API (default 0.0.0.0:2375).
     #[arg(long)]
     api_bind: Option<String>,
@@ -1801,6 +1809,18 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
         eprintln!("error: built-in sidecar TLS, listener, identity, and route flags require a manager without --nats-url");
         return ExitCode::FAILURE;
     }
+    // The file store cap is the sidecar's max_file_store and the cap tenant
+    // creation is checked against; both move together with this flag (#261).
+    let max_file_store_bytes = match sidecar::parse_byte_size(&args.manager.nats_max_file_store) {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!(
+                "error: --nats-max-file-store must be a positive byte size like 8GB or 8589934592, got {:?}",
+                args.manager.nats_max_file_store
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(endpoint) = &args.wg_endpoint {
         if !minga_net::wireguard::validate_endpoint(endpoint) {
             eprintln!("error: invalid --wg-endpoint '{endpoint}' (expected host:port)");
@@ -2152,6 +2172,7 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
                 node_id: args.node_id,
                 manager_node_ids,
                 client_token: args.nats_token.clone(),
+                max_file_store: args.manager.nats_max_file_store.clone(),
                 listen_addr: args
                     .manager
                     .nats_listen_addr
@@ -2201,6 +2222,8 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
         }
     };
     if is_manager {
+        // The tenant limit tracks the store cap: same flag, same value (#261).
+        bus.set_max_file_store(max_file_store_bytes);
         let store = state.as_ref().expect("manager StateStore initialized");
         let tenants = match store.list_tenants().await {
             Ok(tenants) => tenants,
@@ -3467,7 +3490,7 @@ mod tests {
     }
     /// Flags only a manager takes: every one is refused on a worker by the parser
     /// (there is no per-flag list to keep in step with the struct).
-    const MANAGER_ONLY_FLAGS: [(&str, &str); 28] = [
+    const MANAGER_ONLY_FLAGS: [(&str, &str); 29] = [
         ("--bind", "127.0.0.1:7001"),
         ("--peer", "2=127.0.0.1:7002"),
         ("--join", ""),
@@ -3487,6 +3510,7 @@ mod tests {
         ("--nats-cluster-ca", "x"),
         ("--nats-cluster-port", "6222"),
         ("--nats-replicas", "3"),
+        ("--nats-max-file-store", "16GB"),
         ("--api-bind", "127.0.0.1:2375"),
         ("--api-token", "x"),
         ("--join-token-key-file", "x"),

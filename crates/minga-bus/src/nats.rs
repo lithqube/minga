@@ -9,11 +9,22 @@
 //!
 //! | Stream | Subjects | Retention | Purpose |
 //! |---|---|---|---|
-//! | `MINGA_EVENTS` | `minga.*.node.>`, `minga.*.task.>`, `minga.*.egress.>` | Limits (72h) | Manager-published lifecycle events |
+//! | `MINGA_EVENTS` | `minga.*.node.>`, `minga.*.task.>`, `minga.*.egress.>` | Limits (MaxBytes 512 MiB, 72h) | Manager-published lifecycle events |
 //! | `MINGA_LOGS_<tenant>` | `minga.<tenant>.log.>` | Tenant quota | Worker log chunks |
 //! | `MINGA_AUDIT_<tenant>` | `minga.<tenant>.audit` | Tenant quota | Tenant audit records |
 //! | `MINGA_LOGS` | `legacy.minga.log.>` | Legacy retention | Old unscoped log records; no new writes |
 //! | `MINGA_COMMANDS` | `legacy.minga.ctl.node.>` | Left from 1.2.0 | Only in an upgraded store; moved, never read |
+//!
+//! # File store capacity
+//!
+//! The JetStream file store is a fixed-size disk budget shared with Raft and
+//! containerd. Each tenant reserves [`crate::TENANT_STREAM_RESERVATION`] (its
+//! logs, usage and audit streams) on top of the shared
+//! [`crate::SHARED_STREAM_RESERVATION`] (`MINGA_LOGS` + `MINGA_EVENTS`).
+//! Creating a tenant whose reservation would exceed the cap set with
+//! [`NatsBus::set_max_file_store`] is refused with [`BusError::Capacity`]
+//! before any stream is created (issue #261), so the supported tenant count
+//! is `(cap − shared) / per-tenant`: 6 tenants at the 8 GiB default.
 //!
 //! # KV buckets
 //!
@@ -51,6 +62,7 @@ use futures::StreamExt;
 use crate::{
     subjects, BusError, BusEvent, BusRequest, EventBus, EventStream, KvEvent, KvOp, KvStream,
     LogEntry, LogEventStream, RequestStream, Result, UsageEvent, UsageTotals,
+    DEFAULT_MAX_FILE_STORE, SHARED_STREAM_RESERVATION, TENANT_STREAM_RESERVATION,
 };
 
 /// Default lease TTL: 30 seconds.
@@ -86,6 +98,12 @@ const ASSIGN_STREAM_PREFIX: &str = "KV_MINGA_ASSIGN_";
 const EVENT_SUBJECTS: [&str; 3] = ["minga.*.node.>", "minga.*.task.>", "minga.*.egress.>"];
 const DEFAULT_TENANT_STREAM_MAX_BYTES: i64 = 512 * 1024 * 1024;
 const MAX_TENANT_STREAM_MAX_BYTES: i64 = 10 * 1024 * 1024 * 1024;
+/// `MINGA_EVENTS` cap, shared by all tenants: lifecycle events, 72h age.
+const MINGA_EVENTS_MAX_BYTES: i64 = 512 * 1024 * 1024;
+/// Legacy `MINGA_LOGS` cap, no new writes but still counted against the store.
+const MINGA_LOGS_MAX_BYTES: i64 = 512 * 1024 * 1024;
+/// Prefix of the per-tenant log streams; counting them counts the tenants.
+const TENANT_LOG_STREAM_PREFIX: &str = "MINGA_LOGS_";
 const DEFAULT_TENANT_STREAM_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const MAX_TENANT_STREAM_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -219,6 +237,10 @@ pub struct NatsBus {
     /// shortcut: assumes the server does not lose those resources while this
     /// connection lives; evict on a "not found" error if that ever happens.
     ensured_tenants: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// File store cap the tenant capacity check compares against. Starts at
+    /// [`DEFAULT_MAX_FILE_STORE`]; the manager raises it with
+    /// [`NatsBus::set_max_file_store`] when `--nats-max-file-store` is given.
+    max_file_store: std::sync::atomic::AtomicI64,
 }
 
 /// Turns a KV stream message into a put or delete event.
@@ -734,7 +756,7 @@ impl NatsBus {
                 name: logs_name.clone(),
                 subjects: vec![subjects::tenant_log_wildcard(tenant_id)],
                 retention: RetentionPolicy::Limits,
-                max_bytes: 512 * 1024 * 1024,
+                max_bytes: DEFAULT_TENANT_STREAM_MAX_BYTES,
                 max_age: Duration::from_secs(24 * 3600),
                 ..Default::default()
             })
@@ -1193,6 +1215,23 @@ impl NatsBus {
         Self::connect_inner(url, DEFAULT_LEASE_TTL, Some(token)).await
     }
 
+    /// Raises the file store cap the tenant capacity check compares against
+    /// (issue #261). The manager calls this once at startup with the
+    /// `--nats-max-file-store` value, so the tenant limit tracks the store
+    /// cap. This changes only the check, never the server's own
+    /// `max_file_store`: with the bundled sidecar the flag sets both, with
+    /// external NATS the server cap is the operator's own configuration.
+    pub fn set_max_file_store(&self, bytes: i64) {
+        self.max_file_store
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The file store cap currently in effect (see [`NatsBus::set_max_file_store`]).
+    pub fn max_file_store(&self) -> i64 {
+        self.max_file_store
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Connect as a worker without creating streams or buckets.
     ///
     /// Plaintext worker connections are intended only for local development;
@@ -1269,6 +1308,7 @@ impl NatsBus {
             worker_tenant_id: None,
             system_client: tokio::sync::OnceCell::new(),
             ensured_tenants: Default::default(),
+            max_file_store: std::sync::atomic::AtomicI64::new(DEFAULT_MAX_FILE_STORE),
         }))
     }
 
@@ -1312,6 +1352,7 @@ impl NatsBus {
             worker_tenant_id: None,
             system_client: tokio::sync::OnceCell::new(),
             ensured_tenants: Default::default(),
+            max_file_store: std::sync::atomic::AtomicI64::new(DEFAULT_MAX_FILE_STORE),
         }))
     }
 
@@ -1346,6 +1387,7 @@ impl NatsBus {
             worker_tenant_id: None,
             system_client: tokio::sync::OnceCell::new(),
             ensured_tenants: Default::default(),
+            max_file_store: std::sync::atomic::AtomicI64::new(DEFAULT_MAX_FILE_STORE),
         }))
     }
 
@@ -1414,6 +1456,7 @@ impl NatsBus {
             worker_tenant_id: None,
             system_client: tokio::sync::OnceCell::new(),
             ensured_tenants: Default::default(),
+            max_file_store: std::sync::atomic::AtomicI64::new(DEFAULT_MAX_FILE_STORE),
         }))
     }
 
@@ -1461,6 +1504,7 @@ impl NatsBus {
             worker_tenant_id: Some(tenant_id.to_owned()),
             system_client: tokio::sync::OnceCell::new(),
             ensured_tenants: Default::default(),
+            max_file_store: std::sync::atomic::AtomicI64::new(DEFAULT_MAX_FILE_STORE),
         }))
     }
 
@@ -1511,7 +1555,7 @@ impl NatsBus {
             name: "MINGA_LOGS".to_string(),
             subjects: vec!["legacy.minga.log.>".to_string()],
             retention: RetentionPolicy::Limits,
-            max_bytes: 512 * 1024 * 1024,
+            max_bytes: MINGA_LOGS_MAX_BYTES,
             max_age: Duration::from_secs(24 * 3600),
             ..Default::default()
         };
@@ -1558,12 +1602,15 @@ impl NatsBus {
             Err(error) => return Err(BusError::Other(format!("MINGA_COMMANDS: {error}"))),
         }
 
-        // MINGA_EVENTS — status reports and lifecycle events.
+        // MINGA_EVENTS — status reports and lifecycle events. Capped in bytes
+        // (issue #261): without a max_bytes it grew until the file store
+        // filled, and the store is shared with every tenant's streams.
         let event_subjects = EVENT_SUBJECTS.map(str::to_string).to_vec();
         let events = StreamConfig {
             name: "MINGA_EVENTS".to_string(),
             subjects: event_subjects.clone(),
             retention: RetentionPolicy::Limits,
+            max_bytes: MINGA_EVENTS_MAX_BYTES,
             max_age: Duration::from_secs(72 * 3600),
             ..Default::default()
         };
@@ -1573,14 +1620,16 @@ impl NatsBus {
             .map_err(|e| BusError::Other(format!("MINGA_EVENTS: {e}")))?;
         // A stream created before tenant-first subjects keeps its old filter;
         // without this update every tenant publish fails with "no stream found".
+        // A stream created before the byte cap keeps no cap; both are fixed here.
         let mut config = stream
             .info()
             .await
             .map_err(|e| BusError::Other(format!("MINGA_EVENTS info: {e}")))?
             .config
             .clone();
-        if config.subjects != event_subjects {
+        if config.subjects != event_subjects || config.max_bytes != MINGA_EVENTS_MAX_BYTES {
             config.subjects = event_subjects;
+            config.max_bytes = MINGA_EVENTS_MAX_BYTES;
             js.update_stream(config)
                 .await
                 .map_err(|e| BusError::Other(format!("MINGA_EVENTS subjects: {e}")))?;
@@ -2082,6 +2131,35 @@ impl EventBus for NatsBus {
 
     async fn delete_tenant_resources(&self, tenant_id: &str) -> Result<()> {
         NatsBus::delete_tenant_resources(self, tenant_id).await
+    }
+
+    async fn check_tenant_capacity(&self, tenant_id: &str) -> Result<()> {
+        validate_tenant_id(tenant_id)?;
+        self.require_manager("check the JetStream store capacity")?;
+        let store = self.max_file_store();
+        // One log stream per tenant on the bus: counting them counts the
+        // tenants whose reservations already sit in the store.
+        let mut names = self.js.stream_names();
+        let mut tenants: i64 = 0;
+        while let Some(name) = names.next().await {
+            let name = name.map_err(|error| BusError::Other(format!("list streams: {error}")))?;
+            if name.starts_with(TENANT_LOG_STREAM_PREFIX) {
+                tenants += 1;
+            }
+        }
+        let reserved = SHARED_STREAM_RESERVATION + tenants * TENANT_STREAM_RESERVATION;
+        let with_tenant = reserved + TENANT_STREAM_RESERVATION;
+        if with_tenant > store {
+            return Err(BusError::Capacity(format!(
+                "tenant {tenant_id} would raise reserved JetStream storage to {with_tenant} \
+                 bytes against the {store} byte file store cap; raise --nats-max-file-store"
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_max_file_store(&self, bytes: i64) {
+        NatsBus::set_max_file_store(self, bytes);
     }
 
     async fn claim_tenant(&self, tenant_id: &str, generation: u64) -> Result<()> {
@@ -3065,5 +3143,136 @@ mod tests {
         );
         assert_eq!(api_level_warning(4, "2.14.10"), None);
         assert_eq!(api_level_warning(5, "2.15.3"), None);
+    }
+
+    // -- File store capacity (issue #261), against a real nats-server -------
+
+    struct TestServer {
+        child: std::process::Child,
+        url: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn nats_server_bin() -> std::path::PathBuf {
+        if let Ok(path) = std::env::var("MINGA_NATS_SERVER_BIN") {
+            return std::path::PathBuf::from(path);
+        }
+        std::env::var("PATH")
+            .unwrap_or_default()
+            .split(':')
+            .map(|dir| std::path::PathBuf::from(dir).join("nats-server"))
+            .chain(
+                [
+                    "/usr/local/bin/nats-server",
+                    "/opt/homebrew/bin/nats-server",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from),
+            )
+            .find(|path| path.exists())
+            .expect("nats-server binary not found - install it to run the capacity tests")
+    }
+
+    fn start_nats_server(dir: tempfile::TempDir, max_file_store: &str) -> TestServer {
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let port = free_port();
+        let config = format!(
+            "listen: 127.0.0.1:{port}\nhttp: 127.0.0.1:{}\njetstream {{ store_dir: \"{}\", \
+             max_memory_store: 64MB, max_file_store: {max_file_store} }}\n",
+            free_port(),
+            dir.path().join("jetstream").display()
+        );
+        let conf = dir.path().join("server.conf");
+        std::fs::write(&conf, config).unwrap();
+        let mut child = std::process::Command::new(nats_server_bin())
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn nats-server");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("nats-server exited early: {status}");
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nats-server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        TestServer {
+            child,
+            url: format!("nats://127.0.0.1:{port}"),
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn minga_events_is_capped_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_nats_server(dir, "8GB");
+        let bus = NatsBus::connect(&server.url).await.unwrap();
+        let mut stream = bus.js.get_stream("MINGA_EVENTS").await.unwrap();
+        let info = stream.info().await.unwrap();
+        assert_eq!(info.config.max_bytes, MINGA_EVENTS_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn tenant_creation_is_refused_before_the_store_fills_and_the_cap_raises_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_nats_server(dir, "16GB");
+        let bus = NatsBus::connect(&server.url).await.unwrap();
+        assert_eq!(bus.max_file_store(), DEFAULT_MAX_FILE_STORE);
+
+        // 3 GiB cap: one tenant fits (1 GiB shared + 1088 MiB), the second
+        // is refused with the store size and the total reserved named.
+        let store = 3 * 1024 * 1024 * 1024i64;
+        bus.set_max_file_store(store);
+        bus.check_tenant_capacity("t1").await.unwrap();
+        bus.ensure_tenant_resources("t1").await.unwrap();
+        let error = bus.check_tenant_capacity("t2").await.unwrap_err();
+        let BusError::Capacity(message) = &error else {
+            panic!("expected Capacity, got {error:?}");
+        };
+        let reserved = SHARED_STREAM_RESERVATION + 2 * TENANT_STREAM_RESERVATION;
+        assert!(message.contains(&store.to_string()), "{message}");
+        assert!(message.contains(&reserved.to_string()), "{message}");
+
+        // Raising the cap raises the tenant limit with it.
+        bus.set_max_file_store(4 * 1024 * 1024 * 1024);
+        bus.check_tenant_capacity("t2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_8gib_store_fits_six_tenants_and_refuses_the_seventh() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start_nats_server(dir, "8GB");
+        let bus = NatsBus::connect(&server.url).await.unwrap();
+        for i in 0..6 {
+            bus.ensure_tenant_resources(&format!("t{i}")).await.unwrap();
+        }
+        // 1 GiB shared + 6 x 1088 MiB fits; one more tenant does not.
+        let error = bus.check_tenant_capacity("t6").await.unwrap_err();
+        assert!(matches!(error, BusError::Capacity(_)), "{error:?}");
+        bus.set_max_file_store(16 * 1024 * 1024 * 1024);
+        bus.check_tenant_capacity("t6").await.unwrap();
     }
 }
