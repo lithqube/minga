@@ -140,12 +140,17 @@ The quick start opens the API (`2375`) and the unauthenticated metrics
 listener (`9100`) on every address, next to the Talos and Kubernetes APIs.
 [`talos/firewall.yaml`](../talos/firewall.yaml) blocks ingress by default and
 opens those four to one management network, plus DNS from Minga's task
-networks. Replace `__MGMT_CIDR__`, append the documents to your
-`controlplane.yaml` and re-apply. **Not run on a node yet:** the documents
-validate, the rule set is untested. Apply it with console access at hand,
-then check that `talosctl` answers, a task resolves a service name and a
-published port answers from outside. Multi-node also needs the Raft ports
-(`7001`/`7002`) and the rest listed in the file's header.
+networks and the Kubernetes API from the cluster's pods. Talos filters before
+destination NAT, so every port a stack publishes needs a rule too: fill in the
+file's published-ports document, or delete it if you publish none, and update
+it when a stack publishes a new port. Replace `__MGMT_CIDR__`, append the
+documents to your `controlplane.yaml` and apply with
+`talosctl apply-config --mode=try`, which rolls back by itself. **Not run on
+a node yet:** the documents validate and the rules follow the Talos source,
+but the rule set is untested. Before the try timeout, check that `talosctl`
+answers, a task resolves a service name, a published port answers from
+outside and CoreDNS restarts cleanly; then apply for good. Multi-node also
+needs the Raft ports (`7001`/`7002`) and the rest listed in the file's header.
 
 ### API over mutual TLS
 

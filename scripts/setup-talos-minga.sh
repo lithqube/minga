@@ -82,7 +82,12 @@ mkdir -p "$OUTPUT_DIR"
 chmod 700 "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 echo "output dir: $OUTPUT_DIR"
+# The default directory is inside whatever checkout the script runs from:
+# keep `git add .` from staging the keys.
+printf '*\n' > "$OUTPUT_DIR/.gitignore"
 printf '%s\n' "$API_TOKEN" > "$OUTPUT_DIR/api-token"
+# For the commands printed at the end: the path may hold spaces.
+OUTPUT_DIR_Q="$(printf '%q' "$OUTPUT_DIR")"
 
 # 1. Base cluster config. The preload Job tolerates the control-plane
 #    NoSchedule taint itself, so no patches are needed.
@@ -166,6 +171,6 @@ Next:
   1. Restrict the node's ports: see talos/firewall.yaml.
   2. Preload workload images: set the image and list in
      talos/preload-images.yaml, then kubectl apply -f talos/preload-images.yaml
-  3. Deploy:  MINGA_API_TOKEN=\$(cat $OUTPUT_DIR/api-token) minga deploy -c compose.yaml <stack> --api-url http://$NODE_IP:2375
-  4. Logs:    talosctl --talosconfig $OUTPUT_DIR/talosconfig logs --namespace taloscontainers minga-manager
+  3. Deploy:  MINGA_API_TOKEN=\$(cat $OUTPUT_DIR_Q/api-token) minga deploy -c compose.yaml <stack> --api-url http://$NODE_IP:2375
+  4. Logs:    talosctl --talosconfig $OUTPUT_DIR_Q/talosconfig logs --namespace taloscontainers minga-manager
 EOF
