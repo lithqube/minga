@@ -19,7 +19,9 @@ pub struct Metrics {
     pub tasks_total: GaugeVec,
     pub task_starts_total: Counter,
     pub task_stops_total: Counter,
-    pub task_restarts_total: Counter,
+    /// Restarts are labelled by the owning service so a crash-looping stack
+    /// can be named from the counter alone.
+    pub task_restarts_total: CounterVec,
 
     // Scheduler metrics
     pub scheduler_reconcile_duration_seconds: Histogram,
@@ -29,7 +31,13 @@ pub struct Metrics {
 
     // Raft metrics
     pub raft_leader: Gauge,
+    pub raft_term: Gauge,
+    pub raft_commit_index: Gauge,
+    pub raft_applied_index: Gauge,
     pub raft_replication_lag: Gauge,
+
+    // NATS connection metric
+    pub nats_connected: Gauge,
 
     // Bus metrics
     pub bus_publish_latency_seconds: HistogramVec,
@@ -87,8 +95,14 @@ impl Metrics {
             .register(Box::new(task_stops_total.clone()))
             .expect("register task_stops_total");
 
-        let task_restarts_total = Counter::new("minga_task_restarts_total", "Total task restarts")
-            .expect("minga_task_restarts_total");
+        let task_restarts_total = CounterVec::new(
+            prometheus::Opts::new(
+                "minga_task_restarts_total",
+                "Total task restarts by owning service",
+            ),
+            &["service"],
+        )
+        .expect("minga_task_restarts_total");
         registry
             .register(Box::new(task_restarts_total.clone()))
             .expect("register task_restarts_total");
@@ -138,14 +152,47 @@ impl Metrics {
             .register(Box::new(raft_leader.clone()))
             .expect("register raft_leader");
 
+        let raft_term =
+            Gauge::new("minga_raft_term", "Current Raft term").expect("minga_raft_term");
+        registry
+            .register(Box::new(raft_term.clone()))
+            .expect("register raft_term");
+
+        let raft_commit_index = Gauge::new(
+            "minga_raft_commit_index",
+            "Raft commit index (on the leader: highest index replicated to a quorum; on a follower: last applied index)",
+        )
+        .expect("minga_raft_commit_index");
+        registry
+            .register(Box::new(raft_commit_index.clone()))
+            .expect("register raft_commit_index");
+
+        let raft_applied_index = Gauge::new(
+            "minga_raft_applied_index",
+            "Raft index last applied to the local state machine",
+        )
+        .expect("minga_raft_applied_index");
+        registry
+            .register(Box::new(raft_applied_index.clone()))
+            .expect("register raft_applied_index");
+
         let raft_replication_lag = Gauge::new(
             "minga_raft_replication_lag",
-            "Raft replication lag (committed - applied index)",
+            "Raft replication lag: on the leader, last log index minus the slowest follower's matched index; 0 when caught up",
         )
         .expect("minga_raft_replication_lag");
         registry
             .register(Box::new(raft_replication_lag.clone()))
             .expect("register raft_replication_lag");
+
+        let nats_connected = Gauge::new(
+            "minga_nats_connected",
+            "1 if the NATS connection is up, 0 otherwise",
+        )
+        .expect("minga_nats_connected");
+        registry
+            .register(Box::new(nats_connected.clone()))
+            .expect("register nats_connected");
 
         let bus_publish_latency_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
@@ -279,7 +326,11 @@ impl Metrics {
             scheduler_placement_decisions_total,
             scheduler_tenant_failures_total,
             raft_leader,
+            raft_term,
+            raft_commit_index,
+            raft_applied_index,
             raft_replication_lag,
+            nats_connected,
             bus_publish_latency_seconds,
             agent_pool_idle,
             agent_pool_busy,
@@ -293,6 +344,20 @@ impl Metrics {
             containerd_grpc_latency_seconds,
             wireguard_peers_failed,
         }
+    }
+
+    /// Record this node's observed Raft state as gauges.
+    pub fn record_raft_state(
+        &self,
+        term: u64,
+        commit_index: u64,
+        applied_index: u64,
+        replication_lag: u64,
+    ) {
+        self.raft_term.set(term as f64);
+        self.raft_commit_index.set(commit_index as f64);
+        self.raft_applied_index.set(applied_index as f64);
+        self.raft_replication_lag.set(replication_lag as f64);
     }
 
     /// Add usage counters grouped only by tenant.
@@ -361,6 +426,34 @@ impl Default for Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raft_state_and_restarts_export() {
+        let metrics = Metrics::new();
+        metrics.record_raft_state(3, 41, 40, 7);
+        metrics
+            .task_restarts_total
+            .with_label_values(&["shop.web"])
+            .inc();
+        let exposition = metrics.gather().unwrap();
+        assert!(exposition.contains("minga_raft_term 3"), "{exposition}");
+        assert!(
+            exposition.contains("minga_raft_commit_index 41"),
+            "{exposition}"
+        );
+        assert!(
+            exposition.contains("minga_raft_applied_index 40"),
+            "{exposition}"
+        );
+        assert!(
+            exposition.contains("minga_raft_replication_lag 7"),
+            "{exposition}"
+        );
+        assert!(
+            exposition.contains("minga_task_restarts_total{service=\"shop.web\"} 1"),
+            "{exposition}"
+        );
+    }
 
     #[test]
     fn usage_counters_export_only_tenant_label() {

@@ -290,6 +290,88 @@ async fn write_replicates_to_all_nodes() {
 }
 
 #[tokio::test]
+async fn replication_lag_is_non_zero_while_a_follower_is_behind() {
+    let (store1, store2, store3, _, _, _) = open_cluster().await;
+    let stores = [&store1, &store2, &store3];
+    let leader_id = leader(&stores).await.node_id();
+
+    // A caught-up cluster reports zero lag.
+    let leader_store = stores.iter().find(|s| s.node_id() == leader_id).unwrap();
+    eventually("lag is zero while every follower is caught up", || async {
+        leader_store.raft_metrics_snapshot().replication_lag == 0
+    })
+    .await;
+    let snap = leader_store.raft_metrics_snapshot();
+    assert!(snap.term >= 1, "term must be exported: {snap:?}");
+    assert!(
+        snap.commit_index >= snap.applied_index,
+        "commit >= applied: {snap:?}"
+    );
+
+    // Stop one follower, then write through the leader: the stopped
+    // follower's matched index stops advancing, so the leader's replication
+    // lag must become non-zero.
+    let mut owned = [Some(store1), Some(store2), Some(store3)];
+    let follower_idx = (0..3)
+        .find(|&i| owned[i].as_ref().unwrap().node_id() != leader_id)
+        .expect("a 3-node cluster has followers");
+    owned[follower_idx]
+        .take()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    let leader_store = owned
+        .iter()
+        .flatten()
+        .find(|s| s.node_id() == leader_id)
+        .unwrap();
+    for i in 0..5 {
+        leader_store
+            .upsert_service(sample_service(&format!("lag-svc-{i}")))
+            .await
+            .unwrap();
+    }
+
+    eventually("lag is non-zero while a follower is behind", || async {
+        leader_store.raft_metrics_snapshot().replication_lag > 0
+    })
+    .await;
+
+    // The gauge fed from the leader's replication state is non-zero and
+    // exported by /metrics.
+    let snap = leader_store.raft_metrics_snapshot();
+    minga_telemetry::METRICS.record_raft_state(
+        snap.term,
+        snap.commit_index,
+        snap.applied_index,
+        snap.replication_lag,
+    );
+    let exposition = minga_telemetry::METRICS.gather().unwrap();
+    assert!(
+        exposition.contains(&format!(
+            "minga_raft_replication_lag {}",
+            snap.replication_lag
+        )),
+        "{exposition}"
+    );
+    assert!(snap.replication_lag > 0, "{snap:?}");
+    assert!(exposition.contains("minga_raft_term"), "{exposition}");
+    assert!(
+        exposition.contains("minga_raft_commit_index"),
+        "{exposition}"
+    );
+    assert!(
+        exposition.contains("minga_raft_applied_index"),
+        "{exposition}"
+    );
+
+    for store in owned.into_iter().flatten() {
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn tenant_writes_replicate_to_all_nodes() {
     let (store1, store2, store3, _, _, _) = open_cluster().await;
     let stores = [&store1, &store2, &store3];

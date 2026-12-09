@@ -25,6 +25,7 @@ x509-parser.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+minga-telemetry = { path = "../minga-telemetry" }
 rcgen = "0.13"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

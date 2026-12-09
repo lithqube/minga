@@ -1257,7 +1257,11 @@ impl NatsBus {
         tenant_id: &str,
         token: Option<&str>,
     ) -> Result<Arc<Self>> {
-        let mut options = worker_options(async_nats::ConnectOptions::new(), node_id, tenant_id);
+        let mut options = worker_options(
+            Self::with_connection_gauge(async_nats::ConnectOptions::new()),
+            node_id,
+            tenant_id,
+        );
         if let Some(token) = token {
             options = options.token(token.to_string());
         }
@@ -1277,13 +1281,28 @@ impl NatsBus {
         let _ = async_nats::rustls::crypto::ring::default_provider().install_default();
     }
 
+    /// Track the connection state in the `minga_nats_connected` gauge.
+    fn with_connection_gauge(options: async_nats::ConnectOptions) -> async_nats::ConnectOptions {
+        options.event_callback(|event| async move {
+            match event {
+                async_nats::Event::Connected => minga_telemetry::METRICS.nats_connected.set(1.0),
+                async_nats::Event::Disconnected | async_nats::Event::Closed => {
+                    minga_telemetry::METRICS.nats_connected.set(0.0)
+                }
+                _ => {}
+            }
+        })
+    }
+
     async fn connect_inner(
         url: &str,
         lease_ttl: Duration,
         token: Option<&str>,
     ) -> Result<Arc<Self>> {
         Self::ensure_crypto_provider();
-        let mut options = async_nats::ConnectOptions::new().ignore_discovered_servers();
+        let mut options = Self::with_connection_gauge(
+            async_nats::ConnectOptions::new().ignore_discovered_servers(),
+        );
         if let Some(token) = token {
             options = options.token(token.to_string());
         }
@@ -1475,7 +1494,9 @@ impl NatsBus {
             Some(credentials) => config.connect_options_with_credentials(credentials),
             None => config.connect_options(),
         };
-        options.map_err(|error| BusError::Connection(format!("TLS configuration failed: {error}")))
+        options
+            .map(Self::with_connection_gauge)
+            .map_err(|error| BusError::Connection(format!("TLS configuration failed: {error}")))
     }
 
     async fn from_worker_client(

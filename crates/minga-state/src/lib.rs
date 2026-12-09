@@ -61,7 +61,9 @@ pub use apply_rules::{ApplyRulesStatus, ManagerApplyRules};
 pub use command::{ObjectKind, StateCommand, StateResponse};
 pub use error::StateError;
 pub use network::{serve_raft_rpc, StubNetworkFactory, TcpNetworkFactory};
-pub use store::{RaftDiagnostics, RaftMemberDiagnostics, StateSnapshot, StateStore};
+pub use store::{
+    RaftDiagnostics, RaftMemberDiagnostics, RaftMetricsSnapshot, StateSnapshot, StateStore,
+};
 
 // The openraft type configuration for Minga's state store.
 openraft::declare_raft_types!(

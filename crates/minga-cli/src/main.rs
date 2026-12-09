@@ -711,6 +711,13 @@ async fn probe_readiness(
             minga_telemetry::METRICS
                 .raft_leader
                 .set(if state.is_leader().await { 1.0 } else { 0.0 });
+            let raft = state.raft_metrics_snapshot();
+            minga_telemetry::METRICS.record_raft_state(
+                raft.term,
+                raft.commit_index,
+                raft.applied_index,
+                raft.replication_lag,
+            );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
