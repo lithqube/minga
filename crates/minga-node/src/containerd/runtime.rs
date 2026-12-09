@@ -836,37 +836,50 @@ impl ContainerdRuntime {
             .setup_task(task_id, &attachments, &spec.ports, &search)
             .await
             .map_err(|e| RuntimeError::Start(format!("network setup: {e}")))?;
-        if required_egress {
-            if let Err(error) = setup.require_task_egress(task_id).await {
+        // Everything after setup_task can fail (egress policy, hosts file).
+        // Any such failure must tear the namespace down again, so a failed
+        // start leaves no netns, veth or iptables rule behind.
+        let prepared: Result<Option<oci::NetworkSpec>, RuntimeError> = async {
+            if required_egress {
+                if let Err(error) = setup.require_task_egress(task_id).await {
+                    return Err(RuntimeError::Start(format!("egress policy setup: {error}")));
+                }
+            }
+            if proxy_egress {
+                let gateway =
+                    crate::netns::gateway_of(&attachments[0].subnet).ok_or_else(|| {
+                        RuntimeError::Start("task network attachment has no gateway".into())
+                    })?;
+                spec.env.insert(
+                    "MINGA_EGRESS_URL".into(),
+                    format!("http://{gateway}:{}", setup.egress_proxy_port()),
+                );
+            }
+            let hosts_path = if spec.extra_hosts.is_empty() {
+                None
+            } else {
+                let hosts_file = netns.resolv_conf.with_extension("hosts");
+                let gateway = crate::netns::gateway_of(&attachments[0].subnet);
+                let content = hosts_file_content(&spec.extra_hosts, gateway)?;
+                tokio::fs::write(&hosts_file, &content)
+                    .await
+                    .map_err(|e| RuntimeError::Start(format!("write hosts: {e}")))?;
+                Some(hosts_file)
+            };
+            Ok(Some(oci::NetworkSpec {
+                netns_path: netns.netns_path.display().to_string(),
+                resolv_conf: Some(netns.resolv_conf),
+                hosts_path,
+            }))
+        }
+        .await;
+        match prepared {
+            Ok(network) => Ok(network),
+            Err(error) => {
                 let _ = setup.teardown_task(task_id).await;
-                return Err(RuntimeError::Start(format!("egress policy setup: {error}")));
+                Err(error)
             }
         }
-        if proxy_egress {
-            let gateway = crate::netns::gateway_of(&attachments[0].subnet).ok_or_else(|| {
-                RuntimeError::Start("task network attachment has no gateway".into())
-            })?;
-            spec.env.insert(
-                "MINGA_EGRESS_URL".into(),
-                format!("http://{gateway}:{}", setup.egress_proxy_port()),
-            );
-        }
-        let hosts_path = if spec.extra_hosts.is_empty() {
-            None
-        } else {
-            let hosts_file = netns.resolv_conf.with_extension("hosts");
-            let gateway = crate::netns::gateway_of(&attachments[0].subnet);
-            let content = hosts_file_content(&spec.extra_hosts, gateway)?;
-            tokio::fs::write(&hosts_file, &content)
-                .await
-                .map_err(|e| RuntimeError::Start(format!("write hosts: {e}")))?;
-            Some(hosts_file)
-        };
-        Ok(Some(oci::NetworkSpec {
-            netns_path: netns.netns_path.display().to_string(),
-            resolv_conf: Some(netns.resolv_conf),
-            hosts_path,
-        }))
     }
 
     /// Stops a container's log reader and drops its ring and FIFOs.
@@ -898,12 +911,15 @@ impl ContainerdRuntime {
         self.log_rings.lock().await.remove(container_id);
     }
 
-    /// Undoes the network and log setup of a start that failed before its
-    /// container existed, and hands back the error.
+    /// Undoes the network, log and staged-secret setup of a start that
+    /// failed before its container existed, and hands back the error.
     async fn abort_start(&self, container_id: &str, error: RuntimeError) -> RuntimeError {
         #[cfg(target_os = "linux")]
         self.teardown_network(container_id).await;
         self.teardown_logs(container_id).await;
+        if let Some(store) = &self.secret_store {
+            store.cleanup_task(container_id);
+        }
         error
     }
 
@@ -1313,62 +1329,76 @@ impl Runtime for ContainerdRuntime {
         let resolved_policy = task_egress_policy(spec, self.secret_store.as_ref())?;
         let should_issue_token = resolved_policy.is_some();
         let mut secret_mounts = self.resolve_secrets(&container_id, spec)?;
-        let mut egress_token = None;
-        if should_issue_token {
-            let tokens = self.egress_tokens.as_ref().ok_or_else(|| {
-                RuntimeError::Start("egress routes need a node started with --egress-bind".into())
-            })?;
-            let workload = workload.ok_or_else(|| {
-                RuntimeError::Start("required egress has no workload identity".into())
-            })?;
-            let store = self.secret_store.as_ref().ok_or_else(|| {
-                RuntimeError::Start("required egress has no node secret store configured".into())
-            })?;
-            if let Some(budgets) = &self.egress_budgets {
-                budgets.register(&container_id, routed_task_budget());
+        // From here on, any failure must clean up staged secrets and any
+        // network namespace that setup_task may have created.
+        let staged_ok = async {
+            let mut egress_token = None;
+            if should_issue_token {
+                let tokens = self.egress_tokens.as_ref().ok_or_else(|| {
+                    RuntimeError::Start(
+                        "egress routes need a node started with --egress-bind".into(),
+                    )
+                })?;
+                let workload = workload.ok_or_else(|| {
+                    RuntimeError::Start("required egress has no workload identity".into())
+                })?;
+                let store = self.secret_store.as_ref().ok_or_else(|| {
+                    RuntimeError::Start(
+                        "required egress has no node secret store configured".into(),
+                    )
+                })?;
+                if let Some(budgets) = &self.egress_budgets {
+                    budgets.register(&container_id, routed_task_budget());
+                }
+                let token = tokens.issue_identity(minga_egress::WorkloadIdentity {
+                    workload_id: container_id.clone(),
+                    tenant_id: workload.tenant_id.clone(),
+                    service_id: workload.service_id.clone(),
+                    policy: resolved_policy,
+                });
+                let pending = PendingEgressToken {
+                    store: store.clone(),
+                    task_id: container_id.clone(),
+                    token: Some(token),
+                    budgets: self.egress_budgets.clone(),
+                    committed: false,
+                };
+                let source = store
+                    .stage_egress_token(&container_id, pending.token.as_ref().unwrap().as_str())
+                    .map_err(|_| RuntimeError::Start("failed to stage egress token".into()))?;
+                secret_mounts.push(oci::SecretMount {
+                    source,
+                    target: "/run/minga/egress-token".to_string(),
+                });
+                egress_token = Some(pending);
             }
-            let token = tokens.issue_identity(minga_egress::WorkloadIdentity {
-                workload_id: container_id.clone(),
-                tenant_id: workload.tenant_id.clone(),
-                service_id: workload.service_id.clone(),
-                policy: resolved_policy,
-            });
-            let pending = PendingEgressToken {
-                store: store.clone(),
-                task_id: container_id.clone(),
-                token: Some(token),
-                budgets: self.egress_budgets.clone(),
-                committed: false,
+            #[cfg(target_os = "linux")]
+            let mut spec = self.resolve_mounts(spec).await?;
+            #[cfg(not(target_os = "linux"))]
+            let spec = self.resolve_mounts(spec).await?;
+            check_extra_hosts_have_network(&spec)?;
+            let image_ref = image::normalize_ref(&spec.image);
+            let image = self.ensure_image(&image_ref).await?;
+            #[cfg(target_os = "linux")]
+            let network = self
+                .prepare_network(&container_id, &mut spec, networks)
+                .await?;
+            #[cfg(not(target_os = "linux"))]
+            let network: Option<oci::NetworkSpec> = {
+                if should_issue_token || !spec.ips.is_empty() {
+                    return Err(RuntimeError::Start(
+                        "task networking and egress require Linux (netns + bridges)".into(),
+                    ));
+                }
+                let _ = networks;
+                None
             };
-            let source = store
-                .stage_egress_token(&container_id, pending.token.as_ref().unwrap().as_str())
-                .map_err(|_| RuntimeError::Start("failed to stage egress token".into()))?;
-            secret_mounts.push(oci::SecretMount {
-                source,
-                target: "/run/minga/egress-token".to_string(),
-            });
-            egress_token = Some(pending);
+            Ok::<_, RuntimeError>((egress_token, spec, image, image_ref, network))
         }
-        #[cfg(target_os = "linux")]
-        let mut spec = self.resolve_mounts(spec).await?;
-        #[cfg(not(target_os = "linux"))]
-        let spec = self.resolve_mounts(spec).await?;
-        check_extra_hosts_have_network(&spec)?;
-        let image_ref = image::normalize_ref(&spec.image);
-        let image = self.ensure_image(&image_ref).await?;
-        #[cfg(target_os = "linux")]
-        let network = self
-            .prepare_network(&container_id, &mut spec, networks)
-            .await?;
-        #[cfg(not(target_os = "linux"))]
-        let network: Option<oci::NetworkSpec> = {
-            if should_issue_token || !spec.ips.is_empty() {
-                return Err(RuntimeError::Start(
-                    "task networking and egress require Linux (netns + bridges)".into(),
-                ));
-            }
-            let _ = networks;
-            None
+        .await;
+        let (egress_token, spec, image, image_ref, network) = match staged_ok {
+            Ok(parts) => parts,
+            Err(error) => return Err(self.abort_start(&container_id, error).await),
         };
 
         let mut client = self.client.clone();
@@ -1416,9 +1446,7 @@ impl Runtime for ContainerdRuntime {
                 if !rollback.is_empty() {
                     tracing::warn!(container = %container_id, "{}", rollback.trim_start_matches("; "));
                 }
-                #[cfg(target_os = "linux")]
-                self.teardown_network(&container_id).await;
-                return Err(error);
+                return Err(self.abort_start(&container_id, error).await);
             }
         };
 
@@ -1499,10 +1527,8 @@ impl Runtime for ContainerdRuntime {
         };
 
         if let Err(error) = client.create_container(container).await {
-            #[cfg(target_os = "linux")]
-            self.teardown_network(&container_id).await;
-            self.teardown_logs(&container_id).await;
-            return Err(RuntimeError::Start(format!("create container: {error}")));
+            let error = RuntimeError::Start(format!("create container: {error}"));
+            return Err(self.abort_start(&container_id, error).await);
         }
         let container_created = true;
 
@@ -1522,12 +1548,8 @@ impl Runtime for ContainerdRuntime {
                     false,
                 )
                 .await;
-                #[cfg(target_os = "linux")]
-                self.teardown_network(&container_id).await;
-                self.teardown_logs(&container_id).await;
-                return Err(RuntimeError::Start(format!(
-                    "create task: {error}{rollback}"
-                )));
+                let error = RuntimeError::Start(format!("create task: {error}{rollback}"));
+                return Err(self.abort_start(&container_id, error).await);
             }
         };
         let task_created = true;
@@ -1543,12 +1565,8 @@ impl Runtime for ContainerdRuntime {
                 true,
             )
             .await;
-            #[cfg(target_os = "linux")]
-            self.teardown_network(&container_id).await;
-            self.teardown_logs(&container_id).await;
-            return Err(RuntimeError::Start(format!(
-                "start task: {error}{rollback}"
-            )));
+            let error = RuntimeError::Start(format!("start task: {error}{rollback}"));
+            return Err(self.abort_start(&container_id, error).await);
         }
 
         self.containers.lock().await.insert(container_id.clone());
@@ -2296,6 +2314,42 @@ mod tests {
         assert!(
             stderr.is_none(),
             "the vanished FIFO must not be established"
+        );
+    }
+
+    // --- Issue #258: failed setup cleanup -----------------------------------
+
+    /// A failed start must remove the task's staged secret files:
+    /// `abort_start` calls `cleanup_task` on the secret store.
+    #[tokio::test]
+    async fn abort_start_removes_staged_secret_files() {
+        use tonic::transport::Endpoint;
+        let channel = Endpoint::from_static("http://localhost").connect_lazy();
+        let client = ContainerdClient::from_channel(channel);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path());
+        store.put("api-key", b"key123").unwrap();
+        let runtime = ContainerdRuntime::with_client(client).with_secret_store(store.clone());
+
+        let refs = [minga_state::types::SecretRef::new(
+            "api-key",
+            "/run/secrets/api-key",
+        )];
+        let staged = store.stage_all("task-258", &refs).unwrap();
+        let staged_dir = dir.path().join("staged").join("task-258");
+        assert!(staged_dir.exists(), "secret must be staged before failure");
+        assert!(staged[0].staged_path.exists());
+
+        let error = RuntimeError::Start("simulated failure".into());
+        let returned = runtime.abort_start("task-258", error).await;
+        assert!(returned.to_string().contains("simulated failure"));
+        assert!(
+            !staged_dir.exists(),
+            "staged secret directory must be removed by abort_start"
+        );
+        assert!(
+            !staged[0].staged_path.exists(),
+            "staged secret file must be removed by abort_start"
         );
     }
 }

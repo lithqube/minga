@@ -611,6 +611,38 @@ fn as_strs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
+/// The `-D` DNAT rules teardown must issue for a state file's host-mode
+/// ports. Includes the 1.0.2 PREROUTING form that rules written by an
+/// older binary may still use. Returns one rule per (port, chain) pair.
+fn dnat_delete_rules(state: &TaskNetState) -> Vec<Vec<String>> {
+    let mut rules = Vec::new();
+    let Some(ip) = state.ips.first() else {
+        return rules;
+    };
+    for port in &state.ports {
+        let Some(published) = port.published else {
+            continue;
+        };
+        let to = format!("{}:{}", ip, port.target);
+        let host = HostMatch::of(port.host_ip);
+        // Setup installed nothing for an IPv6 address.
+        if host == HostMatch::Unsupported {
+            continue;
+        }
+        for chain in [Chain::PreroutingLocal, Chain::PreroutingAny, Chain::Output] {
+            rules.push(dnat_rule(
+                "-D",
+                chain,
+                &port.protocol,
+                &host,
+                published,
+                &to,
+            ));
+        }
+    }
+    rules
+}
+
 /// `INPUT` rule: a task may not open a connection to 127.0.0.0/8 through its
 /// bridge. `route_localnet` (needed for host -> 127.0.0.1:published) would
 /// otherwise let a task with CAP_NET_RAW reach loopback-only host services
@@ -1771,6 +1803,24 @@ impl NetworkSetup {
             }
         }
 
+        // Record what to tear down before installing any iptables rule, so a
+        // failure later in setup (DNAT, resolv.conf, source filters) can
+        // still be rolled back by teardown_task.
+        let state = TaskNetState {
+            format_version: TASK_NET_STATE_FORMAT_VERSION,
+            ips: attachments.iter().map(|a| a.ip).collect(),
+            ports: ports.to_vec(),
+            veths: task_veths,
+            bridges: attachments
+                .iter()
+                .map(|a| bridge_name(&a.network_id))
+                .collect(),
+            gateways: task_gateways,
+            required_egress: false,
+        };
+        let raw = serde_json::to_vec(&state)?;
+        write_atomic(&self.state_dir.join(format!("{ns}.json")), &raw).await?;
+
         // Host-mode ports retain node-local DNAT. Ingress ports are routed
         // by the supervisor's cluster-wide backend assignment.
         let primary_ip = attachments[0].ip;
@@ -1817,22 +1867,6 @@ impl NetworkSetup {
         let resolv_conf = self.resolv_conf_path(ns);
         tokio::fs::write(&resolv_conf, resolv).await?;
 
-        // Record what to tear down before installing source filters so a
-        // partial iptables failure can still be rolled back.
-        let state = TaskNetState {
-            format_version: TASK_NET_STATE_FORMAT_VERSION,
-            ips: attachments.iter().map(|a| a.ip).collect(),
-            ports: ports.to_vec(),
-            veths: task_veths,
-            bridges: attachments
-                .iter()
-                .map(|a| bridge_name(&a.network_id))
-                .collect(),
-            gateways: task_gateways,
-            required_egress: false,
-        };
-        let raw = serde_json::to_vec(&state)?;
-        write_atomic(&self.state_dir.join(format!("{ns}.json")), &raw).await?;
         for (veth, attachment) in state.veths.iter().zip(attachments) {
             ensure_task_source_rules(veth, attachment.ip).await?;
         }
@@ -1869,24 +1903,8 @@ impl NetworkSetup {
             for (veth, ip) in state.veths.iter().zip(&state.ips) {
                 remove_task_source_rules(veth, *ip).await;
             }
-            if let Some(ip) = state.ips.first() {
-                for port in &state.ports {
-                    let Some(published) = port.published else {
-                        continue;
-                    };
-                    let to = format!("{}:{}", ip, port.target);
-                    let host = HostMatch::of(port.host_ip);
-                    // Setup installed nothing for an IPv6 address.
-                    if host == HostMatch::Unsupported {
-                        continue;
-                    }
-                    // The current forms, plus the 1.0.2 PREROUTING form
-                    // that rules written by an older binary may still use.
-                    for chain in [Chain::PreroutingLocal, Chain::PreroutingAny, Chain::Output] {
-                        let rule = dnat_rule("-D", chain, &port.protocol, &host, published, &to);
-                        run_tolerated("iptables", &as_strs(&rule)).await;
-                    }
-                }
+            for rule in dnat_delete_rules(state) {
+                run_tolerated("iptables", &as_strs(&rule)).await;
             }
         }
 
@@ -2451,5 +2469,112 @@ mod tests {
         );
         assert!(setup.check_port_free("udp", 53).is_err(), "embedded DNS");
         assert!(setup.check_port_free("TCP", 7001).is_err());
+    }
+
+    // --- Issue #258: failed setup cleanup -----------------------------------
+
+    /// Teardown of a task whose setup failed after the state file was
+    /// written must still generate DNAT delete rules for host-mode ports.
+    /// The state file is now written before any iptables rule is added,
+    /// so teardown can always find the ports to remove.
+    #[test]
+    fn teardown_generates_dnat_delete_rules_from_state_file() {
+        use minga_state::types::{PortMapping, PortMode};
+        let state = TaskNetState {
+            format_version: TASK_NET_STATE_FORMAT_VERSION,
+            ips: vec![Ipv4Addr::new(10, 100, 5, 2)],
+            ports: vec![PortMapping {
+                published: Some(8080),
+                target: 80,
+                protocol: "tcp".into(),
+                mode: PortMode::Host,
+                host_ip: None,
+            }],
+            veths: vec!["vh-test".into()],
+            bridges: vec!["br-test".into()],
+            gateways: vec![Ipv4Addr::new(10, 100, 5, 1)],
+            required_egress: false,
+        };
+        let rules = dnat_delete_rules(&state);
+        // One rule per chain: PreroutingLocal, PreroutingAny (legacy), Output.
+        assert_eq!(rules.len(), 3, "expected 3 delete rules, got {rules:?}");
+        let joined: Vec<String> = rules.iter().map(|r| r.join(" ")).collect();
+        assert!(
+            joined.iter().any(|r| r.contains("-D PREROUTING")
+                && r.contains("--dport 8080")
+                && r.contains("--to-destination 10.100.5.2:80")),
+            "must delete the PREROUTING DNAT rule: {joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|r| r.contains("-D OUTPUT") && r.contains("--dport 8080")),
+            "must delete the OUTPUT DNAT rule: {joined:?}"
+        );
+    }
+
+    /// A state file with an IPv6 host_ip generates no rules (setup installed
+    /// nothing for it), and a state with no published ports generates none.
+    #[test]
+    fn dnat_delete_rules_skip_unsupported_and_unpublished() {
+        use minga_state::types::{PortMapping, PortMode};
+        let state = TaskNetState {
+            format_version: TASK_NET_STATE_FORMAT_VERSION,
+            ips: vec![Ipv4Addr::new(10, 100, 5, 2)],
+            ports: vec![
+                PortMapping {
+                    published: Some(8080),
+                    target: 80,
+                    protocol: "tcp".into(),
+                    mode: PortMode::Host,
+                    host_ip: Some("::1".parse().unwrap()),
+                },
+                PortMapping {
+                    published: None,
+                    target: 80,
+                    protocol: "tcp".into(),
+                    mode: PortMode::Host,
+                    host_ip: None,
+                },
+            ],
+            veths: vec![],
+            bridges: vec![],
+            gateways: vec![],
+            required_egress: false,
+        };
+        assert!(
+            dnat_delete_rules(&state).is_empty(),
+            "IPv6 host_ip and unpublished ports must yield no delete rules"
+        );
+    }
+
+    /// The state file records ports so that a teardown after a partial
+    /// setup failure (e.g. resolv.conf write fails after DNAT rules were
+    /// added) can remove those rules. This test verifies the state file
+    /// round-trips the ports that teardown needs.
+    #[test]
+    fn state_file_round_trips_ports_for_teardown() {
+        use minga_state::types::{PortMapping, PortMode};
+        let state = TaskNetState {
+            format_version: TASK_NET_STATE_FORMAT_VERSION,
+            ips: vec![Ipv4Addr::new(10, 100, 5, 2)],
+            ports: vec![PortMapping {
+                published: Some(443),
+                target: 8443,
+                protocol: "tcp".into(),
+                mode: PortMode::Host,
+                host_ip: None,
+            }],
+            veths: vec!["vh-x".into()],
+            bridges: vec!["br-x".into()],
+            gateways: vec![Ipv4Addr::new(10, 100, 5, 1)],
+            required_egress: false,
+        };
+        let raw = serde_json::to_vec(&state).unwrap();
+        let parsed: TaskNetState = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.ports.len(), 1);
+        assert_eq!(parsed.ports[0].published, Some(443));
+        let rules = dnat_delete_rules(&parsed);
+        assert_eq!(rules.len(), 3);
     }
 }
