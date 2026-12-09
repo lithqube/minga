@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.0-rc.3] — 2026-12-09
 
 ### Changes
 - **A Raft log written by v1.3.0-rc.1 is not supported for replay (#243).** #210 scoped the cross-tenant ingress-port refusal to the tenant inside the Raft apply without a level gate, so an entry rc.1 refused replays as applied on rc.2 and later. rc.1 was a pre-release, so its logs are declared unsupported for replay rather than gated: a cluster that ran rc.1 moves by `minga state export` on rc.1 and `minga state import` into a fresh cluster on this build. The `codec.rs` apply-level comment now matches the code, and a CI check fails any change to an apply refusal that does not bump `APPLY_RULES_VERSION` (ADR 0009 §2). See [docs/release-1.3.0.md](docs/release-1.3.0.md#apply-rules-raise-the-level-to-2).
