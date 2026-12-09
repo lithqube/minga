@@ -2439,6 +2439,7 @@ dependencies = [
  "minga-egress",
  "minga-net",
  "minga-sandbox",
+ "minga-scheduler",
  "minga-state",
  "minga-telemetry",
  "prost",
