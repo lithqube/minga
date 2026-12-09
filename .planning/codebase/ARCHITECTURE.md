@@ -1,210 +1,154 @@
-<!-- refreshed: 2026-11-29 -->
-# Architecture
+# ARCHITECTURE — Minga (2026-12-09)
 
-**Analysis Date:** 2026-11-29
-
-## System Overview
-
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ Clients: `minga deploy` (Compose), docker CLI, `minga-ctl`, MCP        │
-│ `crates/minga-cli/src/deploy.rs` · `crates/minga-ctl/` · `.../mcp.rs`  │
-└───────────────┬──────────────────────────────────────────────────────┘
-                │ Docker Engine API over mTLS (cert: CN=caller OU=role O=tenant)
-                ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ MANAGER (`minga manager`, Raft voter)                                  │
-│  API `crates/minga-api` ──► Raft state `crates/minga-state` (openraft, │
-│                             redb)  ◄── Scheduler `crates/minga-scheduler`│
-│  Telemetry `crates/minga-telemetry` (/readyz, metrics)                 │
-│  Embedded NATS sidecar (separate Go process) `crates/minga-cli/src/sidecar.rs`│
-└───────────────┬──────────────────────────────────────────────────────┘
-                │ JetStream: MINGA_ASSIGN_<tenant>, MINGA_STATUS, MINGA_LEASES,
-                │ MINGA_LOGS_<tenant>, events, usage  (`crates/minga-bus`)
-                ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ WORKER (`minga worker`, NOT in Raft, one tenant per node)              │
-│  Supervisor `crates/minga-node/src/supervisor.rs`                      │
-│  ├─ containerd runtime `crates/minga-node/src/containerd/`             │
-│  ├─ sandbox (wasmtime / firecracker) `crates/minga-sandbox`            │
-│  ├─ netns + WireGuard mesh `crates/minga-node/src/netns.rs`, `wireguard.rs`, `crates/minga-net`│
-│  └─ egress proxy (opt-in) `crates/minga-egress`                        │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-## Component Responsibilities
-
-| Component | Responsibility | File |
-|-----------|----------------|------|
-| CLI binary | Single `minga` binary; subcommands manager, worker, deploy, validate, state, net, wg, tls, secret, sandbox, egress, agent, mcp, logs, image | `crates/minga-cli/src/main.rs` |
-| API | Docker Engine API + Minga endpoints, auth (mTLS/token, roles, tenant), translation to state types, NATS credential minting | `crates/minga-api/src/server.rs`, `handlers.rs`, `auth.rs`, `translate.rs`, `nats_credentials.rs` |
-| State | Raft log store, state machine, `StateCommand` apply, persisted JSON codec + format version, join tokens | `crates/minga-state/src/state_machine.rs`, `command.rs`, `codec.rs`, `log_store.rs`, `store.rs`, `types.rs`, `apply_rules.rs` |
-| Scheduler | Reconcile desired vs actual, placement with hard tenant filter, constraints, isolation, network assignment, projection to assignment KV | `crates/minga-scheduler/src/reconcile.rs`, `placement.rs`, `constraints.rs`, `isolation.rs`, `netassign.rs` |
-| Bus | `EventBus` trait with NATS and in-memory impls; tenant-first subject helpers; TLS | `crates/minga-bus/src/lib.rs`, `nats.rs`, `memory.rs`, `subjects.rs`, `tls.rs` |
-| Compose | Strict Compose parser (unknown keys fail), interpolation, agent extension | `crates/minga-compose/src/model.rs`, `keys.rs`, `interpolate.rs`, `agent.rs`, `project.rs` |
-| Node | Worker supervisor, registration/lease, health, failures, secrets, containerd client, netns rules | `crates/minga-node/src/*.rs` |
-| Sandbox | `SandboxRuntime` trait; wasmtime and firecracker backends; warm pool | `crates/minga-sandbox/src/runtime.rs`, `wasmtime_rt.rs`, `firecracker.rs`, `pool.rs` |
-| Net | CIDR/IPAM, overlay, embedded DNS server, WireGuard config | `crates/minga-net/src/*.rs` |
-| Egress | Per-worker HTTP proxy: routes, workload identity, budgets, cache, redaction, usage events | `crates/minga-egress/src/proxy.rs` et al. |
-| Telemetry | Logging, Prometheus metrics, health/readiness serving | `crates/minga-telemetry/src/*.rs` |
-| minga-ctl | Operator CLI (library + binary) talking to the API over HTTP/SSH transport | `crates/minga-ctl/src/cmd/*.rs`, `transport.rs`, `api.rs` |
+Minga is a **single-binary Rust orchestrator** (`minga`) that replaces Docker Swarm
+for edge, on-prem, and air-gapped sites. One Cargo workspace (`crates/*`, version
+`1.3.0-rc.2`, Rust 1.97, edition 2021) produces two binaries: `minga` (manager /
+worker / deploy CLI) and `minga-ctl` (operator CLI).
 
 ## Pattern Overview
 
-**Overall:** Control-plane / data-plane split. Raft-replicated desired state on managers, event-bus (JetStream) actual state, reconciling supervisors on workers. Layered crates with trait seams for backends.
+**Leader-elected control plane + event-bus data plane, compiled into one binary.**
 
-**Key Characteristics:**
-- Only desired state and placement go through Raft (`StateCommand` in `crates/minga-state/src/command.rs`). Heartbeats/leases, task status, logs, events, usage and agent run steps go through JetStream (`docs/adr/0002-event-bus-nats.md`, `docs/adr/0006-workers-leave-raft.md`).
-- Workers are not Raft members; they read only their own keys in `MINGA_ASSIGN_<tenant>` and write `MINGA_STATUS` / `MINGA_LEASES`.
-- Hot path stays in Rust; NATS (Go) runs as a separate process, never via FFI (`docs/adr/0001-language-split.md`).
-- Compose files deploy unchanged; unknown keys are errors (`crates/minga-compose/src/keys.rs`).
-- Backends behind traits with mock impls for tests: `EventBus` (`crates/minga-bus/src/lib.rs:466`), `Runtime` (`crates/minga-node/src/runtime.rs:84`), `SandboxRuntime` (`crates/minga-sandbox/src/runtime.rs:136`).
+The defining split (documented in `crates/minga-state/src/lib.rs` and
+`crates/minga-bus/src/lib.rs`):
+
+- **Desired state and placement go through Raft** (`minga-state`: openraft +
+  redb, sharded Raft groups). Nodes, services, tasks, networks, volumes, secrets,
+  configs live here.
+- **Actual state and events go through the event bus** (`minga-bus`):
+  NATS/JetStream in production, in-memory for tests. Task status reports, node
+  heartbeats, lifecycle events, log chunks, and the manager-authored assignment
+  projection (`$KV.MINGA_ASSIGN…`) live here.
+
+Roles are selected by subcommand at process start (`crates/minga-cli/src/main.rs`):
+`minga manager` runs scheduler + supervisor + API server; `minga worker` runs
+only the supervisor. The same binary also implements client-side commands
+(`deploy`, `validate`, `state`, `logs`, `image`, …).
 
 ## Layers
 
-**Interface layer:**
-- Purpose: Accept user intent
-- Location: `crates/minga-cli`, `crates/minga-ctl`, `crates/minga-api`
-- Contains: clap commands, axum/hyper handlers, Compose-to-ServiceSpec translation
-- Depends on: state, scheduler, bus, compose, net, telemetry
-- Used by: operators, docker CLI, MCP clients
+| Layer | Crate | Purpose | Depends on | Used by |
+|---|---|---|---|---|
+| Cluster state (Raft) | `minga-state` | `StateStore` over openraft+redb; Raft log (`log_store.rs`), state machine (`state_machine.rs`), command/codec, join tokens, apply rules | redb, openraft, bincode | api, scheduler, cli, node |
+| Event bus | `minga-bus` | `EventBus` trait; `NatsBus` (JetStream + KV) and `MemoryBus`; subject namespace in `subjects.rs`; TLS in `tls.rs` | async-nats | api, scheduler, node, cli |
+| Compose spec | `minga-compose` | Full Compose Specification parser/validator: YAML merge keys, interpolation, key checks, profiles, project model, agent/egress `x-` extensions | serde_yaml, indexmap | cli (deploy/validate), scheduler |
+| Placement | `minga-scheduler` | Translate Compose `Project` → state entities; reconcile loop on Raft leader; spread placement, constraints, netassign, secrets | minga-state, minga-bus, minga-compose | cli (manager) |
+| API | `minga-api` | Docker Engine API subset (REST, axum) + native auth; models, translate, handlers, server; NATS credential JWT issuer | axum, minga-state, minga-bus | cli (manager), minga-ctl |
+| Node runtime | `minga-node` | Supervisor: reconciles local containers with `MINGA_ASSIGN` KV; `Runtime` trait with `ContainerdRuntime` (containerd gRPC in `containerd/`) and `MockRuntime`; registration, health, secrets, netns (Linux) | minga-bus, minga-state | cli (manager/worker) |
+| Networking | `minga-net` | WireGuard mesh overlay, IPAM, DNS service discovery (`minga.local`), CIDR arithmetic; control-plane only (kernel application is in the deployment layer) | x25519-dalek | cli, node |
+| Telemetry | `minga-telemetry` | Metrics (prometheus, global `METRICS`), `/healthz` `/readyz`, structured logging with correlation IDs | prometheus, tracing | all binaries |
+| Agent sandbox | `minga-sandbox` | `SandboxRuntime` trait: WasmtimeRuntime (WASM), FirecrackerRuntime (Linux/KVM stub), warm pools | wasmtime | cli (`sandbox`, `agent`) |
+| LLM egress | `minga-egress` | Reverse proxy with per-workload token/cost budgets, LRU response cache, secret redaction, per-sandbox tokens | axum, reqwest | cli (`egress`, `agent`) |
+| Single binary | `minga-cli` | `minga` binary: clap subcommands (manager, worker, deploy, validate, state, net, wg, tls, secret, sandbox, egress, agent, mcp, logs, image); sidecar NATS with JWT auth | all of the above | — (entry point) |
+| Operator CLI | `minga-ctl` | `minga-ctl` binary: contexts, stacks, services, secrets, images, doctor, health, metrics, upgrade, registry, change requests; transport = direct HTTP or SSH tunnel to Unix sockets | minga-api (client-side), config | — (entry point) |
 
-**Control layer:**
-- Purpose: Replicated desired state and placement
-- Location: `crates/minga-state`, `crates/minga-scheduler`
-- Contains: openraft state machine over redb, reconcile loop, placement
-- Depends on: `minga-net` (state), bus/compose/net (scheduler)
-- Used by: API, CLI manager runtime
-
-**Messaging layer:**
-- Purpose: Tenant-scoped events, KV and streams
-- Location: `crates/minga-bus`
-- Depends on: `minga-state` types, telemetry
-- Used by: scheduler, node, egress, API, CLI
-
-**Execution layer:**
-- Purpose: Run workloads on a node
-- Location: `crates/minga-node`, `crates/minga-sandbox`, `crates/minga-egress`, `crates/minga-net`
-- Depends on: bus, state types, net, telemetry
-- Used by: `minga worker` (and managers in single-tenant clusters)
+Dependency direction is strictly inward: `minga-cli` is the only crate that depends
+on (nearly) everything; leaf crates (`minga-state`, `minga-bus`, `minga-compose`,
+`minga-net`, `minga-telemetry`) depend on nothing internal.
 
 ## Data Flow
 
-### Primary Request Path (deploy)
+**Deploy lifecycle (Compose file → running tasks):**
 
-1. `minga deploy` loads Compose strictly (`crates/minga-compose/src/project.rs`) and translates it to Docker `ServiceSpec`s (`crates/minga-cli/src/deploy.rs`).
-2. API authenticates the client cert, resolves caller/role/tenant (`crates/minga-api/src/auth.rs`), translates the spec (`crates/minga-api/src/translate.rs`).
-3. Write becomes a `StateCommand` proposed to Raft; followers forward to the leader (`crates/minga-state/src/state_machine.rs`).
-4. Leader's scheduler reconciles and places tasks (`crates/minga-scheduler/src/reconcile.rs`, `placement.rs`), writing placement to Raft and projecting per-node assignments to `MINGA_ASSIGN_<tenant>`.
-5. Worker supervisor watches its assignment keys, starts containers/sandboxes (`crates/minga-node/src/supervisor.rs`, `containerd/runtime.rs`), and reports actual state to `MINGA_STATUS`.
-6. API task views merge Raft desired state with JetStream actual state.
+1. `minga deploy <stack> -f docker-compose.yml` (`minga-cli/src/main.rs`,
+   `deploy.rs`) parses the file with `minga-compose::load` (interpolation,
+   key validation, profile filtering) into a `Project`.
+2. The CLI POSTs to the manager's Docker Engine API
+   (`minga-api`, default `http://127.0.0.1:2375`, bearer token or mTLS).
+3. `minga-scheduler::translate` converts the `Project` into `Service`,
+   `Network`, `Secret`, … entities proposed to Raft via `minga-state::StateStore`.
+4. On the Raft leader, `minga-scheduler::reconcile` reads desired services +
+   current tasks, computes placement (`placement.rs`: spread strategy, capacity,
+   `constraints.rs`), and writes deterministic task IDs back to Raft.
+5. The scheduler projects assignments into `$KV.MINGA_ASSIGN.<tenant>.node.{id}.>`
+   on the bus (`minga-bus`).
+6. Each node's `minga-node::Supervisor` watches its assignment KV, and drives the
+   local runtime (`ContainerdRuntime` via containerd gRPC: pull, create, start,
+   `containerd/runtime.rs` + `oci.rs`) to match desired vs. actual.
+7. The supervisor publishes actual task status back to JetStream
+   (`minga.<tenant>.task.{id}.status`, log chunks to `minga.<tenant>.log.…`),
+   which the API server and `minga logs` / `minga-ctl` read.
+8. Node liveness is `$KV.MINGA_LEASES…`; the manager reads leases and node status
+   events to maintain the node list. `/readyz` reflects Raft leader + bus
+   connectivity (`minga-telemetry`).
 
-### Node liveness
-
-1. Worker joins with a tenant-bound join token (`crates/minga-state/src/join_token.rs`, `crates/minga-node/src/registration.rs`).
-2. Writes server-stamped leases to `MINGA_LEASES` (30 s expiry); the leader registers first sightings in Raft without overwriting operator labels.
-
-### Logs and usage
-
-1. Worker publishes log chunks on `minga.{tenant}.log.node.{node}.{task}` (`crates/minga-bus/src/subjects.rs`) into `MINGA_LOGS_<tenant>`.
-2. Egress proxy emits usage events to tenant streams (`crates/minga-egress/src/budget.rs`, `proxy.rs`).
-
-**State Management:**
-- Persisted: redb files (`raft_log.redb`, `state.redb`) with JSON encoding and a one-byte `format_version` (`crates/minga-state/src/codec.rs`). Shape changes need a version bump + migration; frozen fixtures in `crates/minga-state/tests/fixtures/` guard this. All nodes must run the same version.
-- Apply-rule versioning for Raft commands: `crates/minga-state/src/apply_rules.rs` (`docs/adr/0009-raft-apply-rule-versions.md`).
-
-## Multi-Tenancy Model
-
-- Tenant is first-class desired state; every stack, service, task, secret, config, network, volume, route, job and budget has one tenant (`docs/adr/0008-multi-tenancy.md`).
-- Object IDs: `<tenant>.<name>` for non-default tenants (`Tenant::object_id` in `crates/minga-state/src/types.rs`); `default` keeps bare names.
-- Identity: client cert `O=` carries tenant, `OU=` role (viewer, agent, deployer, admin); `O=*` is cluster operator (admin, not workload access).
-- Cross-tenant references return 404; listings filter by tenant before paging.
-- Every bus subject is `minga.{tenant}....`; build them only via `crates/minga-bus/src/subjects.rs`. Per-tenant buckets/streams (`MINGA_ASSIGN_<tenant>`, `MINGA_LOGS_<tenant>`). Workers get tenant-and-node scoped NATS credentials (`crates/minga-api/src/nats_credentials.rs`).
-- One worker node = one tenant; scheduler hard-filters in `check_placeable` (`crates/minga-scheduler/src/placement.rs`). Managers run no tenant workloads once 2+ tenants exist.
-- WireGuard mesh peers only within a tenant plus managers.
-- Any change adding state, endpoint, bus subject or node-local resource must answer the ADR 0008 tenancy checklist.
+**Node join:** worker enrolls with a join token (`minga-state::join_token`),
+registers (`minga-node::registration`), announces itself on the bus
+(`NodeMembership::start` in `main.rs`), and receives WireGuard overlay config
+(`minga-net`) to join the 10.200.0.0/16 mesh.
 
 ## Key Abstractions
 
-**StateCommand / StateResponse:**
-- Purpose: The only mutations of replicated state
-- Examples: `crates/minga-state/src/command.rs`
-- Pattern: Command enum applied by the openraft state machine
-
-**EventBus:**
-- Purpose: Pub/sub, KV and stream access independent of NATS
-- Examples: `crates/minga-bus/src/nats.rs`, `crates/minga-bus/src/memory.rs`
-- Pattern: async trait with production and in-memory impl
-
-**Runtime / SandboxRuntime:**
-- Purpose: Container and sandbox execution backends
-- Examples: `crates/minga-node/src/containerd/runtime.rs`, `crates/minga-sandbox/src/wasmtime_rt.rs`, `firecracker.rs`
-- Pattern: trait + `MockRuntime` / `MockSandboxRuntime`
-
-**TaskStatusReport / NodeStatusReport:**
-- Purpose: Actual state (desired vs actual type split)
-- Examples: `crates/minga-bus/src/lib.rs`
+- **`StateStore`** (`minga-state`) — the single interface to cluster desired
+  state; wraps the openraft instance; only desired state + placement go through it.
+- **`EventBus` trait** (`minga-bus`) — `MemoryBus` for tests, `NatsBus`
+  (JetStream streams + KV buckets per tenant) for production; all consumers
+  program against the trait.
+- **`Runtime` trait** (`minga-node::runtime`) — `ContainerdRuntime` vs.
+  `MockRuntime`, so the supervisor is testable without containerd.
+- **`SandboxRuntime`** (`minga-sandbox`) — Wasmtime / Firecracker / mock, wrapped
+  by `WarmPool`.
+- **Subject namespace** (`minga-bus/src/subjects.rs`) — all NATS subjects derived
+  from `minga.<tenant>.…` templates; KV buckets for assignments, leases, status.
+- **Docker API translation** (`minga-api::translate`) — bidirectional mapping
+  between Docker Engine API models and `minga-state::types`, letting stock
+  `docker stack deploy` work unchanged.
 
 ## Entry Points
 
-**`minga` binary:**
-- Location: `crates/minga-cli/src/main.rs`
-- Triggers: `minga manager|worker|deploy|...`
-- Responsibilities: wire all crates, start Raft, API, scheduler, NATS sidecar (`sidecar.rs`), supervisor, MCP server (`mcp.rs`)
-
-**`minga-ctl` binary:**
-- Location: `crates/minga-ctl/src/main.rs` (library in `lib.rs`)
-- Triggers: operator commands (`cmd/service.rs`, `stack.rs`, `cluster.rs`, `upgrade.rs`, ...)
-- Responsibilities: API client over HTTP or SSH transport
-
-## Architectural Constraints
-
-- **Threading:** tokio multi-threaded async runtime throughout; async traits via `async-trait`.
-- **Global state:** Raft-replicated state machine is the single source of desired state; node-local secret store in `crates/minga-node/src/secrets.rs`.
-- **Circular imports:** None (Cargo forbids). Dependency direction: cli -> api/scheduler/node -> bus -> state -> net.
-- **Version lockstep:** wire frame has no schema revision; upgrade all nodes together.
-- **Language split:** no FFI; Go components as separate processes behind versioned contracts.
-
-## Anti-Patterns
-
-### Hand-formatted bus subjects
-
-**What happens:** building `format!("minga.{}...")` outside the helper module.
-**Why it's wrong:** risks missing the tenant segment, breaking isolation and NATS permission scoping.
-**Do this instead:** use helpers in `crates/minga-bus/src/subjects.rs`.
-
-### Putting high-churn data in Raft
-
-**What happens:** writing heartbeats/status through `StateCommand`.
-**Why it's wrong:** overloads consensus; ADR 0006 moved workers off Raft.
-**Do this instead:** publish to JetStream KV (`MINGA_STATUS`, `MINGA_LEASES`) via `EventBus`.
-
-### Changing persisted shape without a version bump
-
-**What happens:** renaming/removing a field in `crates/minga-state/src/types.rs`.
-**Why it's wrong:** nodes refuse or misread data; fixtures fail.
-**Do this instead:** for a rename, keep the old key readable with `#[serde(alias = "old_name")]`, or bump `format_version` and add a migration in `crates/minga-state/src/codec.rs`. Use `#[serde(default)]` only for added fields: it does not read the old key, so a renamed field's stored value would be dropped.
-
-### 403 on cross-tenant lookup
-
-**What happens:** returning forbidden for another tenant's object.
-**Why it's wrong:** leaks existence.
-**Do this instead:** return 404 (`crates/minga-api/src/error.rs`).
+- `crates/minga-cli/src/main.rs` (~3,970 lines) — `minga` binary. Clap
+  `Command` enum: `Manager`, `Worker`, `Validate`, `Deploy`, `State`, `Net`,
+  `Wg`, `Tls`, `Secret`, `Api` (retired), `MigrateV1`, `Sandbox`, `Egress`,
+  `Agent`, `Mcp`, `Logs`, `Image`. `Manager` starts `ApiServer`
+  (`minga-api/src/server.rs`), `Scheduler` (`minga-scheduler`), and
+  `Supervisor` (`minga-node`); `Worker` starts only the supervisor.
+- `crates/minga-ctl/src/main.rs` + `src/cmd/` — `minga-ctl` binary. Global flags
+  `--context`, `-o/--output`, `--json`, `--quiet`, `--debug`; subcommands:
+  `context`, `stack`, `service`, `secret`, `image`, `info`, `change`, `doctor`,
+  `upgrade`, `health`, `metrics`, `registry`, `manager`, `node`, `network`,
+  `config`, … Transport (`transport.rs`) is direct HTTP or an SSH tunnel to
+  Unix sockets in a 0700 dir (no local TCP port).
+- Library crates expose `lib.rs` APIs used by both binaries and by integration
+  tests (`crates/*/tests/`).
 
 ## Error Handling
 
-**Strategy:** Typed errors per crate (`thiserror`-style enums), `anyhow` at the binary edge.
-
-**Patterns:**
-- Crate error types: `crates/minga-api/src/error.rs`, `crates/minga-state/src/error.rs`, `crates/minga-compose/src/error.rs`, `crates/minga-ctl/src/error.rs`, `BusError`, `RuntimeError`, `SandboxError`.
-- Fail loudly on unknown config/compose keys and unreadable persisted data.
+- `thiserror` everywhere; per-crate error types (`minga-state::error`,
+  `minga-compose::ComposeError`/`Errors` which reports *all* problems at once,
+  `minga-ctl::error::CtlError`).
+- `minga-api/src/error.rs` maps internal errors to Docker-style HTTP responses so
+  `docker` CLI surfaces meaningful messages; `minga-api/src/handlers.rs` is the
+  boundary where state errors become API errors.
+- `minga-node/src/failure.rs` classifies task failures for the supervisor loop.
+- Process-level: CLI commands return `ExitCode::FAILURE` with `eprintln!` on
+  startup failures (bus connect, state open, API bind).
+- Validation is fail-closed by design in several places (e.g. manager refuses
+  tokenless API beyond loopback — see tests in `main.rs`).
 
 ## Cross-Cutting Concerns
 
-**Logging:** `crates/minga-telemetry/src/logging.rs` (tracing); metrics in `metrics.rs`; `/readyz` requires Raft leader + responding bus (`health.rs`, `serve.rs`).
-**Validation:** strict Compose parsing (`crates/minga-compose`); API translation validation (`crates/minga-api/src/translate.rs`).
-**Authentication:** mTLS client certs or API token (`crates/minga-api/src/auth.rs`); NATS JWT/nkeys credentials per tenant/node (`nats_credentials.rs`); workload identity tokens per tenant key (`crates/minga-egress/src/identity.rs`).
-
----
-
-*Architecture analysis: 2026-11-29*
+- **Multi-tenancy** — every bus subject and state record is tenant-scoped
+  (`minga.<tenant>.…`); API identities, NATS permissions/quotas, and worker
+  enrollment are tenant-bound (ADR-0008). `bus::configure_tenants` on the manager.
+- **Security / PKI** — cluster CA and node certs for Raft mTLS (`minga tls`),
+  WireGuard X25519 keys (`minga wg`, `minga-net::wireguard`), NATS JWT
+  credentials issued by the API server (`nats_credentials.rs`, nkeys/nats-jwt-rs),
+  join tokens (`minga-state::join_token`), node-local secret store (`minga secret`,
+  `minga-node::secrets`), egress secret redaction (`minga-egress::redact`).
+- **Observability** — `minga-telemetry`: global `METRICS` (prometheus),
+  `/metrics`, `/healthz`, `/readyz` (Raft leader + bus connectivity), structured
+  tracing with correlation IDs (`logging.rs`). `minga-ctl doctor/health/metrics`
+  consume these.
+- **Networking** — WireGuard overlay mesh (10.200.0.0/16), per-network /24
+  subnets from 10.100.0.0/16, deterministic task IPs, DNS under `minga.local`,
+  Linux netns rules in `minga-node/src/netns*.rs`.
+- **Agent workloads** — Compose `x-agent`/`x-egress` extensions
+  (`minga-compose::agent`), sandboxes (`minga-sandbox`), LLM egress proxy
+  (`minga-egress`), MCP server over stdio (`minga-cli/src/mcp.rs`), change
+  requests inspected via `minga-ctl change`.
+- **Offline / air-gapped** — containerd pull with offline operation, local
+  state backup/restore (`minga state export/import`), sidecar NATS
+  (`minga-cli/src/sidecar.rs`).
+- **Testing** — per-crate `tests/` dirs (integration, some with testcontainers
+  for NATS); `MemoryBus`/`MockRuntime`/`MockSandboxRuntime` for unit tests;
+  `crates/minga-cli/tests/deploy_e2e.rs` covers the deploy path end to end.
