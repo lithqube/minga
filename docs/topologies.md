@@ -97,7 +97,7 @@ names.
 
 ## Talos Linux
 
-A single node on Talos v1.14: Minga runs as two `ContainerConfig` containers
+A single node on Talos v1.14: Minga runs as one `ContainerConfig` container
 pulled from GHCR (no system extension and no custom boot asset), and a
 Kubernetes Job preloads workload images with the bundled `ctr`. Follow
 [talos-deployment.md](talos-deployment.md) and `scripts/setup-talos-minga.sh`.
