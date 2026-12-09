@@ -160,21 +160,30 @@ impl Project {
                     }
                 }
             }
-            for (kind, refs, declared) in [
-                ("secret", &svc.secrets, &self.secrets),
-                ("config", &svc.configs, &self.configs),
-            ] {
-                for r in refs {
-                    if !declared.contains_key(&r.source) {
-                        errors.push(ComposeError::invalid(
-                            format!("{at}.{kind}s"),
-                            format!(
-                                "{kind} `{}` is not declared under top-level `{kind}s`",
-                                r.source
-                            ),
-                        ));
-                    }
+            for r in &svc.secrets {
+                if !self.secrets.contains_key(&r.source) {
+                    errors.push(ComposeError::invalid(
+                        format!("{at}.secrets"),
+                        format!(
+                            "secret `{}` is not declared under top-level `secrets`",
+                            r.source
+                        ),
+                    ));
                 }
+            }
+            // Service configs are parsed but never mounted into the task, so
+            // accepting them would silently drop the file. Refuse loudly
+            // until mounting exists (see issue #295).
+            if !svc.configs.is_empty() {
+                errors.push(ComposeError::Unsupported {
+                    path: format!("{at}.configs"),
+                    key: "configs".to_string(),
+                    note: Some(
+                        "Minga does not mount service configs into tasks yet; \
+                         use `secrets` or a bind `volume` instead"
+                            .to_string(),
+                    ),
+                });
             }
         }
     }
