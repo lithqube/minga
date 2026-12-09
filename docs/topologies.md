@@ -138,6 +138,26 @@ flowchart TB
 | **T3 HA site** | 3 or 5 | Any number | Manager sidecars clustered with route TLS; set `--nats-replicas 3` on a three-server cluster. External NATS remains supported. | One manager and its sidecar can be stopped while the other two retain Raft and bus quorum. Managers can be added and removed while services run. |
 | **T4 Large on-prem** | 3 or 5 | Up to about 5,000 (ADR 0001 target) | As T3, or external NATS | Workers add no Raft replication or heartbeat writes. The Phase 12 proof is functional; no 5,000-worker load test has been run. |
 
+**T3 5-manager loss-of-2 run (#287, 2026-12-09).** `scripts/five-manager-loss-proof.sh`
+runs the real topology on 127.0.0.1 with the mock runtime: a 5-server NATS
+cluster (nats-server v2.15.3, JetStream on each), five managers
+(`minga 1.3.0-rc.2` at commit `c84823c`, `--runtime mock --nats-replicas 3`,
+managers 2–5 added over `POST /minga/managers`), voters `[1,2,3,4,5]`. The
+script deploys stack `web`, then `kill -9`s manager 1 (the Raft leader, seen
+via the `minga_raft_leader` metric) and manager 2. Result: the three surviving
+managers elected manager 4 and all reported `/readyz`; task `web.web.1` kept
+`running`; a deploy of stack `api` and `minga-ctl service scale --replicas 3
+web.web` both committed through the new leader; and every JetStream stream
+(`MINGA_EVENTS`, `MINGA_AUDIT_default`, `MINGA_USAGE_default`,
+`MINGA_LOGS`, `MINGA_LOGS_default`, plus the R3 KV buckets) had a leader —
+`MINGA_EVENTS` and `KV_MINGA_STATUS` sat on 3 of the 5 server stores, and the
+R1 tenant log stream on 1, as documented. R3 stays the right choice on 5
+managers with `--nats-replicas 3`: losing 2 managers loses no stream leader.
+The in-process twin of this run is
+`five_managers_survive_losing_two_and_commit_nothing_without_three` in
+`crates/minga-state/tests/multi_node.rs`, which also proves a third loss
+leaves 2 of 5 voters unable to commit.
+
 The T2 partition behavior is **at-least-once**: a disconnected worker may keep
 running a task while its replacement starts elsewhere. Both copies can run
 until the old worker reconnects and observes the smaller assignment set. This
