@@ -814,12 +814,23 @@ pub struct ServiceNetwork {
     pub IPv6Address: Option<String>,
 }
 
+fn default_replicas() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServiceMode {
-    Replicated { Replicas: u64 },
+    Replicated {
+        #[serde(default = "default_replicas")]
+        Replicas: u64,
+    },
     Global {},
-    ReplicatedJob { Replicas: u64 },
-    GlobalJob { Replicas: u64 },
+    ReplicatedJob {
+        Replicas: u64,
+    },
+    GlobalJob {
+        Replicas: u64,
+    },
 }
 
 impl Default for ServiceMode {
@@ -1485,6 +1496,26 @@ mod tests {
         let json = r#"{"Global": {}}"#;
         let mode: ServiceMode = serde_json::from_str(json).unwrap();
         assert!(matches!(mode, ServiceMode::Global {}));
+    }
+
+    #[test]
+    fn service_mode_replicated_missing_replicas_defaults_to_one() {
+        let json = r#"{"Replicated": {}}"#;
+        let mode: ServiceMode = serde_json::from_str(json).unwrap();
+        match mode {
+            ServiceMode::Replicated { Replicas } => assert_eq!(Replicas, 1),
+            _ => panic!("expected Replicated mode"),
+        }
+    }
+
+    #[test]
+    fn service_mode_replicated_explicit_zero_stays_zero() {
+        let json = r#"{"Replicated": {"Replicas": 0}}"#;
+        let mode: ServiceMode = serde_json::from_str(json).unwrap();
+        match mode {
+            ServiceMode::Replicated { Replicas } => assert_eq!(Replicas, 0),
+            _ => panic!("expected Replicated mode"),
+        }
     }
 
     #[test]
