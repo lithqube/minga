@@ -99,7 +99,6 @@ fn edge_ai_stack_loads() {
         .reservations
         .as_ref()
         .unwrap();
-    assert_eq!(reservations.cpus, Some(4.0));
     let gpu = &reservations.devices[0];
     assert_eq!(gpu.count, Some(DeviceCount::Count(1)));
     assert_eq!(gpu.capabilities, ["gpu"]);
@@ -426,6 +425,73 @@ fn supported_compose_file_loads_without_hardening_errors() {
     )
     .expect("edge-ai.yaml should load without errors after removing hardening keys");
     assert_eq!(loaded.project.name.as_deref(), Some("plant-7"));
+}
+
+/// Every key from #273 that used to load and then be ignored must now fail
+/// validation naming the key.
+#[test]
+fn modelled_but_ignored_keys_are_refused_naming_the_key() {
+    let cases: &[(&str, &str)] = &[
+        ("    working_dir: /app\n", "working_dir"),
+        ("    hostname: web-1\n", "hostname"),
+        (
+            "    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n",
+            "logging",
+        ),
+        (
+            "    healthcheck:\n      test: [\"CMD\", \"true\"]\n      start_interval: 5s\n",
+            "start_interval",
+        ),
+        ("    deploy:\n      endpoint_mode: vip\n", "endpoint_mode"),
+        (
+            "    deploy:\n      placement:\n        preferences: [{spread: node.labels.zone}]\n",
+            "preferences",
+        ),
+        (
+            "    deploy:\n      placement:\n        max_replicas_per_node: 2\n",
+            "max_replicas_per_node",
+        ),
+        (
+            "    deploy:\n      resources:\n        reservations:\n          cpus: \"0.5\"\n",
+            "cpus",
+        ),
+        (
+            "    deploy:\n      resources:\n        reservations:\n          memory: 512M\n",
+            "memory",
+        ),
+    ];
+    for (body, key) in cases {
+        let yaml = format!("services:\n  s:\n    image: i\n{body}");
+        let err =
+            load(&yaml, &opts(&[], &[])).expect_err("a modelled but ignored key must be refused");
+        assert!(
+            matches!(&err.0[..], [ComposeError::Unsupported { key: k, .. }] if k == key),
+            "{key}: expected one Unsupported error naming `{key}`, got {err}"
+        );
+    }
+}
+
+/// `deploy.resources.reservations.devices` is not on the refused list: it
+/// still loads and still requests GPUs (#273 AC).
+#[test]
+fn reservations_devices_still_load() {
+    let loaded = load(
+        "services:\n  gpu:\n    image: i\n    deploy:\n      resources:\n        reservations:\n          devices:\n            - driver: nvidia\n              count: 1\n              capabilities: [gpu]\n",
+        &opts(&[], &[]),
+    )
+    .expect("reservations.devices must stay supported");
+    let res = &loaded.project.services["gpu"]
+        .deploy
+        .as_ref()
+        .unwrap()
+        .resources
+        .as_ref()
+        .unwrap()
+        .reservations
+        .as_ref()
+        .unwrap();
+    assert_eq!(res.devices[0].capabilities, ["gpu"]);
+    assert_eq!(res.devices[0].count, Some(DeviceCount::Count(1)));
 }
 
 #[test]
