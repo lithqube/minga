@@ -1,0 +1,79 @@
+# Minga alert rules.
+#
+# Load from prometheus.yml:
+#
+#   rule_files:
+#     - ops/prometheus/minga-alert-rules.yml
+#
+# Scrape each manager's metrics endpoint (--metrics-bind / MINGA_METRICS_BIND,
+# e.g. 0.0.0.0:9100, serving /metrics, /healthz, /readyz) as job "minga", and
+# the NATS monitor port (:8222) as job "nats". Every alert's runbook_url points
+# at its section in docs/runbook.md.
+
+groups:
+  - name: minga
+    rules:
+      - alert: MingaNoLeader
+        expr: max(minga_raft_leader) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No Raft leader in the Minga cluster for 5 minutes"
+          description: >-
+            Every manager reports minga_raft_leader == 0. API writes answer 503
+            and /readyz fails, but running tasks keep running. Check which voters
+            are down or partitioned.
+          runbook_url: https://github.com/lithqube/minga/blob/main/docs/runbook.md#quorum-loss-no-raft-leader
+
+      - alert: MingaServiceCrashLooping
+        expr: sum(increase(minga_task_restarts_total[10m])) >= 5
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Minga tasks restarted {{ $value }} times in 10 minutes"
+          description: >-
+            At least one service is crash-looping. Find it with
+            `minga-ctl service ps` and read its exit reason; if a deploy started
+            the loop, roll the service back.
+          runbook_url: https://github.com/lithqube/minga/blob/main/docs/runbook.md#service-crash-looping
+
+      - alert: MingaNatsDown
+        expr: max(up{job="nats"}) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NATS is down: every nats scrape target has been unreachable for 2 minutes"
+          description: >-
+            The event bus is unreachable. minga-ctl commands time out and /readyz
+            fails with a bus reason; tasks keep running locally. Restart the NATS
+            server or sidecar.
+          runbook_url: https://github.com/lithqube/minga/blob/main/docs/runbook.md#nats-down
+
+      - alert: MingaBusPublishFailing
+        expr: increase(minga_log_chunks_dropped_total{reason=~"publish_failed|buffer_full"}[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Minga nodes dropped {{ $value }} log chunks because the bus is down or slow"
+          description: >-
+            minga_log_chunks_dropped_total{reason="publish_failed"} means the bus
+            rejected a publish and {reason="buffer_full"} means it is too slow; both
+            point at NATS being down or unreachable from the nodes.
+          runbook_url: https://github.com/lithqube/minga/blob/main/docs/runbook.md#nats-down
+
+      - alert: MingaManagerDown
+        expr: up{job="minga"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Minga node {{ $labels.instance }} has been unscrapable for 5 minutes"
+          description: >-
+            The manager or worker process is not answering on its metrics endpoint:
+            it is down or will not start. Read its logs (journalctl -u minga, or
+            talosctl logs minga-manager) for the boot-time cause.
+          runbook_url: https://github.com/lithqube/minga/blob/main/docs/runbook.md#manager-will-not-start

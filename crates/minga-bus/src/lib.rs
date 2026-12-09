@@ -48,6 +48,17 @@ use thiserror::Error;
 pub use memory::MemoryBus;
 pub use nats::{api_level_warning, NatsBus};
 
+/// Default JetStream file store cap, matching the sidecar's `max_file_store`
+/// (issue #261).
+pub(crate) const DEFAULT_MAX_FILE_STORE: i64 = 8 * 1024 * 1024 * 1024;
+/// What one tenant reserves of the file store: its logs (512 MiB), usage
+/// (512 MiB) and audit (64 MiB) streams. The per-tenant KV buckets have no
+/// `max_bytes` and stay small, so they are not part of the reservation.
+pub(crate) const TENANT_STREAM_RESERVATION: i64 = 2 * 512 * 1024 * 1024 + 64 * 1024 * 1024;
+/// What the shared streams reserve regardless of tenant count: the legacy
+/// `MINGA_LOGS` (512 MiB) and `MINGA_EVENTS` (512 MiB).
+pub(crate) const SHARED_STREAM_RESERVATION: i64 = 1024 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -83,6 +94,12 @@ pub enum BusError {
     /// acts for a tenant that was deleted or replaced.
     #[error("tenant lifecycle fenced: {0}")]
     Fenced(String),
+
+    /// A new tenant's stream reservations would exceed the JetStream file
+    /// store cap, so creation is refused before any stream is made (issue
+    /// #261). The message names the store size and the total reserved.
+    #[error("jetstream file store capacity: {0}")]
+    Capacity(String),
 
     #[error("bus error: {0}")]
     Other(String),
@@ -507,6 +524,19 @@ pub trait EventBus: Send + Sync {
     async fn claim_tenant(&self, _tenant_id: &str, _generation: u64) -> Result<()> {
         Ok(())
     }
+    /// Refuses a new tenant whose stream reservations would exceed the
+    /// JetStream file store cap, with [`BusError::Capacity`] naming the store
+    /// size and the total reserved (issue #261). Called on the create path
+    /// only, never when an existing tenant is re-provisioned at startup. A
+    /// bus with no file store has no cap.
+    async fn check_tenant_capacity(&self, _tenant_id: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Sets the file store cap the capacity check compares against. Only a
+    /// manager has one; the default is a no-op. Does not change the server's
+    /// own `max_file_store`, which the operator sets on the NATS server (or
+    /// raises through the sidecar's `--nats-max-file-store`).
+    fn set_max_file_store(&self, _bytes: i64) {}
     /// Takes the delete of a tenant. `generation` is the one in the tenant
     /// record, or `None` when the record is gone and this is a retry. Returns
     /// `None` when there is nothing this caller may delete. A repeat takes the

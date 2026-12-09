@@ -28,7 +28,7 @@ ExecStart=/usr/local/bin/minga ${MINGA_ROLE} \
   --runtime containerd \
   --containerd-socket /run/containerd/containerd.sock \
   $MINGA_EXTRA_ARGS
-# minga shuts down gracefully (marks the node Left) on SIGINT only.
+# minga shuts down gracefully (marks the node Left) on SIGINT and SIGTERM.
 KillSignal=SIGINT
 TimeoutStopSec=30
 Restart=on-failure

@@ -2,6 +2,10 @@
 
 Diagnostic steps for common problems. Commands assume you have `minga-ctl` configured with a context pointing at your manager.
 
+## Cluster-level failures
+
+Quorum loss (no Raft leader), NATS being down, a manager that will not start, and rollback are covered by the [operations runbook](runbook.md), with Prometheus alert rules that link back to it in [ops/prometheus/minga-alert-rules.yml](../ops/prometheus/minga-alert-rules.yml).
+
 ## Task will not start
 
 A failed task records its last error and exit code in state. Retrieve them before reading logs.

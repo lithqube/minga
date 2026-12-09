@@ -275,19 +275,21 @@ fn header_str<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
 }
 
 /// Whether a tenant route may connect to `ip`. Loopback, link-local,
-/// unspecified, multicast, broadcast and private or unique-local addresses
-/// are refused unless an operator CIDR allows them.
+/// unspecified, multicast, broadcast, private, unique-local and the other
+/// reserved ranges (0.0.0.0/8, 100.64.0.0/10, 192.0.0.0/24, 198.18.0.0/15,
+/// 240.0.0.0/4, fec0::/10) are refused unless an operator CIDR allows them.
 fn destination_allowed(ip: std::net::IpAddr, allowed: &[ipnet::IpNet]) -> bool {
     use std::net::IpAddr;
     if allowed.iter().any(|net| net.contains(&ip)) {
         return true;
     }
-    // IPv4-mapped and NAT64 (64:ff9b::/96) addresses reach the embedded IPv4.
+    // IPv4-mapped, NAT64 (64:ff9b::/96) and 6to4 (2002::/16) addresses reach
+    // the embedded IPv4, so the IPv4 denylist applies to them.
     let ip = match ip {
         IpAddr::V6(v6) => match v6.segments() {
-            [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => IpAddr::V4(std::net::Ipv4Addr::from(
-                (u32::from(hi) << 16) | u32::from(lo),
-            )),
+            [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] | [0x2002, hi, lo, ..] => IpAddr::V4(
+                std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
+            ),
             _ => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         },
         v4 => v4,
@@ -297,11 +299,16 @@ fn destination_allowed(ip: std::net::IpAddr, allowed: &[ipnet::IpNet]) -> bool {
     }
     match ip {
         IpAddr::V4(v4) => {
-            let [first, second, ..] = v4.octets();
+            let [first, second, third, ..] = v4.octets();
             // 0.0.0.0/8 reaches local addresses on Linux; 100.64.0.0/10 is
-            // shared (CGNAT, overlay) address space.
+            // shared (CGNAT, overlay) address space; 192.0.0.0/24 is IETF
+            // protocol assignments; 198.18.0.0/15 is benchmarking;
+            // 240.0.0.0/4 is reserved (and includes the broadcast address).
             !(first == 0
                 || (first == 100 && (64..128).contains(&second))
+                || (first == 192 && second == 0 && third == 0)
+                || (first == 198 && (second == 18 || second == 19))
+                || first >= 240
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -310,11 +317,14 @@ fn destination_allowed(ip: std::net::IpAddr, allowed: &[ipnet::IpNet]) -> bool {
                 || v4.is_private())
         }
         IpAddr::V6(v6) => {
+            // fec0::/10 is the deprecated site-local range.
+            let site_local = (v6.segments()[0] & 0xffc0) == 0xfec0;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
-                || v6.is_unique_local())
+                || v6.is_unique_local()
+                || site_local)
         }
     }
 }
@@ -2769,22 +2779,52 @@ mod tests {
             "0.1.2.3",
             "100.64.0.1",
             "100.127.255.254",
+            "192.0.0.1",
+            "192.0.0.254",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.254",
             "224.0.0.1",
         ] {
             assert!(!destination_allowed(ip.parse().unwrap(), &[]), "{ip}");
         }
         assert!(destination_allowed("100.128.0.1".parse().unwrap(), &[]));
+        assert!(destination_allowed("192.0.1.1".parse().unwrap(), &[]));
+        assert!(destination_allowed("198.20.0.1".parse().unwrap(), &[]));
         for ip in [
             "::1",
             "fe80::1",
             "fd00::1",
+            "fec0::1",
+            "feff::1",
             "::ffff:127.0.0.1",
             "64:ff9b::7f00:1",
             "64:ff9b::a9fe:a9fe",
+            // 6to4 (2002::/16) embeds an IPv4 address; 10.0.0.1 is private.
+            "2002:a00:1::",
+            "2002:c000:1::",
         ] {
             assert!(!destination_allowed(ip.parse().unwrap(), &[]), "{ip}");
         }
+        // 6to4 embedding a public IPv4 is treated like that IPv4.
+        assert!(destination_allowed("2002:808:808::".parse().unwrap(), &[]));
         assert!(destination_allowed("8.8.8.8".parse().unwrap(), &[]));
+
+        // An operator `--egress-allow-cidr` still opens a listed range.
+        for (cidr, ip) in [
+            ("192.0.0.0/24", "192.0.0.8"),
+            ("198.18.0.0/15", "198.18.0.1"),
+            ("240.0.0.0/4", "250.1.2.3"),
+            ("2002::/16", "2002:a00:1::"),
+            ("fec0::/10", "fec0::1"),
+        ] {
+            let allowed: Vec<ipnet::IpNet> = vec![cidr.parse().unwrap()];
+            assert!(
+                destination_allowed(ip.parse().unwrap(), &allowed),
+                "{cidr} should allow {ip}"
+            );
+        }
 
         // An allowlisted CIDR works, and a redirect is returned, not followed.
         let allowed = test_state();

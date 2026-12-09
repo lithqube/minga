@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -120,6 +120,10 @@ pub struct MemoryBus {
     /// Test hook: when set, log publishes fail immediately (simulates a down
     /// bus). Set by [`MemoryBus::set_fail_logs`].
     fail_logs: AtomicBool,
+    /// File store cap for [`EventBus::check_tenant_capacity`], as
+    /// [`EventBus::set_max_file_store`] sets it. The in-memory bus has no
+    /// file store, so the default is no cap (issue #261).
+    max_file_store: AtomicI64,
 }
 struct Lease {
     refreshed_at: Instant,
@@ -174,6 +178,7 @@ impl MemoryBus {
             failing_assignments: Mutex::new(HashSet::new()),
             hang_logs: AtomicBool::new(false),
             fail_logs: AtomicBool::new(false),
+            max_file_store: AtomicI64::new(i64::MAX),
         })
     }
 
@@ -445,6 +450,28 @@ impl EventBus for MemoryBus {
                 .keys()
                 .any(|key| key.starts_with(&format!("{tenant_id}."))))
     }
+    async fn check_tenant_capacity(&self, tenant_id: &str) -> Result<()> {
+        validate_tenant_id(tenant_id)?;
+        let store = self.max_file_store.load(Ordering::Relaxed);
+        if store == i64::MAX {
+            return Ok(());
+        }
+        let tenants = self.tenant_resources.lock().unwrap().len() as i64;
+        let with_tenant =
+            crate::SHARED_STREAM_RESERVATION + (tenants + 1) * crate::TENANT_STREAM_RESERVATION;
+        if with_tenant > store {
+            return Err(BusError::Capacity(format!(
+                "tenant {tenant_id} would raise reserved JetStream storage to {with_tenant} \
+                 bytes against the {store} byte file store cap; raise --nats-max-file-store"
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_max_file_store(&self, bytes: i64) {
+        self.max_file_store.store(bytes, Ordering::Relaxed);
+    }
+
     async fn claim_tenant(&self, tenant_id: &str, generation: u64) -> Result<()> {
         validate_tenant_id(tenant_id)?;
         let mut markers = self.tenant_markers.lock().unwrap();
@@ -1263,6 +1290,34 @@ mod tests {
     use super::*;
     use crate::subjects;
     use futures::StreamExt;
+
+    #[tokio::test]
+    async fn tenant_capacity_is_uncapped_by_default_and_tracks_the_store_cap() {
+        let bus = MemoryBus::new();
+        bus.check_tenant_capacity("t1").await.unwrap();
+
+        let store = 2 * 1024 * 1024 * 1024i64;
+        bus.set_max_file_store(store);
+        let error = bus.check_tenant_capacity("t1").await.unwrap_err();
+        let BusError::Capacity(message) = &error else {
+            panic!("expected Capacity, got {error:?}");
+        };
+        let reserved = crate::SHARED_STREAM_RESERVATION + crate::TENANT_STREAM_RESERVATION;
+        assert!(message.contains(&store.to_string()), "{message}");
+        assert!(message.contains(&reserved.to_string()), "{message}");
+
+        // A provisioned tenant counts; raising the cap admits the next one.
+        bus.configure_tenant_quota("t1", &Default::default())
+            .await
+            .unwrap();
+        bus.set_max_file_store(4 * 1024 * 1024 * 1024);
+        bus.check_tenant_capacity("t2").await.unwrap();
+        bus.set_max_file_store(3 * 1024 * 1024 * 1024);
+        assert!(matches!(
+            bus.check_tenant_capacity("t2").await.unwrap_err(),
+            BusError::Capacity(_)
+        ));
+    }
 
     #[tokio::test]
     async fn a_paused_delete_of_a_generation_zero_tenant_is_refused_after_a_recreate() {

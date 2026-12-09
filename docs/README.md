@@ -47,6 +47,7 @@ Implementation-status notes distinguish what is merged from what remains propose
 - [Hetzner ARM staging stack](hetzner-arm-staging.md): example deployment; verify host-specific claims against current status
 - [Networking](networking.md): service names, DNS, subnets, published ports and cross-node traffic
 - [Troubleshooting](troubleshooting.md): task will not start, name resolution, iptables/kernel errors, node logs
+- [Operations runbook](runbook.md): quorum loss, NATS down, a manager that will not start, rollback — with the Prometheus alert rules in [ops/prometheus](../ops/prometheus)
 
 ## History and research
 

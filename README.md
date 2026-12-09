@@ -27,7 +27,7 @@ Named after the [minga](https://en.wikipedia.org/wiki/Minga) of Chiloé, where a
 >
 > These are in `v1.3.0-rc.2` and on `main`, not in the v1.2.0 release.
 >
-> Other current limits: no seccomp profile; Raft TLS without mTLS still warns rather than refusing off-loopback; `minga-ctl` client-certificate contexts currently support tenant-scoped change-request workflows over direct HTTPS.
+> Other current limits: Raft TLS without mTLS still warns rather than refusing off-loopback; `minga-ctl` client-certificate contexts currently support tenant-scoped change-request workflows over direct HTTPS. (Container tasks do run under Moby's default seccomp profile, with no tenant opt-out.)
 >
 > Details: [changelog](CHANGELOG.md), [release notes](docs/release-1.2.0.md), [architecture](docs/architecture.md), [supported topologies](docs/topologies.md), [CLI reference](docs/cli.md), [planning state](.planning/STATE.md).
 >
@@ -340,7 +340,7 @@ Next, in order (rationale in [docs/architecture.md](docs/architecture.md)):
 - [CLI reference](docs/cli.md): every `minga` and `minga-ctl` command, its flags and environment variables, and which deploy command to use
 - [Supported topologies](docs/topologies.md): single host, from a workstation, air-gapped, Talos, container image and multi-node, with what each needs and how far it is verified
 - [Resource benchmark](docs/benchmark.md): idle memory, CPU and process counts against Docker Compose and Swarm
-- [Release notes: v1.3.0 (candidate rc.1)](docs/release-1.3.0.md)
+- [Release notes: v1.3.0 (candidate rc.2)](docs/release-1.3.0.md)
 - [Release notes: v1.2.0](docs/release-1.2.0.md)
 - [Release notes: v1.1.0](docs/release-1.1.0.md)
 - [Release notes: v1.0.2](docs/release-1.0.2.md)
