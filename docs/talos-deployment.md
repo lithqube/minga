@@ -12,6 +12,31 @@
 
 ---
 
+## Verifying the release (signatures, digest, SBOM)
+
+Every release asset is signed keylessly with [cosign](https://docs.sigstore.dev/cosign/) and ships a published `.bundle`, so verification works offline with cosign alone — no Rekor or Fulcio network access needed. The GitHub release body publishes the image digest (pin by that) and the exact commands.
+
+```bash
+# Archives + SHA256SUMS (offline, bundle only):
+cosign verify-blob --bundle SHA256SUMS.bundle \
+  --certificate-identity-regexp '^https://github.com/lithqube/minga/.github/workflows/release.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+
+# Image — pin by digest from the release body, then:
+cosign verify \
+  --certificate-identity-regexp '^https://github.com/lithqube/minga/.github/workflows/release.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/lithqube/minga@sha256:<digest-from-release-body>
+
+# Build provenance attestation:
+gh attestation verify minga-x86_64-unknown-linux-gnu.tar.gz --repo lithqube/minga
+```
+
+Each release also attaches `minga-sbom.spdx.json` (SPDX SBOM of the image, from syft). `install.sh` verifies the `SHA256SUMS` signature automatically when cosign is installed and says so when it is not.
+
+---
+
 ## Why Talos for Minga?
 
 | Property | Benefit for Minga |
@@ -156,7 +181,7 @@ volumeType: directory
 apiVersion: v1alpha1
 kind: ContainerConfig
 name: minga-manager   # or minga-worker with the worker role in args
-image: ghcr.io/lithqube/minga:vX.Y.Z   # pin by digest
+image: ghcr.io/lithqube/minga@sha256:<digest>   # pin by digest — the exact digest is published in the release body (see "Verifying the release")
 args:
   - manager
   - --node-id=<n>
@@ -344,7 +369,8 @@ Notes:
   lease expires (~30s) — drain first if you need a clean handoff.
 - Talos upgrades (`talosctl upgrade`) keep the machine config: the Minga
   containers come back with the same image reference. This is why digest
-  pinning is recommended for production.
+  pinning is recommended for production — take the digest from the release
+  body, not the tag.
 
 ## Known limits (unchanged by this guide)
 

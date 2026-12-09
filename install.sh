@@ -17,7 +17,8 @@
 #
 #   MINGA_BASE_URL    mirror root for air-gapped installs; must mirror the
 #                     GitHub releases layout (<base>/latest/download/... and
-#                     <base>/download/<tag>/...), including SHA256SUMS.
+#                     <base>/download/<tag>/...), including SHA256SUMS and
+#                     its cosign bundle SHA256SUMS.bundle.
 set -eu
 
 REPO="lithqube/minga"
@@ -45,7 +46,8 @@ Options (environment equivalents work too):
 
   MINGA_BASE_URL    mirror root for air-gapped installs; must mirror the
                     GitHub releases layout (<base>/latest/download/... and
-                    <base>/download/<tag>/...), including SHA256SUMS.
+                    <base>/download/<tag>/...), including SHA256SUMS and
+                    its cosign bundle SHA256SUMS.bundle.
 EOF
 }
 
@@ -147,6 +149,23 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -o "$tmp/$archive" "$base/$archive"
 curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
 (cd "$tmp" && grep " $archive\$" SHA256SUMS | sha256sum -c -)
+
+# Verify the release signature when the verifier is installed, and say so
+# when it is not (#248). The published SHA256SUMS.bundle makes the check work
+# offline; the sha256 check above always runs.
+if command -v cosign >/dev/null 2>&1; then
+    curl -fsSL -o "$tmp/SHA256SUMS.bundle" "$base/SHA256SUMS.bundle"
+    (cd "$tmp" && cosign verify-blob --bundle SHA256SUMS.bundle \
+        --certificate-identity-regexp "^https://github\.com/$REPO/\.github/workflows/release\.yml@" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        SHA256SUMS)
+    echo "signature verified: SHA256SUMS was signed keylessly by $REPO's release workflow (cosign bundle: $base/SHA256SUMS.bundle)"
+else
+    echo "note: cosign is not installed, so the SHA256SUMS signature was not verified (the sha256 check above still passed)"
+    echo "      to verify offline, install cosign and run:"
+    echo "      cosign verify-blob --bundle SHA256SUMS.bundle --certificate-identity-regexp '^https://github.com/$REPO/.github/workflows/release.yml@' --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS"
+fi
+
 tar -xzf "$tmp/$archive" -C "$tmp"
 
 # nats-server goes next to minga: the manager's NATS sidecar looks there.
