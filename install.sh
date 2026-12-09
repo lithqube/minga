@@ -5,13 +5,21 @@
 #   curl -fsSL https://github.com/lithqube/minga/releases/latest/download/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --with-systemd
 #   ./install.sh --version v1.2.0 --prefix /opt/minga/bin
+#   ./install.sh --archive minga-x86_64-unknown-linux-gnu.tar.gz --with-systemd
 #   ./install.sh --uninstall
 #
 # Options (environment equivalents work too):
 #   --version TAG     release tag to install      [MINGA_VERSION, default: latest]
 #   --prefix DIR      install directory           [MINGA_PREFIX,  default: /usr/local/bin]
+#   --archive PATH    install from a local release archive instead of
+#                     downloading [MINGA_ARCHIVE]; the checksum is verified
+#                     against --checksum FILE, else PATH.sha256, else a
+#                     SHA256SUMS file next to the archive (one must exist)
+#   --checksum FILE   sha256sum-format checksum file for --archive
+#                     [MINGA_CHECKSUM]
 #   --with-systemd    also install the systemd unit and a /etc/minga/minga.env
-#                     template from the archive (does not enable or start)
+#                     template from the archive (does not enable or start);
+#                     the unit's ExecStart is rewritten to $PREFIX/minga
 #   --uninstall       remove binaries, licenses and the systemd unit
 #   -h, --help        show this help
 #
@@ -27,6 +35,8 @@ VERSION="${MINGA_VERSION:-latest}"
 BASE_URL="${MINGA_BASE_URL:-https://github.com/$REPO/releases}"
 WITH_SYSTEMD=0
 UNINSTALL=0
+ARCHIVE="${MINGA_ARCHIVE:-}"
+CHECKSUM="${MINGA_CHECKSUM:-}"
 
 usage() {
     cat <<'EOF'
@@ -34,13 +44,21 @@ Usage:
   curl -fsSL https://github.com/lithqube/minga/releases/latest/download/install.sh | sh
   curl -fsSL .../install.sh | sh -s -- --with-systemd
   ./install.sh --version v1.2.0 --prefix /opt/minga/bin
+  ./install.sh --archive minga-x86_64-unknown-linux-gnu.tar.gz --with-systemd
   ./install.sh --uninstall
 
 Options (environment equivalents work too):
   --version TAG     release tag to install      [MINGA_VERSION, default: latest]
   --prefix DIR      install directory           [MINGA_PREFIX,  default: /usr/local/bin]
+  --archive PATH    install from a local release archive instead of
+                    downloading [MINGA_ARCHIVE]; the checksum is verified
+                    against --checksum FILE, else PATH.sha256, else a
+                    SHA256SUMS file next to the archive (one must exist)
+  --checksum FILE   sha256sum-format checksum file for --archive
+                    [MINGA_CHECKSUM]
   --with-systemd    also install the systemd unit and a /etc/minga/minga.env
-                    template from the archive (does not enable or start)
+                    template from the archive (does not enable or start);
+                    the unit's ExecStart is rewritten to $PREFIX/minga
   --uninstall       remove binaries, licenses and the systemd unit
   -h, --help        show this help
 
@@ -66,6 +84,16 @@ while [ $# -gt 0 ]; do
         --prefix)
             [ $# -ge 2 ] || fail "--prefix needs a directory"
             PREFIX="$2"
+            shift 2
+            ;;
+        --archive)
+            [ $# -ge 2 ] || fail "--archive needs a path"
+            ARCHIVE="$2"
+            shift 2
+            ;;
+        --checksum)
+            [ $# -ge 2 ] || fail "--checksum needs a file"
+            CHECKSUM="$2"
             shift 2
             ;;
         --with-systemd | --systemd)
@@ -136,19 +164,45 @@ if [ "$VERSION" != "latest" ] && [ "${VERSION#v}" = "$VERSION" ]; then
     VERSION="v$VERSION"
 fi
 
-if [ "$VERSION" = "latest" ]; then
-    base="$BASE_URL/latest/download"
-else
-    base="$BASE_URL/download/$VERSION"
-fi
-archive="minga-$target.tar.gz"
-
-echo "downloading minga ($target) from $base/$archive"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/$archive" "$base/$archive"
-curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-(cd "$tmp" && grep " $archive\$" SHA256SUMS | sha256sum -c -)
+
+if [ -n "$ARCHIVE" ]; then
+    # Offline install from a local release archive; the checksum must be
+    # verifiable, so a bare archive without any checksum source is refused.
+    [ -f "$ARCHIVE" ] || fail "archive not found: $ARCHIVE"
+    archive=$(basename "$ARCHIVE")
+    archive_dir=$(CDPATH= cd -- "$(dirname -- "$ARCHIVE")" && pwd)
+    cp "$ARCHIVE" "$tmp/$archive"
+    verify_archive() {
+        # $1: checksum file in sha256sum format; the line naming $archive is
+        # rewritten to the extracted copy and verified. An archive missing
+        # from the checksum file is an error, not a silent pass.
+        line=$(grep " $archive\$" "$1") || fail "no checksum line for $archive in $1"
+        printf '%s\n' "$line" | sed "s| $archive\$| $tmp/$archive|" | sha256sum -c -
+    }
+    if [ -n "$CHECKSUM" ]; then
+        [ -f "$CHECKSUM" ] || fail "checksum file not found: $CHECKSUM"
+        verify_archive "$(CDPATH= cd -- "$(dirname -- "$CHECKSUM")" && pwd)/$(basename -- "$CHECKSUM")"
+    elif [ -f "$ARCHIVE.sha256" ]; then
+        verify_archive "$archive_dir/$archive.sha256"
+    elif [ -f "$archive_dir/SHA256SUMS" ]; then
+        verify_archive "$archive_dir/SHA256SUMS"
+    else
+        fail "no checksum for $ARCHIVE: pass --checksum FILE, or provide $ARCHIVE.sha256 or a SHA256SUMS next to it"
+    fi
+    echo "verified and using local archive $ARCHIVE"
+else
+    if [ "$VERSION" = "latest" ]; then
+        base="$BASE_URL/latest/download"
+    else
+        base="$BASE_URL/download/$VERSION"
+    fi
+    archive="minga-$target.tar.gz"
+    echo "downloading minga ($target) from $base/$archive"
+    curl -fsSL -o "$tmp/$archive" "$base/$archive"
+    curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+    (cd "$tmp" && grep " $archive\$" SHA256SUMS | sha256sum -c -)
 
 # Verify the release signature when the verifier is installed, and say so
 # when it is not (#248). The published SHA256SUMS.bundle makes the check work
@@ -165,7 +219,7 @@ else
     echo "      to verify offline, install cosign and run:"
     echo "      cosign verify-blob --bundle SHA256SUMS.bundle --certificate-identity-regexp '^https://github.com/$REPO/.github/workflows/release.yml@' --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS"
 fi
-
+fi
 tar -xzf "$tmp/$archive" -C "$tmp"
 
 # nats-server goes next to minga: the manager's NATS sidecar looks there.
@@ -207,7 +261,16 @@ if [ "$WITH_SYSTEMD" = "1" ]; then
     [ -d /run/systemd/system ] || fail "--with-systemd needs a systemd host; install binaries only and write your own supervisor unit"
     [ -f "$tmp/minga.service" ] || fail "this archive predates the systemd files; use a newer release"
     [ "$(id -u)" = "0" ] || [ -n "$sudo_sys" ] || fail "--with-systemd needs root or sudo"
-    $sudo_sys install -m 0644 "$tmp/minga.service" /etc/systemd/system/minga.service
+    # The shipped unit hardcodes /usr/local/bin/minga; point it at the
+    # binary this install actually wrote, wherever --prefix put it.
+    unit_existed=0
+    [ -f /etc/systemd/system/minga.service ] && unit_existed=1
+    sed "s|^ExecStart=[^ ]*/minga |ExecStart=$PREFIX/minga |" "$tmp/minga.service" > "$tmp/minga.service.installed"
+    grep -q "^ExecStart=$PREFIX/minga " "$tmp/minga.service.installed" || fail "could not rewrite ExecStart in minga.service"
+    $sudo_sys install -m 0644 "$tmp/minga.service.installed" /etc/systemd/system/minga.service
+    if [ "$unit_existed" = "1" ]; then
+        echo "updated existing unit; restart it with: $sudo_sys systemctl restart minga"
+    fi
     # minga.env holds tokens (MINGA_NATS_TOKEN, API tokens): root-only.
     $sudo_sys install -d -m 0700 /etc/minga
     # Checked as root: once /etc/minga is 0700, the calling user cannot see
