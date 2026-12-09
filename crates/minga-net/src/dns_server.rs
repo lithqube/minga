@@ -75,43 +75,119 @@ pub struct DnsServer {
     addrs: Vec<SocketAddr>,
 }
 
+/// Binds one UDP+TCP listener pair on `bind` and spawns both loops.
+///
+/// The loops are spawned only after both sockets are bound, so a failed
+/// bind never leaves a listener behind; if the TCP bind fails, the UDP
+/// socket is dropped along with it and its port is released.
+async fn bind_listener<R: Records>(
+    bind: SocketAddr,
+    store: &Arc<RwLock<R>>,
+    upstream: Option<SocketAddr>,
+    local_only: &LocalOnlySources,
+) -> io::Result<(SocketAddr, JoinHandle<()>, JoinHandle<()>)> {
+    let udp = UdpSocket::bind(bind).await?;
+    let tcp = TcpListener::bind(bind).await?;
+    let addr = udp.local_addr()?;
+
+    let store_udp = Arc::clone(store);
+    let local_only_udp = Arc::clone(local_only);
+    let udp_task = tokio::spawn(async move {
+        udp_loop(Arc::new(udp), store_udp, upstream, local_only_udp).await;
+    });
+
+    let store_tcp = Arc::clone(store);
+    let local_only_tcp = Arc::clone(local_only);
+    let tcp_task = tokio::spawn(async move {
+        tcp_loop(tcp, store_tcp, upstream, local_only_tcp).await;
+    });
+
+    Ok((addr, udp_task, tcp_task))
+}
+
 impl DnsServer {
     /// Binds UDP+TCP listeners on each `bind` address (one per bridge
     /// gateway IP). `store` is shared and read per-query; `upstream`
     /// (e.g. `127.0.0.53:53` from `/etc/resolv.conf`) receives
     /// non-`minga.local` queries via UDP proxying, except from sources in
     /// `local_only`, which get REFUSED for them.
+    ///
+    /// Each address is bound on its own: one that fails (e.g. its bridge
+    /// does not exist yet) is skipped with a warning and the rest keep
+    /// serving, so one bad network never takes DNS down for the others.
+    /// Only when *no* address can be bound does this return `Err` — after
+    /// aborting every spawned listener, so a later start does not fail
+    /// with EADDRINUSE on listeners left behind. Retry a skipped address
+    /// with [`DnsServer::listen_on`] once it can be bound.
     pub async fn start<R: Records>(
         binds: Vec<SocketAddr>,
         store: Arc<RwLock<R>>,
         upstream: Option<SocketAddr>,
         local_only: LocalOnlySources,
     ) -> io::Result<Self> {
-        let mut tasks = Vec::new();
-        let mut addrs = Vec::new();
-        for bind in binds {
-            let udp = UdpSocket::bind(bind).await?;
-            let tcp = TcpListener::bind(bind).await?;
-            addrs.push(udp.local_addr()?);
-
-            let store_udp = Arc::clone(&store);
-            let local_only_udp = Arc::clone(&local_only);
-            tasks.push(tokio::spawn(async move {
-                udp_loop(Arc::new(udp), store_udp, upstream, local_only_udp).await;
-            }));
-
-            let store_tcp = Arc::clone(&store);
-            let local_only_tcp = Arc::clone(&local_only);
-            tasks.push(tokio::spawn(async move {
-                tcp_loop(tcp, store_tcp, upstream, local_only_tcp).await;
-            }));
-        }
-        Ok(Self { tasks, addrs })
+        let mut server = Self {
+            tasks: Vec::new(),
+            addrs: Vec::new(),
+        };
+        server.listen_on(binds, store, upstream, local_only).await?;
+        Ok(server)
     }
 
-    /// The addresses the UDP listeners are bound to (one per bind given to
-    /// [`DnsServer::start`]). TCP listeners use the same address for
-    /// non-ephemeral ports.
+    /// Binds listeners on the addresses in `binds` that are not bound yet,
+    /// keeping the ones that work and skipping (with a warning) any that
+    /// fail. Already-bound addresses are left untouched. Returns `Err`
+    /// only when `binds` is non-empty and not a single one of them could
+    /// be bound *and* the server has no listeners at all.
+    pub async fn listen_on<R: Records>(
+        &mut self,
+        binds: Vec<SocketAddr>,
+        store: Arc<RwLock<R>>,
+        upstream: Option<SocketAddr>,
+        local_only: LocalOnlySources,
+    ) -> io::Result<()> {
+        let mut first_err = None;
+        let mut attempted = false;
+        for bind in binds {
+            if self.addrs.contains(&bind) {
+                continue;
+            }
+            attempted = true;
+            match bind_listener(bind, &store, upstream, &local_only).await {
+                Ok((addr, udp_task, tcp_task)) => {
+                    self.addrs.push(addr);
+                    self.tasks.push(udp_task);
+                    self.tasks.push(tcp_task);
+                }
+                Err(e) => {
+                    warn!(%bind, error = %e, "DNS: cannot bind listener on this address yet; will retry on a later pass");
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if attempted && self.addrs.is_empty() {
+            // Nothing is served at all: abort whatever was spawned
+            // (a failed bind spawns nothing, but stay safe) so a later
+            // start cannot fail with EADDRINUSE on listeners left behind.
+            for task in &self.tasks {
+                task.abort();
+            }
+            for task in std::mem::take(&mut self.tasks) {
+                let _ = task.await;
+            }
+            return Err(first_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no DNS bind address available",
+                )
+            }));
+        }
+        Ok(())
+    }
+
+    /// The addresses the UDP listeners are bound to — one per bind given to
+    /// [`DnsServer::start`]/[`DnsServer::listen_on`] that succeeded, so a
+    /// subset when some binds failed. TCP listeners use the same address
+    /// for non-ephemeral ports.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.addrs.clone()
     }
@@ -1156,5 +1232,154 @@ mod tests {
             "the query after the receive error was never read"
         );
         task.abort();
+    }
+
+    /// A free loopback address whose TCP and UDP ports are both free
+    /// (`DnsServer` binds both on the same port).
+    async fn free_addr() -> SocketAddr {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        addr
+    }
+
+    /// An address that cannot be bound on any host: TEST-NET-1 (RFC 5737)
+    /// is not assigned to a local interface, so binding it fails.
+    fn unbindable_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53)
+    }
+
+    fn sorted(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        addrs.sort();
+        addrs
+    }
+
+    /// Issue #244: a bind that fails for one network (its bridge gateway
+    /// does not exist yet) must leave DNS answering on every other
+    /// network, and the failed address must bind on a later retry.
+    #[tokio::test]
+    async fn a_failed_bind_leaves_other_networks_serving_and_is_retried_later() {
+        let mut store = DnsStore::new();
+        store.set(
+            "web.plant-7.minga.local",
+            vec![Ipv4Addr::new(10, 100, 1, 10)],
+        );
+        let store = Arc::new(RwLock::new(store));
+
+        let good = free_addr().await;
+        // Occupied by this test, standing in for a gateway whose bridge
+        // does not exist yet: the server cannot bind it.
+        let occupied = free_addr().await;
+        let held_udp = UdpSocket::bind(occupied).await.unwrap();
+        let held_tcp = TcpListener::bind(occupied).await.unwrap();
+
+        let mut server = DnsServer::start(
+            vec![good, occupied],
+            Arc::clone(&store),
+            None,
+            LocalOnlySources::default(),
+        )
+        .await
+        .expect("one bindable address is enough to start");
+        assert_eq!(server.local_addrs(), vec![good]);
+
+        // DNS still answers on the network that bound.
+        let resp = query_udp(good, &encode_query(1, "web.plant-7.minga.local", QTYPE_A)).await;
+        assert_eq!(
+            parse_response(&resp).ips,
+            vec![Ipv4Addr::new(10, 100, 1, 10)]
+        );
+
+        // The failed network's listener starts on a later pass, once its
+        // address can be bound, without disturbing the working listener.
+        drop(held_udp);
+        drop(held_tcp);
+        server
+            .listen_on(
+                vec![occupied],
+                Arc::clone(&store),
+                None,
+                LocalOnlySources::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sorted(server.local_addrs()), sorted(vec![good, occupied]));
+        let resp = query_udp(
+            occupied,
+            &encode_query(2, "web.plant-7.minga.local", QTYPE_A),
+        )
+        .await;
+        assert_eq!(
+            parse_response(&resp).ips,
+            vec![Ipv4Addr::new(10, 100, 1, 10)]
+        );
+
+        server.shutdown().await;
+    }
+
+    /// Issue #244: when no address can be bound at all, `start` fails — and
+    /// the failed start leaves no listener behind, so a later start on the
+    /// same address does not fail with EADDRINUSE.
+    #[tokio::test]
+    async fn a_start_where_every_bind_fails_errors_and_leaks_no_listener() {
+        let occupied = free_addr().await;
+        let held_udp = UdpSocket::bind(occupied).await.unwrap();
+        let held_tcp = TcpListener::bind(occupied).await.unwrap();
+
+        let store = Arc::new(RwLock::new(DnsStore::new()));
+        let err = DnsServer::start(
+            vec![occupied, unbindable_addr()],
+            Arc::clone(&store),
+            None,
+            LocalOnlySources::default(),
+        )
+        .await
+        .err()
+        .expect("no address can be bound");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+        // Once the address frees up, a later start binds it.
+        drop(held_udp);
+        drop(held_tcp);
+        let server = DnsServer::start(vec![occupied], store, None, LocalOnlySources::default())
+            .await
+            .expect("no EADDRINUSE after a failed start");
+        assert_eq!(server.local_addrs(), vec![occupied]);
+        server.shutdown().await;
+    }
+
+    /// Issue #244: when the UDP bind succeeds but the TCP bind fails, the
+    /// UDP port is released, so a later retry can bind both protocols.
+    #[tokio::test]
+    async fn a_tcp_bind_failure_releases_the_udp_port_for_a_later_retry() {
+        let store = Arc::new(RwLock::new(DnsStore::new()));
+        let good = free_addr().await;
+        let half = free_addr().await;
+        // Only TCP is taken on `half`; its UDP port stays free.
+        let held_tcp = TcpListener::bind(half).await.unwrap();
+
+        let mut server = DnsServer::start(
+            vec![good, half],
+            Arc::clone(&store),
+            None,
+            LocalOnlySources::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.local_addrs(), vec![good]);
+
+        drop(held_tcp);
+        server
+            .listen_on(
+                vec![half],
+                Arc::clone(&store),
+                None,
+                LocalOnlySources::default(),
+            )
+            .await
+            .expect("the retry binds once TCP is free");
+        assert_eq!(sorted(server.local_addrs()), sorted(vec![good, half]));
+
+        server.shutdown().await;
     }
 }

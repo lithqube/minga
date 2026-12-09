@@ -252,7 +252,6 @@ pub struct SupervisorNetworking {
     dns_store: Arc<std::sync::RwLock<minga_net::ScopedDnsStore>>,
     upstream: Option<std::net::SocketAddr>,
     server: std::sync::Mutex<Option<minga_net::DnsServer>>,
-    current_binds: std::sync::Mutex<Vec<std::net::SocketAddr>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -266,7 +265,6 @@ impl SupervisorNetworking {
             dns_store: Arc::new(std::sync::RwLock::new(minga_net::ScopedDnsStore::new())),
             upstream,
             server: std::sync::Mutex::new(None),
-            current_binds: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -669,7 +667,12 @@ impl Supervisor {
 
     /// Rebuilds DNS records from network assignment entries and reconciles
     /// listener addresses with the networks' bridge gateways.
-    /// The server restarts only when the bind set actually changes.
+    ///
+    /// Each network's listener is bound on its own: a gateway whose bridge
+    /// does not exist yet (e.g. an image pull failed before
+    /// `prepare_network`) fails to bind and is retried on a later pass,
+    /// while every other network keeps answering (#244). The server is
+    /// restarted only when a served network disappears.
     #[cfg(target_os = "linux")]
     async fn sync_dns(&self, net: &SupervisorNetworking, assignments: &[NetworkAssignment]) {
         let store = build_dns_store(assignments, self.node_id);
@@ -691,37 +694,75 @@ impl Supervisor {
         binds.sort();
         binds.dedup();
 
-        let current = net.current_binds.lock().unwrap().clone();
-        if binds == current {
-            return;
-        }
-        // The guard must drop before the await: an `if let` scrutinee
+        // The guard must drop before any await: an `if let` scrutinee
         // temporary lives for the whole body.
         let server = net.server.lock().unwrap().take();
-        if let Some(server) = server {
-            server.shutdown().await;
-        }
         if binds.is_empty() {
-            *net.current_binds.lock().unwrap() = binds;
+            if let Some(server) = server {
+                server.shutdown().await;
+            }
             return;
         }
-        match minga_net::DnsServer::start(
-            binds.clone(),
-            net.dns_store.clone(),
-            net.upstream,
-            net.setup.local_only_dns(),
-        )
-        .await
-        {
-            Ok(server) => {
-                tracing::info!(binds = ?binds, "dns: service discovery listening");
-                *net.server.lock().unwrap() = Some(server);
-                *net.current_binds.lock().unwrap() = binds;
+        let previous = server
+            .as_ref()
+            .map(|server| server.local_addrs())
+            .unwrap_or_default();
+        let server = match server {
+            // A server whose listeners all still belong to a served
+            // network: only additions are possible, so retry just the
+            // gateways that are not bound yet (e.g. a bridge that appeared
+            // after an earlier bind failed) and let the working listeners
+            // keep serving.
+            Some(mut server) if previous.iter().all(|addr| binds.contains(addr)) => {
+                let missing: Vec<std::net::SocketAddr> = binds
+                    .iter()
+                    .copied()
+                    .filter(|bind| !previous.contains(bind))
+                    .collect();
+                if !missing.is_empty() {
+                    if let Err(e) = server
+                        .listen_on(
+                            missing.clone(),
+                            net.dns_store.clone(),
+                            net.upstream,
+                            net.setup.local_only_dns(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(error = %e, binds = ?missing, "dns: gateway not bindable yet");
+                    }
+                }
+                server
             }
-            Err(e) => {
-                tracing::error!(error = %e, binds = ?binds, "dns: server start failed");
+            // No server yet, or a served network went away: (re)start on the
+            // full bind set. `start` keeps every listener whose address
+            // binds and skips the rest, so one missing bridge does not take
+            // DNS down for the other networks.
+            old => {
+                if let Some(old) = old {
+                    old.shutdown().await;
+                }
+                match minga_net::DnsServer::start(
+                    binds.clone(),
+                    net.dns_store.clone(),
+                    net.upstream,
+                    net.setup.local_only_dns(),
+                )
+                .await
+                {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        tracing::error!(error = %e, binds = ?binds, "dns: no listener could be bound");
+                        return;
+                    }
+                }
             }
+        };
+        let bound = server.local_addrs();
+        if bound != previous {
+            tracing::info!(binds = ?bound, "dns: service discovery listening");
         }
+        *net.server.lock().unwrap() = Some(server);
     }
     /// Reconciles every node-local ingress frontend with the leader's backend sets.
     #[cfg(target_os = "linux")]
