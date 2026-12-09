@@ -32,9 +32,13 @@ args:
   - --secret-store=/var/mnt/minga-state/secrets
   - --runtime=containerd
   - --containerd-socket=/run/containerd/containerd.sock
+  # All addresses: the setup script checks /readyz from the operator's host.
+  # This listener has no authentication; restrict it with talos/firewall.yaml.
   - --metrics-bind=0.0.0.0:9100
   # The manager serves the Docker API. A non-loopback API bind needs a token
-  # or client TLS: without one the manager refuses to start.
+  # or client TLS: without one the manager refuses to start. This is plain
+  # HTTP, so the token crosses the network in the clear: lab use only. For
+  # production see "API over mutual TLS" in docs/talos-deployment.md.
   - --api-bind=0.0.0.0:2375
 environment:
   - MINGA_API_TOKEN=__MINGA_API_TOKEN__

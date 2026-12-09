@@ -7,7 +7,9 @@
 #
 # Usage:
 #   talosctl kubeconfig
-#   # edit the image list below, then:
+#   # set __MINGA_IMAGE__ to the reference in your machine config (pinned by
+#   # digest: this Job is privileged and holds the containerd socket), edit
+#   # the image list below, then:
 #   kubectl apply -f talos/preload-images.yaml
 #   kubectl -n kube-system logs job/minga-preload-images
 #
@@ -32,7 +34,8 @@ spec:
         - operator: Exists
       containers:
         - name: ctr
-          image: ghcr.io/lithqube/minga:latest
+          # Same reference as the machine config, pinned by digest.
+          image: __MINGA_IMAGE__
           command: ["/usr/local/bin/ctr"]
           # One pull per line; add every image your stacks reference.
           args:

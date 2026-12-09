@@ -262,7 +262,7 @@ flowchart TB
    Cross-node containers use the WireGuard mesh. Manager endpoints, relay
    trust, ingress/host publishing and verification status are in
    [supported topologies](docs/topologies.md).
-3. **Talos Linux.** **Validated single-node install** on Talos v1.14: Minga runs as two `ContainerConfig` containers pulled from GHCR — no system extension, no custom boot asset — and workload images preload via a Kubernetes Job using the bundled `ctr`. Guide: [docs/talos-deployment.md](docs/talos-deployment.md). Bare-metal and multi-node are not hardware-validated.
+3. **Talos Linux.** **Validated single-node install** on Talos v1.14: Minga runs as one `ContainerConfig` container pulled from GHCR — no system extension, no custom boot asset — and workload images preload via a Kubernetes Job using the bundled `ctr`. Guide: [docs/talos-deployment.md](docs/talos-deployment.md). Bare-metal and multi-node are not hardware-validated.
 4. **Air-gapped.** Copy the release archive (with `minga`, `minga-ctl`, `nats-server` and the licenses) and image tarballs to the site. Then run `ctr -n minga images import <image>.tar` on each node and start the roles as above. No step needs a network connection.
 
 ### Container image

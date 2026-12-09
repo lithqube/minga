@@ -41,11 +41,11 @@ Each release also attaches `minga-sbom.spdx.json` (SPDX SBOM of the image, from 
 
 | Property | Benefit for Minga |
 |----------|-------------------|
-| **Immutable OS** | No config drift; Minga arrives as two `ContainerConfig` documents in the machine config |
+| **Immutable OS** | No config drift; Minga arrives as one `UserVolumeConfig` and one `ContainerConfig` document in the machine config |
 | **Atomic upgrades** | `talosctl upgrade` → reboot; rollback is one command. The Minga image tag survives upgrades |
 | **No SSH / no shell** | Reduced attack surface; all ops via `talosctl` API |
 | **Containerd built-in** | `/run/containerd/containerd.sock` exposed by default — Minga connects directly |
-| **Kubernetes included** | Used exactly once here: the image-preload Job below. Minga workloads don't touch kubelet |
+| **Kubernetes included** | Used only for the image-preload and secret-provisioning Jobs below. Minga workloads don't touch kubelet. It is still a full control plane on the node: see [Kubernetes on the node](#kubernetes-on-the-node) |
 | **Edge/air-gap ready** | ISO/PXE install; the image can come from any registry mirror (`machine.registries`) |
 
 ---
@@ -63,26 +63,37 @@ steps are documented below it.
 ### Scripted
 
 ```bash
-./scripts/setup-talos-minga.sh --node <node-ip>
+./scripts/setup-talos-minga.sh --node <node-ip> \
+  --image ghcr.io/lithqube/minga@sha256:<digest-from-release-body>
 ```
 
+`--image` is required: pin the digest the release body publishes (see
+[Verifying the release](#verifying-the-release-signatures-digest-sbom)). A tag
+works, with a warning, but can change under you.
+
 The script:
-1. `talosctl gen config` for a single-node cluster named `minga-cluster`.
+1. `talosctl gen config` for a single-node cluster named `minga-cluster`, with
+   Kubernetes pinned (`--kubernetes-version`, default 1.37.4), into
+   `./talos-config-minga-cluster` (`--output-dir`), created owner-only.
 2. Appends the Minga documents from [`talos/single-node.yaml`](../talos/single-node.yaml)
-   (two `UserVolumeConfig`s + two `ContainerConfig`s) to `controlplane.yaml`,
-   substituting the image reference (`--image`) and a generated API token (`--api-token`).
+   (one `UserVolumeConfig` + one `ContainerConfig`) to `controlplane.yaml`,
+   substituting the image reference and a generated API token (`--api-token`).
 3. Validates the assembled config (`talosctl validate --mode metal`).
-4. `apply-config --insecure`, waits for the API, bootstraps etcd.
-5. Waits for both containers in `talosctl get containerinstancestatus`, then
-   checks `http://<node-ip>:9100/readyz` from your host.
-6. Fetches the kubeconfig and prints the API token, the preload step and the
-   deploy command. Keep the printed workdir path: re-applying that
-   `controlplane.yaml` (with any edits) is how you change Minga's config later.
+4. `apply-config --insecure`, waits for the API, bootstraps etcd. A failed
+   bootstrap stops the script; a node that is already bootstrapped does not.
+5. Waits for `http://<node-ip>:9100/readyz` from your host.
+6. Fetches the kubeconfig and prints the preload step and the deploy command.
+   The API token is not printed: it is in `<output-dir>/api-token`.
+
+Keep the output directory. Re-applying its `controlplane.yaml` (with any edits)
+is how you change Minga's config later, and it holds the cluster CA keys and
+the API token: store it encrypted, off shared disks.
 
 ### Manual equivalent
 
 ```bash
-talosctl gen config minga-cluster https://<node-ip>:6443 --output-dir ./talos-config
+talosctl gen config minga-cluster https://<node-ip>:6443 --output-dir ./talos-config \
+  --kubernetes-version 1.37.4
 # Substitute __MINGA_IMAGE__ and __MINGA_API_TOKEN__ in talos/single-node.yaml,
 # append the result to talos-config/controlplane.yaml as extra YAML documents, then:
 talosctl validate --mode metal --config ./talos-config/controlplane.yaml
@@ -108,8 +119,60 @@ container at the identical destination. Named volumes (under the data dir)
 need nothing extra.
 
 The API bearer token lives in the machine config — which already contains the
-cluster CA keys, so treat it as sensitive regardless. Firewall `:2375`, the Raft
-ports (`7001`/`7002`) and `:9100` to your management network.
+cluster CA keys, so treat it as sensitive regardless.
+
+### Kubernetes version
+
+Pin it. `talosctl gen config` otherwise takes its own default, and talosctl
+v1.14.7 defaults to 1.37.1, which is affected by
+[CVE-2026-126533](https://github.com/kubernetes/kubernetes/issues/144790): a
+user who may create objects can obtain a controller-manager token that reads
+and deletes everything in the cluster. The fix is in 1.37.4, 1.36.8 and
+1.35.12. On a cluster that is already installed:
+
+```bash
+talosctl --nodes <node-ip> upgrade-k8s --to 1.37.4
+```
+
+### Restrict the node's ports
+
+The quick start opens the API (`2375`) and the unauthenticated metrics
+listener (`9100`) on every address, next to the Talos and Kubernetes APIs.
+[`talos/firewall.yaml`](../talos/firewall.yaml) blocks ingress by default and
+opens those four to one management network, plus DNS from Minga's task
+networks and the Kubernetes API from the cluster's pods. Talos filters before
+destination NAT, so every port a stack publishes needs a rule too: fill in the
+file's published-ports document, or delete it if you publish none, and update
+it when a stack publishes a new port. Replace `__MGMT_CIDR__`, append the
+documents to your `controlplane.yaml` and apply with
+`talosctl apply-config --mode=try`, which rolls back by itself. **Not run on
+a node yet:** the documents validate and the rules follow the Talos source,
+but the rule set is untested. Before the try timeout, check that `talosctl`
+answers, a task resolves a service name, a published port answers from
+outside and CoreDNS restarts cleanly; then apply for good. Multi-node also
+needs the Raft ports (`7001`/`7002`) and the rest listed in the file's header.
+
+### API over mutual TLS
+
+The quick start serves the API as plain HTTP with one bearer token that has
+full control of the cluster, so anyone on the path to the node can read it.
+That is for a lab. For production, serve HTTPS with client certificates: add
+`--api-tls-cert`, `--api-tls-key` and `--api-client-ca` to the `minga-manager`
+document (all three together), remove `MINGA_API_TOKEN`, and re-apply the full
+machine config. Every client then needs a certificate from that CA.
+
+- Client certificates: `minga tls issue-client --ca-dir DIR --out-dir DIR --cn NAME --role ROLE --tenant TENANT`
+  (`'*'` as the tenant for a cluster operator), from a CA made with `minga tls init-ca --dir DIR`.
+- Server certificate: it must carry the name clients use for the node. One
+  from `minga tls issue-node --role manager` carries only `localhost` and
+  `minga-manager-<id>`, so either reach the node under that name or bring a
+  certificate for its address from your own CA.
+- Delivery: a `ContainerConfig` cannot carry file contents. Put the three
+  files on the `minga-state` volume (for example `/var/mnt/minga-state/tls/`)
+  with a Job shaped like [`talos/provision-secret.yaml`](../talos/provision-secret.yaml),
+  then delete the Job and its Kubernetes Secret.
+
+**Not run on Talos.**
 
 ### Preload workload images
 
@@ -122,7 +185,7 @@ the Minga image:
 
 ```bash
 talosctl kubeconfig   # the script already did this
-# edit the image list in talos/preload-images.yaml, then:
+# set __MINGA_IMAGE__ and the image list in talos/preload-images.yaml, then:
 kubectl apply -f talos/preload-images.yaml
 kubectl -n kube-system logs job/minga-preload-images
 ```
@@ -295,7 +358,8 @@ LB_IP=$(hcloud load-balancer describe minga-cp -o json | jq -r '.public_net.ipv4
 #### 2. Generate Talos config (LB IP as endpoint)
 ```bash
 talosctl gen config minga-cluster https://${LB_IP}:6443 \
-  --output-dir ./talos-config --with-docs=false --with-examples=false
+  --output-dir ./talos-config --with-docs=false --with-examples=false \
+  --kubernetes-version 1.37.4
 # Append the per-node Minga documents (multi-node section above) to
 # controlplane.yaml / worker.yaml here, then talosctl validate --mode metal.
 ```
@@ -371,6 +435,26 @@ Notes:
   containers come back with the same image reference. This is why digest
   pinning is recommended for production — take the digest from the release
   body, not the tag.
+
+## Kubernetes on the node
+
+Every Talos control-plane node runs a full Kubernetes control plane, and Minga
+uses it only for the preload and secret-provisioning Jobs. Treat it as a
+second administrative path to the node:
+
+- Whoever holds the kubeconfig can run a privileged pod, reach the containerd
+  socket and with it every tenant's containers. Keep it as private as the
+  machine config, and give no one a narrower Kubernetes account on this
+  cluster: CVE-2026-126533 turned such an account into full control.
+- Keep Kubernetes patched (`talosctl upgrade-k8s`), even though no workload
+  runs on it.
+- A task can open connections to whatever listens on its node's addresses.
+  For traffic from a task bridge, Minga's own rules only stop spoofed source
+  addresses and connections to `127.0.0.0/8`. That reaches the Minga API, the
+  metrics listener, the Kubernetes API, the kubelet and the Talos API; all
+  but metrics ask for credentials. This is read from the code
+  (`crates/minga-node/src/netns.rs`), not tested on Talos.
+  [`talos/firewall.yaml`](../talos/firewall.yaml) is meant to close it.
 
 ## Known limits (unchanged by this guide)
 

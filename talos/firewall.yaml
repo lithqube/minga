@@ -1,0 +1,122 @@
+# Host firewall for a single Minga node on Talos: block ingress by default,
+# then open each port to the network that needs it.
+#
+# NOT RUN ON A NODE YET. The documents pass `talosctl validate` (v1.14) and the
+# rules follow the Talos v1.14.7 source, which was read, not exercised:
+# - Talos drops a new TCP or UDP connection to one of the node's own addresses
+#   unless a rule here allows its source and port. It does so before
+#   destination NAT, so a port a task publishes needs a rule too.
+# - Traffic that only passes through the node (a task reaching the internet or
+#   another task) is not filtered, and neither is loopback.
+#
+# Usage: replace __MGMT_CIDR__ with the network your operators work from (for
+# example 10.0.0.0/24), set or delete the published-ports document, append
+# these documents to the controlplane.yaml the setup script kept in its output
+# directory, then apply in try mode, which rolls back by itself:
+#   talosctl validate --mode metal --config controlplane.yaml
+#   talosctl apply-config --mode=try --timeout 5m --nodes <node-ip> --file controlplane.yaml
+# Before the timeout, check that talosctl still answers, a task resolves a
+# service name, a published port answers from outside, and CoreDNS restarts
+# cleanly (kubectl -n kube-system rollout restart deploy/coredns). Then apply
+# again without --mode=try. `talosctl get nftableschain -o yaml` shows the
+# rules Talos built.
+#
+# What stays closed: everything else that listens on the node, including the
+# kubelet (10250) and etcd, from any network, and from tasks.
+#
+# Multi-node adds, between the nodes' own addresses: Raft 7001 and 7002 (tcp),
+# WireGuard 51820 (udp), the Kubernetes ports from the Talos ingress firewall
+# guide, and 4222 (tcp) on the NATS hosts.
+---
+apiVersion: v1alpha1
+kind: NetworkDefaultActionConfig
+ingress: block
+---
+# talosctl.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: talos-api
+portSelector:
+  ports:
+    - 50000
+  protocol: tcp
+ingress:
+  - subnet: __MGMT_CIDR__
+---
+# kubectl, for the preload and secret-provisioning Jobs, and the cluster's own
+# pods: CoreDNS reaches the API at the node's address, with a pod address as
+# the source. 10.244.0.0/16 is the Talos default pod subnet; change it if
+# cluster.network.podSubnets in your machine config differs.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: kubernetes-api
+portSelector:
+  ports:
+    - 6443
+  protocol: tcp
+ingress:
+  - subnet: __MGMT_CIDR__
+  - subnet: 10.244.0.0/16
+---
+# The Minga (Docker) API.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: minga-api
+portSelector:
+  ports:
+    - 2375
+  protocol: tcp
+ingress:
+  - subnet: __MGMT_CIDR__
+---
+# /metrics, /healthz and /readyz: no authentication of their own.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: minga-metrics
+portSelector:
+  ports:
+    - 9100
+  protocol: tcp
+ingress:
+  - subnet: __MGMT_CIDR__
+---
+# Ports your stacks publish (Compose `ports:`). Without a rule here the
+# connection is dropped before Minga's DNAT sees it. Replace the placeholder
+# with every published TCP port, one per line (a range is `8000-8100`), and
+# narrow the subnet if the service is not public (add `::/0` for IPv6). Copy
+# the document with another name and `protocol: udp` for UDP ports. Update it
+# whenever a stack publishes a new port. No published ports: delete this
+# document.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: minga-published-tcp
+portSelector:
+  ports:
+    - __PUBLISHED_TCP_PORT__
+  protocol: tcp
+ingress:
+  - subnet: 0.0.0.0/0
+---
+# Tasks resolve service names at their bridge gateway, which is the node.
+# 10.100.0.0/16 is Minga's default network pool; change it if yours differs.
+# If the node runs the egress proxy (--egress-bind), add a rule like this one
+# for its port. Nothing else on the node is opened to tasks.
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: minga-task-dns-udp
+portSelector:
+  ports:
+    - 53
+  protocol: udp
+ingress:
+  - subnet: 10.100.0.0/16
+---
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: minga-task-dns-tcp
+portSelector:
+  ports:
+    - 53
+  protocol: tcp
+ingress:
+  - subnet: 10.100.0.0/16
