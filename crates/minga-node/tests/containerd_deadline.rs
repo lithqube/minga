@@ -98,7 +98,11 @@ async fn a_hung_call_does_not_hold_up_another_tasks_call() {
         .await
         .expect("the second call waited for the first");
     assert!(killed.is_err());
-    assert_eq!(state, None);
+    // The silent daemon times the read out: a transient error, not "gone".
+    assert!(
+        state.is_err(),
+        "a timed-out state read must be an error, not a gone state: {state:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

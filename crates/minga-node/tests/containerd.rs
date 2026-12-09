@@ -756,7 +756,13 @@ async fn supervisor_fast_crash_drains_last_output_before_teardown_ac1() {
         let report = TaskStatusReport::from_bytes(&bytes).unwrap();
         // A failed start counts a restart, even with restart policy `none`.
         assert_eq!(report.restarts, 0, "the first start failed: {report:?}");
-        if report.state == TaskActualState::Stopped {
+        // A task that exited reports Stopped; one reaped from containerd
+        // before the pass read it reports Failed with the missing-task
+        // reason. Both are terminal, and both must end this loop.
+        if matches!(
+            report.state,
+            TaskActualState::Stopped | TaskActualState::Failed
+        ) {
             break;
         }
         assert!(
@@ -781,4 +787,159 @@ async fn supervisor_fast_crash_drains_last_output_before_teardown_ac1() {
         combined.contains("crash-marker-ac1"),
         "last output of fast-crashing task must reach the retained log stream; got: {combined:?}"
     );
+}
+
+/// #239 — a task deleted from containerd (`ctr task kill` + `ctr task
+/// delete`) is a definite gone state: the supervisor must report it Failed
+/// with a reason and restart it per its policy, not leave it Running.
+///
+/// Requires a running containerd daemon. Skips gracefully when absent.
+/// Set `MINGA_REQUIRE_CONTAINERD=1` to turn the skip into a hard failure (CI).
+#[tokio::test]
+async fn task_deleted_from_containerd_is_failed_and_restarted() {
+    use minga_bus::{subjects, EventBus, MemoryBus, TaskActualState, TaskStatusReport};
+    use minga_node::containerd::client::ContainerdClient;
+    use minga_node::Supervisor;
+    use minga_state::types::{
+        NodeId, RestartCondition, RestartPolicy, TaskAssignment, TaskSpec, DEFAULT_TENANT_ID,
+    };
+    use std::sync::Arc;
+
+    // A supervisor's first pass stops every container it was not assigned,
+    // so this test holds the namespace exclusively.
+    let _namespace = NAMESPACE.write().await;
+    let socket = socket_path();
+    if !containerd_available_at(&socket) {
+        eprintln!("SKIP: containerd not available at {socket}");
+        return;
+    }
+
+    let client = match ContainerdClient::connect(std::path::PathBuf::from(&socket)).await {
+        Ok(client) => client,
+        Err(e) => {
+            assert!(
+                std::env::var_os("MINGA_REQUIRE_CONTAINERD").is_none(),
+                "required containerd connection failed: {e}"
+            );
+            eprintln!("SKIP: cannot connect to containerd: {e}");
+            return;
+        }
+    };
+    let runtime = ContainerdRuntime::with_client(client.clone());
+    let runtime: Arc<dyn minga_node::Runtime> = Arc::new(runtime);
+
+    let bus = MemoryBus::new();
+    let node_id: NodeId = 239_u64;
+    let supervisor = Supervisor::with_bus(runtime.clone(), bus.clone(), node_id);
+
+    let task_id = "minga-239-gone-task-001".to_string();
+    let _ = runtime.stop(&task_id).await; // left over from an earlier run
+    let spec = TaskSpec {
+        image: "docker.io/library/busybox:latest".to_string(),
+        command: vec!["sleep".to_string(), "3600".to_string()],
+        restart_policy: RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 1,
+            max_attempts: None,
+        },
+        ..Default::default()
+    };
+    let assignment = TaskAssignment {
+        task_id: task_id.clone(),
+        service_id: "test.gone".to_string(),
+        service_name: "gone".to_string(),
+        stack: "test".to_string(),
+        node_id,
+        spec: spec.clone(),
+        networks: Vec::new(),
+    };
+    let encoded = minga_state::codec::encode_wire(&assignment).unwrap();
+    bus.put_assignment(
+        &subjects::kv_assignment_task(DEFAULT_TENANT_ID, node_id, &task_id),
+        &encoded,
+    )
+    .await
+    .unwrap();
+
+    let status_key = subjects::kv_node_task_status(node_id, &task_id);
+    async fn read_report(
+        bus: &MemoryBus,
+        status_key: &str,
+        task_id: &str,
+    ) -> Option<TaskStatusReport> {
+        let bytes = bus
+            .get_tenant_status(DEFAULT_TENANT_ID, status_key)
+            .await
+            .unwrap();
+        bytes.map(|b| {
+            let report = TaskStatusReport::from_bytes(&b).unwrap();
+            assert_eq!(report.task_id, task_id);
+            report
+        })
+    }
+
+    // Passes until the assigned task is Running.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        supervisor.reconcile_once().await.unwrap();
+        let report = read_report(&bus, &status_key, &task_id)
+            .await
+            .expect("a pass must report the assigned task");
+        if report.state == TaskActualState::Running {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task did not start within 15 s: {report:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Delete the task from containerd, as an operator would with
+    // `ctr -n minga task kill` + `ctr -n minga task delete`.
+    let mut client = client;
+    client.kill_task(&task_id, 9).await.expect("kill the task");
+    // containerd refuses to delete a task that has not stopped yet.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match runtime.state(&task_id).await.unwrap() {
+                Some(s) if s.status.is_terminated() => break,
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("the killed task did not stop");
+    client
+        .delete_task(&task_id)
+        .await
+        .expect("delete the task from containerd");
+    assert!(
+        runtime.state(&task_id).await.unwrap().is_none(),
+        "a deleted task must read as gone, not as an error"
+    );
+
+    // Within two supervisor passes the task must be reported with the
+    // missing-task reason and restarted per its `always` policy.
+    let mut saw_failure_reason = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        supervisor.reconcile_once().await.unwrap();
+        let report = read_report(&bus, &status_key, &task_id)
+            .await
+            .expect("the task must stay reported");
+        if report.last_error.as_deref() == Some("task missing from containerd") {
+            saw_failure_reason = true;
+        }
+        if saw_failure_reason && report.restarts >= 1 && report.state == TaskActualState::Running {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gone task was not failed and restarted within 15 s: {report:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = runtime.stop(&task_id).await;
 }

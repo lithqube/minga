@@ -219,14 +219,21 @@ pub trait Runtime: Send + Sync {
     /// Called once on supervisor startup to prevent AlreadyExists errors.
     async fn purge_stopped_tasks(&self);
 
-    /// Returns the status of a container, or `None` if not found.
+    /// Returns the status of a container, or `None` when it is gone or the
+    /// read failed.
     async fn status(&self, container_id: &str) -> Option<ContainerStatus>;
 
-    /// Returns the status of a container together with its exit code.
+    /// Reads a container's state together with its exit code.
     ///
     /// The exit code is `Some(code)` once the container has exited. This is
     /// what lets restart policies distinguish `on-failure` from `always`.
-    async fn state(&self, container_id: &str) -> Option<ContainerState>;
+    ///
+    /// The answer is three-way: `Ok(Some(state))` when the runtime has the
+    /// container, `Ok(None)` when it definitely does not have it (containerd
+    /// `NotFound` — the task was deleted and is gone for good), and `Err`
+    /// when the read itself failed. A read failure is transient: the
+    /// container may still exist, so callers must not treat `Err` as gone.
+    async fn state(&self, container_id: &str) -> Result<Option<ContainerState>, RuntimeError>;
 
     /// Returns recent log output for a container. `tail` limits the number
     /// of lines returned (0 = all available). Returns an empty vec if the
@@ -435,15 +442,18 @@ impl Runtime for MockRuntime {
             .map(|c| c.status)
     }
 
-    async fn state(&self, container_id: &str) -> Option<ContainerState> {
-        let status = self.status(container_id).await?;
+    async fn state(&self, container_id: &str) -> Result<Option<ContainerState>, RuntimeError> {
+        // A container the mock does not have is gone.
+        let Some(status) = self.status(container_id).await else {
+            return Ok(None);
+        };
         // A failed container exited non-zero; a stopped one exited zero.
         let exit_code = match status {
             ContainerStatus::Running | ContainerStatus::Unknown => None,
             ContainerStatus::Failed => Some(self.failure_exit_code(container_id)),
             ContainerStatus::Stopped => Some(0),
         };
-        Some(ContainerState { status, exit_code })
+        Ok(Some(ContainerState { status, exit_code }))
     }
 
     async fn exec(
