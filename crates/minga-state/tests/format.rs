@@ -15,9 +15,9 @@ use std::path::PathBuf;
 
 use minga_state::codec::{
     self, FORMAT_KEY, FORMAT_VERSION, V10_FORMAT_VERSION, V11_FORMAT_VERSION, V12_FORMAT_VERSION,
-    V13_FORMAT_VERSION, V14_FORMAT_VERSION, V2_FORMAT_VERSION, V3_FORMAT_VERSION,
-    V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION, V7_FORMAT_VERSION, V8_FORMAT_VERSION,
-    V9_FORMAT_VERSION,
+    V13_FORMAT_VERSION, V14_FORMAT_VERSION, V15_FORMAT_VERSION, V2_FORMAT_VERSION,
+    V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION, V7_FORMAT_VERSION,
+    V8_FORMAT_VERSION, V9_FORMAT_VERSION,
 };
 use minga_state::types::{
     AgentCapabilities, AgentDirGrant, AgentGrant, AgentSpec, ChangeKind, ChangeRequest,
@@ -87,7 +87,7 @@ fn a_fixture_accepts_added_fields_and_rejects_changed_ones() {
 
 /// Compares `value` with its fixture, and decodes the fixture back.
 fn check<T: Serialize + DeserializeOwned>(name: &str, value: &T) {
-    for version in V2_FORMAT_VERSION..=V14_FORMAT_VERSION {
+    for version in V2_FORMAT_VERSION..=V15_FORMAT_VERSION {
         let old_path = fixture_path_for_version(version, name);
         if old_path.exists() {
             let old = std::fs::read_to_string(&old_path).unwrap_or_else(|e| {
@@ -358,6 +358,7 @@ fn service(id: &str) -> Service {
             condition: RestartCondition::OnFailure,
             delay_secs: 5,
             max_attempts: Some(3),
+            window_secs: Some(60),
         },
         secrets: vec![SecretRef {
             secret_id: "shop_password".into(),
@@ -400,6 +401,7 @@ fn task_spec() -> TaskSpec {
             condition: RestartCondition::Any,
             delay_secs: 2,
             max_attempts: None,
+            window_secs: Some(300),
         },
         secrets: vec![SecretRef::new("shop_password", "/run/secrets/password")],
         ips: map(&[("shop_default", "10.100.1.4")]),
@@ -1108,6 +1110,29 @@ fn strip_stop_fields(value: &mut serde_json::Value) {
     }
 }
 
+/// Removes the restart window a pre-v16 snapshot cannot declare.
+fn strip_window_secs(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(rp) = object
+                .get_mut("restart_policy")
+                .and_then(|r| r.as_object_mut())
+            {
+                rp.remove("window_secs");
+            }
+            for nested in object.values_mut() {
+                strip_window_secs(nested);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for nested in values {
+                strip_window_secs(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn clear_tenants(tx: &redb::WriteTransaction) {
     let keys = {
         let table = tx.open_table(SM_TENANTS).unwrap();
@@ -1583,6 +1608,9 @@ async fn a_v12_snapshot_imports_with_tenants_at_generation_zero() {
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(V12_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     for tenant in old_json["tenants"].as_array_mut().unwrap() {
         tenant.as_object_mut().unwrap().remove("generation");
     }
@@ -1649,6 +1677,8 @@ async fn v13_networks_secrets_and_configs_load_with_no_labels() {
     snapshot.format_version = V13_FORMAT_VERSION;
     let mut json = serde_json::to_value(snapshot).unwrap();
     strip_stop_fields(&mut json);
+    strip_window_secs(&mut json);
+    strip_window_secs(&mut json);
     assert!(json["secrets"][0].get("labels").is_none());
     let (result, _) =
         import_with_byte_quota(serde_json::from_value(json).unwrap(), u64::MAX / 2).await;
@@ -1709,6 +1739,85 @@ async fn v14_state_opens_with_stop_fields_defaulted() {
     assert!(result.is_ok(), "{result:?}");
 }
 
+/// #257: state written before restart policies carried a window (v15)
+/// opens with `window_secs` defaulted, from disk and from a portable
+/// snapshot.
+#[tokio::test]
+async fn v15_state_opens_with_window_secs_defaulted() {
+    let (_dir, path) = written_dir().await;
+    let state_file = path.join("state.redb");
+    let log_file = path.join("raft_log.redb");
+    // Create both files with a current store first, like the v14 test.
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    // The records as a v15 build wrote them: the frozen fixtures.
+    {
+        let db = Database::create(&state_file).unwrap();
+        let tx = db.begin_write().unwrap();
+        for (table, name, id) in [
+            (SM_SERVICES, "service", "shop.web"),
+            (SM_TASKS, "task", "shop.web.1"),
+        ] {
+            let record = std::fs::read(fixture_path_for_version(V15_FORMAT_VERSION, name)).unwrap();
+            tx.open_table(table)
+                .unwrap()
+                .insert(id, record.as_slice())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    set_marker(state_file.clone(), SM_META, Some(V15_FORMAT_VERSION));
+    set_marker(log_file.clone(), RAFT_META, Some(V15_FORMAT_VERSION));
+
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    // Task records migrate the same way.
+    let task = store.get_task("shop.web.1").await.unwrap().unwrap();
+    assert_eq!(task.spec.restart_policy.window_secs, None);
+    let mut snapshot = store.export().await.unwrap();
+    store.shutdown().await.unwrap();
+    assert_eq!(read_marker(&state_file, SM_META), Some(FORMAT_VERSION));
+    assert_eq!(read_marker(&log_file, RAFT_META), Some(FORMAT_VERSION));
+    assert_eq!(snapshot.services.len(), 1);
+    assert_eq!(snapshot.services[0].restart_policy.window_secs, None);
+    let service = snapshot.services.remove(0);
+    assert!(serde_json::to_value(&service).unwrap()["restart_policy"]["window_secs"].is_null());
+
+    snapshot.format_version = V15_FORMAT_VERSION;
+    let mut json = serde_json::to_value(&snapshot).unwrap();
+    strip_window_secs(&mut json);
+    assert!(json["services"][0]["restart_policy"]
+        .get("window_secs")
+        .is_none());
+    let (result, _) =
+        import_with_byte_quota(serde_json::from_value(json).unwrap(), u64::MAX / 2).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// #257: a pre-v16 snapshot that declares a restart window is refused.
+#[tokio::test]
+async fn a_pre_v16_snapshot_cannot_declare_a_restart_window() {
+    let (_dir, path) = written_dir().await;
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    let mut snapshot = store.export().await.unwrap();
+    store.shutdown().await.unwrap();
+    snapshot.format_version = V15_FORMAT_VERSION;
+    let mut json = serde_json::to_value(&snapshot).unwrap();
+    json["services"][0]["restart_policy"]["window_secs"] = serde_json::json!(60);
+    let (result, _) =
+        import_with_byte_quota(serde_json::from_value(json).unwrap(), u64::MAX / 2).await;
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("pre-v16 snapshot cannot declare restart_policy.window_secs"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn a_v11_snapshot_imports_with_ports_that_mean_every_address() {
     let (_dir, path) = written_dir().await;
@@ -1719,6 +1828,9 @@ async fn a_v11_snapshot_imports_with_ports_that_mean_every_address() {
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(V11_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     assert!(old_json["services"][0]["ports"][0].get("host_ip").is_none());
     let snapshot: StateSnapshot = serde_json::from_value(old_json).unwrap();
     let (result, _) = import_with_byte_quota(snapshot, u64::MAX / 2).await;
@@ -2599,6 +2711,8 @@ async fn importing_a_v2_portable_snapshot_defaults_fields_and_exports_current() 
     let mut old_json = serde_json::to_value(store.export().await.unwrap()).unwrap();
     old_json["format_version"] = serde_json::json!(V2_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_v3_fields(&mut old_json);
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
@@ -2623,6 +2737,8 @@ async fn importing_a_v3_portable_snapshot_defaults_tenant() {
     let mut old_json = serde_json::to_value(store.export().await.unwrap()).unwrap();
     old_json["format_version"] = serde_json::json!(V3_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_tenant_fields(&mut old_json);
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
@@ -2646,6 +2762,8 @@ async fn importing_a_v4_portable_snapshot_seeds_default_tenant() {
     let mut old_json = serde_json::to_value(store.export().await.unwrap()).unwrap();
     old_json["format_version"] = serde_json::json!(V4_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     old_json.as_object_mut().unwrap().remove("tenants");
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
@@ -2668,6 +2786,8 @@ async fn importing_a_v8_portable_snapshot_grants_env_to_legacy_agents() {
     let mut old_json = serde_json::to_value(store.export().await.unwrap()).unwrap();
     old_json["format_version"] = serde_json::json!(V8_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
     let snapshot: StateSnapshot = serde_json::from_value(old_json).unwrap();
@@ -2734,6 +2854,8 @@ async fn a_v8_snapshot_imports_at_its_byte_quota_and_keeps_the_quota() {
     let mut old_json = serde_json::to_value(&current).unwrap();
     old_json["format_version"] = serde_json::json!(V8_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
     // Many agent services, each with an agent in `previous` too: their summed
@@ -2811,6 +2933,8 @@ async fn a_v9_snapshot_imports_at_its_byte_quota_without_egress() {
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(V9_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_egress(&mut old_json);
     let v9_bytes = serde_json::to_vec(&old_json["services"][0]).unwrap().len() as u64;
     let legacy: StateSnapshot = serde_json::from_value(old_json).unwrap();
@@ -2837,6 +2961,8 @@ async fn a_v8_labelled_snapshot_cannot_smuggle_capabilities_past_the_quota() {
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(V8_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     strip_agent_capabilities(&mut old_json);
     strip_egress(&mut old_json);
     let base = old_json["services"][0].clone();
@@ -2914,6 +3040,8 @@ async fn a_v9_labelled_snapshot_cannot_smuggle_an_egress_policy_past_the_quota()
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(V9_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     // The fixture's egress policy is what a v9 snapshot cannot carry.
     assert!(!old_json["services"][0]["egress"].is_null());
     let snapshot: StateSnapshot = serde_json::from_value(old_json.clone()).unwrap();
@@ -2947,6 +3075,8 @@ async fn a_v10_snapshot_keeps_its_egress_policy_without_an_allowance() {
     store.shutdown().await.unwrap();
     old_json["format_version"] = serde_json::json!(minga_state::codec::V10_FORMAT_VERSION);
     strip_stop_fields(&mut old_json);
+    strip_window_secs(&mut old_json);
+    strip_window_secs(&mut old_json);
     // v10 introduced egress policies, so a v10 snapshot may carry one.
     assert!(!old_json["services"][0]["egress"].is_null());
     let snapshot: StateSnapshot = serde_json::from_value(old_json).unwrap();

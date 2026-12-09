@@ -224,6 +224,7 @@ services:
             condition: minga_state::types::RestartCondition::OnFailure,
             delay_secs: 5,
             max_attempts: Some(3),
+            window_secs: None,
         }
     );
     assert!(worker.agent.is_none());

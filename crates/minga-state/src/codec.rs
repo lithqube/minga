@@ -17,16 +17,16 @@
 //! # Format marker
 //!
 //! Each redb file stores [`FORMAT_VERSION`] under [`FORMAT_KEY`] in its
-//! metadata table. Formats v2 through v14 migrate to v15 on open; portable
+//! metadata table. Formats v2 through v15 migrate to v16 on open; portable
 //! snapshots are migrated on import.
 //!
 //! # Wire frame
 //!
 //! A Raft message is `[u32 BE length][u8 FORMAT_VERSION][JSON]`, the length
 //! covering the version byte and the JSON. Since peers reject a different
-//! frame version, v15 requires a coordinated upgrade of every cluster node;
-//! mixed v14/v15 nodes cannot exchange Raft messages. Worker assignments use
-//! the same frame, so a v14 worker refuses a v15 task instead of dropping its
+//! frame version, v16 requires a coordinated upgrade of every cluster node;
+//! mixed v15/v16 nodes cannot exchange Raft messages. Worker assignments use
+//! the same frame, so a v15 worker refuses a v16 task instead of dropping its
 //! state.
 
 use serde::de::DeserializeOwned;
@@ -34,7 +34,11 @@ use serde::Serialize;
 
 /// Version of the persisted and wire format. Bump it for every persisted
 /// field-shape change and add the corresponding migration.
-pub const FORMAT_VERSION: u8 = 15;
+pub const FORMAT_VERSION: u8 = 16;
+
+/// The persisted version immediately before restart policies carried
+/// `window_secs`.
+pub const V15_FORMAT_VERSION: u8 = 15;
 
 /// The persisted version immediately before services and tasks carried
 /// `stop_grace_period_secs` and `stop_signal`.

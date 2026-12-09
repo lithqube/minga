@@ -75,6 +75,7 @@ async fn crashed_task_restarts_while_another_tasks_shim_is_stopped() {
                     condition: RestartCondition::OnFailure,
                     delay_secs: 1,
                     max_attempts: None,
+                    window_secs: None,
                 },
                 ..Default::default()
             },

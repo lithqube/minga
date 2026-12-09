@@ -187,10 +187,28 @@ struct RestartState {
     attempts: u32,
     /// When the next restart should happen.
     next_retry: std::time::Instant,
+    /// When the current run started (the last restart, or the first failure).
+    /// A run longer than the policy's window resets `attempts`, as in Swarm.
+    last_start: std::time::Instant,
     /// The task spec (needed to restart).
     spec: TaskSpec,
     /// Owning service, for the restarted agent's egress identity.
     service_id: String,
+}
+
+/// Resets the attempt count of `state` when its run lasted at least
+/// `window_secs`, so crashes spread out over time never exhaust
+/// `max_attempts`. Returns true when the count was reset.
+fn reset_attempts_past_window(state: &mut RestartState, window_secs: Option<u64>) -> bool {
+    let Some(window) = window_secs else {
+        return false;
+    };
+    if state.attempts > 0 && state.last_start.elapsed() >= Duration::from_secs(window) {
+        state.attempts = 0;
+        true
+    } else {
+        false
+    }
 }
 
 /// Records one more failed start of `task_id` and schedules its next try.
@@ -849,9 +867,18 @@ impl Supervisor {
                         .or_insert_with(|| RestartState {
                             attempts: 0,
                             next_retry: std::time::Instant::now(),
+                            last_start: std::time::Instant::now(),
                             spec: spec.clone(),
                             service_id: service_id.clone(),
                         });
+
+                    if reset_attempts_past_window(state, policy.window_secs) {
+                        tracing::info!(
+                            task = %task_id,
+                            window_secs = policy.window_secs,
+                            "agent ran past its restart window; attempt count reset"
+                        );
+                    }
 
                     if let Some(max) = policy.max_attempts {
                         if state.attempts >= max {
@@ -873,6 +900,7 @@ impl Supervisor {
                     }
 
                     state.attempts += 1;
+                    state.last_start = std::time::Instant::now();
                     let backoff_secs = policy.delay_secs * (1u64 << (state.attempts - 1).min(10));
                     state.next_retry =
                         std::time::Instant::now() + Duration::from_secs(backoff_secs);
@@ -1083,9 +1111,19 @@ impl Supervisor {
                     .or_insert_with(|| RestartState {
                         attempts: 0,
                         next_retry: std::time::Instant::now(),
+                        last_start: std::time::Instant::now(),
                         spec: spec.clone(),
                         service_id: service_id.clone(),
                     });
+
+                if reset_attempts_past_window(state, policy.window_secs) {
+                    tracing::info!(
+                        task = %task_id,
+                        exit_code = ?exit_code,
+                        window_secs = policy.window_secs,
+                        "task ran past its restart window; attempt count reset"
+                    );
+                }
 
                 if let Some(max) = policy.max_attempts {
                     if state.attempts >= max {
@@ -1109,6 +1147,7 @@ impl Supervisor {
                 }
 
                 state.attempts += 1;
+                state.last_start = std::time::Instant::now();
                 let attempt = state.attempts;
                 let backoff_secs = policy.delay_secs * (1u64 << (attempt - 1).min(10));
                 state.next_retry = std::time::Instant::now() + Duration::from_secs(backoff_secs);
@@ -1689,6 +1728,11 @@ impl Supervisor {
         let desired: HashSet<TaskId> = current.keys().cloned().collect();
         let mut start_backoff = self.start_backoff.lock().await;
         start_backoff.retain(|task_id, _| current.contains_key(task_id));
+        // A task that is no longer desired keeps no restart state (#257).
+        self.restart_states
+            .lock()
+            .await
+            .retain(|task_id, _| current.contains_key(task_id));
         let backing_off: HashSet<TaskId> = {
             let now = std::time::Instant::now();
             let restarts = self.restart_states.lock().await;
@@ -2470,6 +2514,7 @@ mod assignment_tests {
             condition: RestartCondition::Any,
             delay_secs: 0,
             max_attempts: None,
+            window_secs: None,
         };
         write_assignment(&bus, &crashing).await;
         assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
@@ -2489,6 +2534,129 @@ mod assignment_tests {
             vec!["crashing".to_string()]
         );
         assert_eq!(start_failures(&supervisor, "bad").await, Some(1));
+    }
+
+    /// Rewinds a task's recorded run start, as if its run had begun `by`
+    /// ago (#257 tests: a run longer than the window resets the count).
+    /// No-op before the task's first failure (no restart state yet).
+    async fn rewind_last_start(supervisor: &Supervisor, task_id: &str, by: Duration) {
+        let mut states = supervisor.restart_states.lock().await;
+        if let Some(state) = states.get_mut(task_id) {
+            state.last_start = state.last_start.checked_sub(by).unwrap_or(state.last_start);
+        }
+    }
+
+    async fn restart_attempts(supervisor: &Supervisor, task_id: &str) -> Option<u32> {
+        supervisor
+            .restart_states
+            .lock()
+            .await
+            .get(task_id)
+            .map(|s| s.attempts)
+    }
+
+    /// #257 AC: a run that lasts past the window resets the attempt count,
+    /// so with max_attempts 2 a third crash after a long run still restarts.
+    #[tokio::test]
+    async fn a_run_past_the_window_resets_the_attempt_count_257() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("flaky");
+        desired.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: Some(2),
+            window_secs: Some(60),
+        };
+        write_assignment(&bus, &desired).await;
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+
+        // Two quick crashes inside the window: attempts 1, then 2.
+        for expected in [1, 2] {
+            let container = runtime.list().await[0].id.clone();
+            runtime.mark_failed(&container);
+            assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+            assert_eq!(restart_attempts(&supervisor, "flaky").await, Some(expected));
+        }
+        // The next run outlasts the 60s window: the count resets, so this
+        // crash restarts (attempts back to 1) instead of hitting max 2.
+        rewind_last_start(&supervisor, "flaky", Duration::from_secs(86_400)).await;
+        let container = runtime.list().await[0].id.clone();
+        runtime.mark_failed(&container);
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+        assert_eq!(restart_attempts(&supervisor, "flaky").await, Some(1));
+        assert_eq!(actual_status(&bus, 7, "flaky").await.restarts, 3);
+        assert_eq!(
+            actual_status(&bus, 7, "flaky").await.state,
+            TaskActualState::Running
+        );
+    }
+
+    /// #257 AC: three crashes a day apart under max_attempts 3 keep
+    /// restarting — each run outlasted the window, resetting the count.
+    #[tokio::test]
+    async fn crashes_a_day_apart_keep_restarting_257() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("flaky");
+        desired.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: Some(3),
+            window_secs: Some(60),
+        };
+        write_assignment(&bus, &desired).await;
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+
+        for crash in 1..=3u32 {
+            rewind_last_start(&supervisor, "flaky", Duration::from_secs(86_400)).await;
+            let container = runtime.list().await[0].id.clone();
+            runtime.mark_failed(&container);
+            assert_eq!(
+                supervisor.reconcile_once().await.unwrap(),
+                1,
+                "crash {crash}"
+            );
+            assert_eq!(restart_attempts(&supervisor, "flaky").await, Some(1));
+            assert_eq!(actual_status(&bus, 7, "flaky").await.restarts, crash);
+        }
+        assert_eq!(
+            actual_status(&bus, 7, "flaky").await.state,
+            TaskActualState::Running
+        );
+    }
+
+    /// #257 AC: three crashes inside the window stop restarting once
+    /// max_attempts is reached — the count is not reset.
+    #[tokio::test]
+    async fn crashes_inside_the_window_stop_at_max_attempts_257() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut desired = assignment("flaky");
+        desired.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: Some(3),
+            window_secs: Some(3600),
+        };
+        write_assignment(&bus, &desired).await;
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+
+        for _ in 0..3 {
+            let container = runtime.list().await[0].id.clone();
+            runtime.mark_failed(&container);
+            assert_eq!(supervisor.reconcile_once().await.unwrap(), 1);
+        }
+        assert_eq!(actual_status(&bus, 7, "flaky").await.restarts, 3);
+        // A fourth crash is still inside the window: attempts 3 >= max 3,
+        // so no restart is scheduled, the task is failed for good and its
+        // restart state is dropped.
+        let container = runtime.list().await[0].id.clone();
+        runtime.mark_failed(&container);
+        assert_eq!(supervisor.reconcile_once().await.unwrap(), 0);
+        assert!(supervisor.running_tasks().await.is_empty());
+        assert_eq!(
+            actual_status(&bus, 7, "flaky").await.state,
+            TaskActualState::Failed
+        );
+        assert_eq!(restart_attempts(&supervisor, "flaky").await, None);
     }
 
     #[tokio::test]
@@ -2928,6 +3096,7 @@ mod assignment_tests {
             condition: RestartCondition::Any,
             delay_secs: 0,
             max_attempts: None,
+            window_secs: None,
         };
         let bytes = minga_state::codec::encode_wire(&desired).unwrap();
         bus.put_assignment(
@@ -2969,6 +3138,7 @@ mod assignment_tests {
             condition: RestartCondition::Any,
             delay_secs: 0,
             max_attempts: None,
+            window_secs: None,
         };
         desired.spec.healthcheck = Some(minga_state::types::Healthcheck {
             test: vec!["CMD".to_string(), "true".to_string()],
@@ -3756,12 +3926,14 @@ mod assignment_tests {
             condition: RestartCondition::Any,
             delay_secs: 0,
             max_attempts: None,
+            window_secs: None,
         };
         let mut crashed = assignment("crashed");
         crashed.spec.restart_policy = minga_state::types::RestartPolicy {
             condition: RestartCondition::Any,
             delay_secs: 0,
             max_attempts: None,
+            window_secs: None,
         };
         write_assignment(&bus, &logging).await;
         write_assignment(&bus, &crashed).await;
