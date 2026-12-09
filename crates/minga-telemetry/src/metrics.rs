@@ -49,6 +49,10 @@ pub struct Metrics {
 
     // Containerd gRPC metrics
     pub containerd_grpc_latency_seconds: HistogramVec,
+
+    // WireGuard mesh metrics
+    /// Peers the latest WireGuard apply refused; they are retried on a timer.
+    pub wireguard_peers_failed: Gauge,
 }
 
 impl Metrics {
@@ -182,6 +186,15 @@ impl Metrics {
             .register(Box::new(containerd_grpc_latency_seconds.clone()))
             .expect("register containerd_grpc_latency_seconds");
 
+        let wireguard_peers_failed = Gauge::new(
+            "minga_wireguard_peers_failed",
+            "WireGuard peers that failed to apply and await a retry",
+        )
+        .expect("minga_wireguard_peers_failed");
+        registry
+            .register(Box::new(wireguard_peers_failed.clone()))
+            .expect("register wireguard_peers_failed");
+
         let agent_usage_requests_total = CounterVec::new(
             prometheus::Opts::new(
                 "minga_agent_usage_requests_total",
@@ -259,6 +272,7 @@ impl Metrics {
             agent_usage_cost_micros_total,
             agent_usage_events_dropped_total,
             containerd_grpc_latency_seconds,
+            wireguard_peers_failed,
         }
     }
 
@@ -339,5 +353,16 @@ mod tests {
         assert!(!exposition.contains("customer="));
         assert!(!exposition.contains("request_id="));
         assert!(!exposition.contains("task_id="));
+    }
+
+    #[test]
+    fn wireguard_peers_failed_gauge_is_exposed() {
+        let metrics = Metrics::new();
+        metrics.wireguard_peers_failed.set(3.0);
+        let exposition = metrics.gather().unwrap();
+        assert!(exposition.contains("minga_wireguard_peers_failed 3"));
+        metrics.wireguard_peers_failed.set(0.0);
+        let exposition = metrics.gather().unwrap();
+        assert!(exposition.contains("minga_wireguard_peers_failed 0"));
     }
 }
