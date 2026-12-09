@@ -59,10 +59,10 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   apply-rules-gate:
     # ADR 0009 §2, #243: an apply refusal that changes what an earlier
@@ -81,6 +81,24 @@ jobs:
 
       - name: Check apply refusals are level-gated
         run: sh scripts/check-apply-rules-gate.sh "origin/${{ github.base_ref }}" HEAD
+
+  deny:
+    name: cargo-deny (advisories, licenses, sources, bans)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+
+      - name: Run cargo deny check
+        run: cargo deny check
 
   nats:
     name: NATS suites (never silently skipped)
@@ -132,7 +150,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: NATS integration suites (fail closed)
-        run: cargo test -p minga-bus
+        run: cargo test -p minga-bus --locked
 
   nats-upgrade:
     name: NATS store upgrade 2.10.22 to ${{ matrix.nats-version }} (plan 14-04)
@@ -250,7 +268,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Daemon-backed suites (fail closed when the daemon is absent)
-        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_CONTAINERD=1 cargo test -p minga-node --test containerd --test containerd_client --test containerd_pull --test containerd_stall
+        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_CONTAINERD=1 cargo test -p minga-node --locked --test containerd --test containerd_client --test containerd_pull --test containerd_stall
 
   netns:
     name: Overlay network paths on a real kernel (never silently skipped)
@@ -273,4 +291,4 @@ jobs:
           sudo modprobe wireguard
           sudo modprobe br_netfilter
       - name: Network-namespace suite (fails closed when it cannot run)
-        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_NETNS=1 cargo test -p minga-node --test netns --test wireguard_netns -- --nocapture
+        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_NETNS=1 cargo test -p minga-node --locked --test netns --test wireguard_netns -- --nocapture
