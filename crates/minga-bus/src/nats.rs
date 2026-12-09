@@ -657,6 +657,29 @@ impl NatsBus {
         if self.ensured_tenants.lock().unwrap().contains(tenant_id) {
             return Ok(());
         }
+        // On a freshly formed cluster a stream answers `503 no responders`
+        // until it has elected a leader (#284). A manager that starts in
+        // that window retries instead of failing, like `ensure_replicas`.
+        const MAX_ATTEMPTS: u32 = 20; // 20 × 500ms = 10s
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.ensure_tenant_resources_once(tenant_id).await {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < MAX_ATTEMPTS && is_stream_leaderless(&e) => {
+                    tracing::debug!(
+                        attempt,
+                        tenant_id,
+                        error = %e,
+                        "stream leader not elected yet; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("loop returns on success or final failure")
+    }
+
+    async fn ensure_tenant_resources_once(&self, tenant_id: &str) -> Result<()> {
         // Provisioning needs a tenant that is not being deleted, and no
         // other incarnation's claim to change. A tenant with no marker (from
         // before markers, or a stale write after a delete) gets generation 0.
@@ -2971,6 +2994,13 @@ async fn reject(client: &Client, msg: &jetstream::Message, topic: &str, err: &Bu
 fn validate_tenant_id(tenant_id: &str) -> Result<()> {
     minga_state::types::Tenant::validate_id(tenant_id)
         .map_err(|error| BusError::Other(format!("invalid tenant ID: {error}")))
+}
+
+/// Whether `error` is the transient answer of a stream whose leader is not
+/// elected yet — `503 no responders` (#284) — rather than a real failure.
+fn is_stream_leaderless(error: &BusError) -> bool {
+    let text = error.to_string();
+    text.contains("503") && text.contains("no responders")
 }
 
 #[cfg(test)]
