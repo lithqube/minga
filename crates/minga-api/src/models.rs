@@ -15,7 +15,22 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Deserializes an explicit JSON `null` as the field type's default value.
+///
+/// The Docker CLI serializes nil Go maps and slices as `null` (its request
+/// types omit `omitempty` on fields like `Options`), so a map or list field
+/// carrying `#[serde(default)]` must also accept `null`. A wrong type — e.g.
+/// a string where a map is expected — is still refused, because `Option<T>`
+/// only accepts `null` or a valid `T`.
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 // ---------------------------------------------------------------------------
 // Common
@@ -51,7 +66,11 @@ pub struct Version {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub Platform: PlatformInfo,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Components: Vec<ComponentVersion>,
     pub Version: String,
     pub ApiVersion: String,
@@ -149,11 +168,23 @@ pub struct PluginInfo {
 /// Used in `SystemInfo.Plugins`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginsInfo {
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Volume: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Network: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Authorization: Vec<String>,
 }
 
@@ -203,7 +234,11 @@ pub struct ClusterInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterSpec {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     pub Orchestration: OrchestrationSpec,
     pub Raft: RaftSpec,
@@ -247,7 +282,11 @@ pub struct DispatcherSpec {
 pub struct CAConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub NodeCertExpiry: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub ExternalCAs: Vec<ExternalCA>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub SigningCACert: Option<String>,
@@ -263,7 +302,11 @@ pub struct ExternalCA {
     pub URL: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Options: Option<HashMap<String, String>>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub CACert: Vec<u8>,
 }
 
@@ -282,7 +325,11 @@ pub struct EncryptionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Driver {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Options: HashMap<String, String>,
 }
 
@@ -310,7 +357,11 @@ pub struct Node {
 pub struct NodeSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Name: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     pub Role: String,
     pub Availability: String,
@@ -339,7 +390,11 @@ pub struct NodeResources {
     pub NanoCPUs: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub MemoryBytes: Option<i64>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub GenericResources: HashMap<String, Vec<GenericResource>>,
 }
 
@@ -366,9 +421,17 @@ pub struct DiscreteGenericResource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineDescription {
     pub EngineVersion: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Plugins: Vec<PluginInfo>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
 }
 
@@ -494,7 +557,11 @@ pub struct NodeUpdateQuery {
 pub struct ServiceSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Name: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     pub TaskTemplate: TaskTemplate,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -503,7 +570,11 @@ pub struct ServiceSpec {
     pub UpdateConfig: Option<UpdateConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub RollbackConfig: Option<UpdateConfig>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Networks: Vec<ServiceNetwork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub EndpointSpec: Option<EndpointSpec>,
@@ -517,7 +588,11 @@ pub struct TaskTemplate {
     pub Resources: Option<Resources>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub RestartPolicy: Option<RestartPolicy>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Networks: Vec<ServiceNetwork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub LogDriver: Option<Driver>,
@@ -527,26 +602,50 @@ pub struct TaskTemplate {
     pub Runtime: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub Placement: Option<Placement>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Platforms: Vec<Platform>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContainerSpec {
     pub Image: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Env: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Command: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Hostname: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Mounts: Vec<Mount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub User: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Privileges: Option<Privileges>,
@@ -584,7 +683,11 @@ pub struct ContainerSpec {
     pub OomScoreAdj: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub Healthcheck: Option<Healthcheck>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub StopGracePeriod: Option<u64>,
@@ -627,7 +730,11 @@ pub struct BindOptions {
 pub struct VolumeOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub NoCopy: Option<bool>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub DriverConfig: Option<Driver>,
@@ -732,7 +839,11 @@ pub struct SELinuxContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Healthcheck {
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Test: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Interval: Option<u64>,
@@ -804,9 +915,17 @@ pub struct RestartPolicy {
 pub struct ServiceNetwork {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Target: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Aliases: Vec<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub DriverOpts: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub IPv4Address: Option<String>,
@@ -859,7 +978,11 @@ pub struct UpdateConfig {
 pub struct EndpointSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Mode: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Ports: Vec<PortConfig>,
 }
 
@@ -890,7 +1013,11 @@ pub struct Service {
     pub Endpoint: Option<Endpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub UpdateStatus: Option<UpdateStatus>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub TaskList: Vec<Task>,
 }
 
@@ -898,7 +1025,11 @@ pub struct Service {
 pub struct Endpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Spec: Option<EndpointSpec>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Ports: Vec<PortConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub VirtualIPs: Option<Vec<EndpointVirtualIP>>,
@@ -964,7 +1095,11 @@ pub struct Task {
     pub UpdatedAt: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Name: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     pub Spec: TaskSpec,
     pub ServiceID: String,
@@ -975,7 +1110,11 @@ pub struct Task {
     pub AssignedGenericResources: Option<Vec<GenericResource>>,
     pub Status: TaskStatus,
     pub DesiredState: String,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub NetworksAttachments: Vec<NetworkAttachment>,
     /// Minga extension, not in the Docker API: how often the task was
     /// restarted. Docker clients ignore unknown fields.
@@ -1008,7 +1147,11 @@ pub struct TaskSpec {
     pub Resources: Option<Resources>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub RestartPolicy: Option<RestartPolicy>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Networks: Vec<ServiceNetwork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub LogDriver: Option<Driver>,
@@ -1018,15 +1161,27 @@ pub struct TaskSpec {
     pub Runtime: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub Placement: Option<Placement>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Platforms: Vec<Platform>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Placement {
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Constraints: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Preferences: Vec<PlacementPreference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Platforms: Option<Vec<Platform>>,
@@ -1099,9 +1254,17 @@ pub struct NetworkCreateRequest {
     pub Attachable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Ingress: Option<bool>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Options: HashMap<String, String>,
 }
 
@@ -1109,9 +1272,17 @@ pub struct NetworkCreateRequest {
 pub struct IPAM {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Driver: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Config: Vec<IPAMConfig>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Options: HashMap<String, String>,
 }
 
@@ -1123,7 +1294,11 @@ pub struct IPAMConfig {
     pub IPRange: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Gateway: Option<String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub AuxiliaryAddresses: HashMap<String, String>,
 }
 
@@ -1149,11 +1324,23 @@ pub struct NetworkResource {
     pub Internal: bool,
     pub Attachable: bool,
     pub Ingress: bool,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Options: HashMap<String, String>,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Containers: HashMap<String, NetworkContainer>,
 }
 
@@ -1189,7 +1376,11 @@ pub struct NetworkListQuery {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecretSpec {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub Data: String,
@@ -1215,7 +1406,11 @@ pub struct Secret {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecretSpecResponse {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Templating: Option<Driver>,
@@ -1244,7 +1439,11 @@ pub struct SecretListQuery {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigSpec {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     pub Data: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1269,7 +1468,11 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigSpecResponse {
     pub Name: String,
-    #[serde(skip_serializing_if = "HashMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "HashMap::is_empty",
+        default,
+        deserialize_with = "null_default"
+    )]
     pub Labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub Templating: Option<Driver>,
@@ -1538,6 +1741,69 @@ mod tests {
         let ipam = req.IPAM.unwrap();
         assert_eq!(ipam.Config.len(), 1);
         assert_eq!(ipam.Config[0].Subnet.as_deref(), Some("10.100.0.0/24"));
+    }
+
+    /// Body captured from Docker CLI 29.8.2 `docker stack deploy`: Go's
+    /// `types.NetworkCreateRequest` has no `omitempty` on `Options`, and a
+    /// nil `IPAM.Config`/`IPAM.Options` also serialize as `null`.
+    #[test]
+    fn network_create_deserialize_docker_cli_null_fields() {
+        let json = r#"{
+            "Name": "mystack_default",
+            "CheckDuplicate": true,
+            "Driver": "overlay",
+            "EnableIPv6": false,
+            "IPAM": {
+                "Driver": "default",
+                "Config": null,
+                "Options": null
+            },
+            "Internal": false,
+            "Attachable": true,
+            "Ingress": false,
+            "Labels": {"com.docker.stack.namespace": "mystack"},
+            "Options": null
+        }"#;
+        let req: NetworkCreateRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.Name, "mystack_default");
+        assert!(req.Options.is_empty());
+        assert_eq!(
+            req.Labels
+                .get("com.docker.stack.namespace")
+                .map(String::as_str),
+            Some("mystack")
+        );
+        let ipam = req.IPAM.unwrap();
+        assert!(ipam.Config.is_empty());
+        assert!(ipam.Options.is_empty());
+    }
+
+    /// An IPAM config entry the CLI sends with a nil `AuxiliaryAddresses`.
+    #[test]
+    fn network_create_deserialize_null_auxiliary_addresses() {
+        let json = r#"{
+            "Name": "mystack_default",
+            "IPAM": {
+                "Driver": "default",
+                "Config": [{"Subnet": "10.100.0.0/24", "AuxiliaryAddresses": null}],
+                "Options": null
+            },
+            "Options": null
+        }"#;
+        let req: NetworkCreateRequest = serde_json::from_str(json).unwrap();
+        let ipam = req.IPAM.unwrap();
+        assert_eq!(ipam.Config.len(), 1);
+        assert!(ipam.Config[0].AuxiliaryAddresses.is_empty());
+        assert!(req.Options.is_empty());
+    }
+
+    /// A wrong type is still refused: `null_default` only maps `null` to
+    /// the default, it does not accept arbitrary JSON.
+    #[test]
+    fn network_create_deserialize_rejects_wrong_type_for_options() {
+        let json = r#"{"Name": "mystack_default", "Options": "not-a-map"}"#;
+        let result: Result<NetworkCreateRequest, _> = serde_json::from_str(json);
+        assert!(result.is_err());
     }
 
     #[test]
