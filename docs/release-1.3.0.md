@@ -620,6 +620,15 @@ Limits that are documented rather than open issues:
   replica.
 - **WASM agents.** Capability grants are validated, but WASI host imports are
   not linked, so grants are not yet enforced in the sandbox.
+- **Subnet-overlap 409 reveals other tenants' networks (#254).** Creating a
+  network with an explicit subnet that overlaps any existing cluster network
+  answers 409 `network subnet overlaps an existing cluster network`, so a
+  tenant can sweep the overlay supernet and learn which subnets other tenants
+  use, and from the count how many networks they have. Subnets stay unique
+  across the cluster because relay routing needs one cluster-unique address
+  per task. Known cross-tenant leak, accepted for 1.3.0 and documented in
+  [ADR 0008](adr/0008-multi-tenancy.md); per-tenant allocation ranges, which
+  remove the oracle, are the 1.4 follow-up [#379](https://github.com/lithqube/minga/issues/379).
 
 ## Verification
 
