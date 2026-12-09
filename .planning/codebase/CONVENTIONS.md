@@ -1,102 +1,57 @@
-# Coding Conventions
+# Coding Conventions — Minga
 
-**Analysis Date:** 2026-11-29
+Mapped 2026-12-09 from HEAD `f4ba5bd33a92e7d564cbeec2b555cff385f277da`. Sources: `AGENTS.md`, `CONTRIBUTING.md`, root `Cargo.toml`, `rust-toolchain.toml`, `.github/workflows/ci.yml`, and representative files across all 12 crates in `crates/`.
+
+## Project Shape
+
+- Cargo workspace, resolver `2`, edition 2021, `rust-version = "1.97"` (root `Cargo.toml`). Toolchain pinned to `stable` with `rustfmt` + `clippy` components (`rust-toolchain.toml`).
+- One crate per domain under `crates/`: `minga-cli`, `minga-ctl`, `minga-api`, `minga-bus`, `minga-compose`, `minga-state`, `minga-scheduler`, `minga-node`, `minga-net`, `minga-sandbox`, `minga-egress`, `minga-telemetry`. Shared dependency versions live only in root `[workspace.dependencies]` — per-crate version pins are discouraged (`CONTRIBUTING.md`).
+- `minga-cli` holds the `minga` binary (clap `derive` CLI in `crates/minga-cli/src/main.rs`) plus the NATS sidecar; `minga-ctl` is the separate control-plane CLI with `src/cmd/` subcommand modules.
 
 ## Naming Patterns
 
-**Files:**
-- snake_case module files: `crates/minga-scheduler/src/netassign.rs`, `crates/minga-node/src/supervisor.rs`
-- Crates are `minga-<area>` under `crates/` (`minga-api`, `minga-bus`, `minga-state`, ...)
-- Integration test files name the subsystem or scenario: `crates/minga-bus/tests/nats_tls.rs`, `crates/minga-cli/tests/deploy_e2e.rs`
-
-**Functions:**
-- snake_case, verb-first (`upsert_node`, `create_tenant`, `nats_url`)
-- Test fns describe behaviour, no `test_` prefix: `budget_new`, `budget_consume` (`crates/minga-egress/src/budget.rs`)
-
-**Variables:**
-- snake_case; `_`-prefixed fields hold RAII guards kept alive for drop (`_server`, `_lock`, `_container` in `crates/minga-bus/tests/nats_integration.rs`)
-
-**Types:**
-- UpperCamelCase; error enums named `<Area>Error` (`ApiError`, `SupervisorError`, `WgError`, `NetAssignError`, `SandboxError`)
+- **Files/modules**: `snake_case` (`crates/minga-state/src/state_machine.rs`, `crates/minga-bus/src/subjects.rs`). One concern per file; `error.rs` per crate holds the crate's error enum.
+- **Types**: `PascalCase` — structs/enums (`StateError`, `LoadOptions`, `MockRuntime`), traits (`Runtime` in `crates/minga-node/src/runtime.rs`, `EventBus` in `crates/minga-bus/src/lib.rs`).
+- **Functions/variables**: `snake_case`. Constructors/helpers on error types are short free-standing helpers or `pub(crate) fn invalid(...)` builders (e.g. `ComposeError::invalid` in `crates/minga-compose/src/error.rs`).
+- **Constants**: `SCREAMING_SNAKE_CASE` (`DEFAULT_NETWORK`, `AGENT_EXTENSION_KEY`, `EGRESS_EXTENSION_KEY` in `crates/minga-compose/src/lib.rs`).
+- **Bus subjects / KV keys**: builder functions returning dotted strings, e.g. `node_status("acme", 1)` → `minga.acme.node.1.status` (`crates/minga-bus/src/subjects.rs`). Tenant is always a path segment.
+- **Tests**: `snake_case` descriptive names, e.g. `wordpress_tutorial_stack`, `nats_connect_creates_streams`, `worker_acl_is_tenant_and_node_scoped`.
+- **CLI**: clap derive — subcommands as enum variants with doc comments that become help text (`crates/minga-cli/src/main.rs`); flags use `#[arg(long, env = "MINGA_API_URL", default_value = ...)]`.
 
 ## Code Style
 
-**Formatting:**
-- rustfmt defaults (no `rustfmt.toml`); toolchain pinned to stable with rustfmt+clippy in `rust-toolchain.toml`
-- CI enforces `cargo fmt --all --check` (`.github/workflows/ci.yml`)
-
-**Linting:**
-- `cargo clippy --all-targets -- -D warnings` (CI + pre-commit per `AGENTS.md`). No `clippy.toml`, no crate-level `#![deny]` attributes; warnings are errors via the flag.
-- Any `unsafe` block needs a `// SAFETY:` comment (`AGENTS.md`).
-
-## Import Organization
-
-**Order:**
-1. `std::` imports
-2. External crates (`futures`, `tokio`, ...)
-3. Workspace crates (`minga_bus::...`) and `crate::`/`super::`
-
-Groups separated by a blank line (see `crates/minga-bus/tests/nats_integration.rs`).
-
-**Path Aliases:**
-- None. Shared dependency versions live in root `Cargo.toml` `[workspace.dependencies]`; crates use `dep = { workspace = true }`.
+- **Formatting**: `cargo fmt --all` is mandatory; CI runs `cargo fmt --all --check`. No `rustfmt.toml` — default rustfmt settings.
+- **Linting**: `cargo clippy --all-targets -- -D warnings` — zero warnings allowed, enforced in CI (`.github/workflows/ci.yml`, `quality` job). No workspace `[lints]` table; targeted `#[allow(...)]` / `#[cfg_attr(not(target_os = "linux"), allow(dead_code))]` attributes are used sparingly (e.g. `crates/minga-cli/src/main.rs:691`).
+- **Imports**: grouped `std`, then external crates, then crate-local — standard rustfmt ordering.
+- **Module docs**: every lib starts with `//!` explaining the module's role and pipeline (e.g. `crates/minga-compose/src/lib.rs`).
+- **Error enums**: `thiserror` v2 derive (`#[derive(Debug, Error)]`, `#[error("...")]` with format args like `{path}: unknown key `{key}``). `#[from]` for wrapped sources (`Io(#[from] std::io::Error)` in `crates/minga-state/src/error.rs`). Multi-error collection via a newtype like `Errors(pub Vec<ComposeError>)` that implements `Display`/`Error` and `From<ComposeError>`.
 
 ## Error Handling
 
-**Patterns:**
-- Library crates define typed errors with `thiserror` (v2):
-```rust
-#[derive(Debug, thiserror::Error)]
-pub enum ApiError {
-    #[error("{0}")]
-    BadRequest(String),
-    #[error("{0}")]
-    NotFound(String),
-    ...
-}
-```
-  (`crates/minga-api/src/error.rs`, which maps variants to HTTP status codes and Docker-compatible `{"message": ...}` bodies.)
-- `anyhow` is a dependency only of `crates/minga-net` and `crates/minga-state`; prefer a typed `thiserror` enum for new public APIs.
-- Fail loudly, never skip: unknown compose keys are errors, unsupported features are refused (e.g. internal networks, commit a7a2858).
-- Cross-tenant references return 404 (`ApiError::NotFound`), never 403 (`docs/adr/0008-multi-tenancy.md`).
-- In tests, `expect("why")` / `unwrap_or_else(|e| panic!("... {e}"))` with context.
+- Functions that can fail return `Result`; "no silent failures" is an explicit architecture principle (`CONTRIBUTING.md` principle 5). No `let _ =` or `.ok()` without a comment justifying it.
+- Crate-local error enums via `thiserror`; `anyhow` is available in the workspace deps for top-level binary code. Errors carry structured context (paths, IDs) and, for tenancy, deliberately vague messages that never reveal another tenant's data (see `NameInUse` / `SubnetOverlap` in `crates/minga-state/src/error.rs`).
+- Compose loading reports *all* problems at once (`Errors` collection) instead of failing on the first.
+- **Unsafe**: rare — 13 `unsafe` blocks workspace-wide, each with a `// SAFETY:` comment (10 SAFETY markers found); `AGENTS.md` requires the `unsafe-checker` skill plus justification for any unsafe/FFI change.
+- **Panics**: `unwrap()`/`expect()` appear only inside `#[cfg(test)]` modules in `src/` (e.g. `crates/minga-bus/src/subjects.rs` tests); production code propagates `Result`.
 
-## Logging
+## Module / Pattern Conventions
 
-**Framework:** `tracing`
+- Library-first: each crate exposes `lib.rs` with `mod` declarations and selective `pub use` re-exports (see `crates/minga-compose/src/lib.rs`); binaries (`main.rs`) are thin.
+- Trait-based seams for testability: `EventBus` trait with `MemoryBus` (in-memory) and `NatsBus` implementations (`crates/minga-bus/src/{lib,memory,nats}.rs`); `Runtime` trait with a production containerd impl and `MockRuntime` for tests (`crates/minga-node/src/runtime.rs`).
+- Architecture invariants (from `AGENTS.md` / ADR 0001): hot path stays in Rust, no FFI language mixing; only desired state + placement go through Raft, telemetry goes through JetStream; Compose files deploy unchanged — unknown keys fail loudly; multi-tenancy on every bus subject, key, and endpoint.
+- Async: tokio (`features = ["full"]`), `async-trait` for trait async methods, `tracing` for logs.
 
-**Patterns:**
-- Structured fields, not interpolation: `tracing::warn!(tenant = tenant_id, %error, "skipping malformed usage record");` (`crates/minga-bus/src/nats.rs`)
-- Always include the tenant field where a tenant is in scope.
+## Documentation Style
 
-## Comments
+- `///` doc comments on all public items (2233 `///` lines across `src/`); `//!` module headers describing purpose and pipeline.
+- Complex logic gets a comment explaining *why*, not *what* (`CONTRIBUTING.md`).
+- ADRs in `docs/adr/` for non-obvious design decisions; deviating code must update the ADR's Implementation status in the same PR.
+- `docs/` holds user-facing guides (architecture, cli, networking, troubleshooting, topologies, release notes).
 
-**When to Comment:**
-- Explain why, briefly. Tie workarounds to issue numbers (`#206`, `plan 14-04`).
+## Git Conventions
 
-**Doc comments:**
-- Every crate has a `//!` header describing purpose and architecture (`crates/minga-state/src/lib.rs`), often with a `no_run` doctest example.
-- Public items get `///` docs; integration test files start with `//!` stating prerequisites and the exact run command.
-
-## Function Design
-
-**Size:** No enforced limit; keep hot-path code (per packet/request/sandbox) in Rust, no FFI (`docs/adr/0001-language-split.md`).
-
-**Parameters:** Concrete types; async via `tokio`.
-
-**Return Values:** `Result<T, <Crate>Error>`; `Option` for "not available" in test helpers.
-
-## Module Design
-
-**Exports:** Crate root re-exports main types (`minga_bus::{EventBus, LogEntry, NatsBus}`, `minga_state::StateStore`).
-
-**Barrel Files:** `lib.rs` acts as the barrel; no separate `prelude`.
-
-**Architecture rules that shape code:**
-- Only desired state and placement go through Raft (`minga-state`); heartbeats, task status, run steps go through JetStream (`minga-bus`).
-- Every bus subject and key carries the tenant id.
-- Commits/PR titles: `type(scope): subject` (e.g. `fix(state): ... (#241)`).
-
----
-
-*Convention analysis: 2026-11-29*
+- Commit and PR titles: `type(scope): subject` — e.g. `fix(bus): fence generation-0 tenants by exact generation (#252) (#345)`, `feat(agent): Phase 16 agent-ready operations (#114)` (`AGENTS.md` overrides the emoji super-board format). Observed types: `feat`, `fix`, `docs`, `test`, `chore`, `security`.
+- First line imperative mood, ≤ 72 chars (`CONTRIBUTING.md`); body explains *why* when not obvious. One logical change per commit.
+- AI-assistant use must be disclosed with a co-author trailer, e.g. `Generated by Mistral Vibe.` / `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>`.
+- Quality gate before every commit: `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (per-crate `cargo test -p <crate>` during lane work; `cargo test --workspace` at the merge gate).
+- PRs are squash-merged to `main`; link issues with `Closes #123`; CI must be green before review.

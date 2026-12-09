@@ -216,6 +216,17 @@ const START_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// Consecutive UNKNOWN state reads after which a task is reported failed.
 const UNKNOWN_PASSES_BEFORE_FAILED: u32 = 5;
 
+/// Why a restart pass treated a tracked task as terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Termination {
+    /// The runtime reported an exit (with an exit code when it has one).
+    Exited,
+    /// The runtime kept answering UNKNOWN until the pass budget ran out.
+    Unknown,
+    /// The task is gone from the runtime (containerd `NotFound`).
+    Gone,
+}
+
 /// Failed assigned starts for one task, cleared by a successful start.
 #[derive(Debug, Clone, Copy)]
 struct StartBackoff {
@@ -760,22 +771,34 @@ impl Supervisor {
         let running = self.running.lock().await;
         let mut unknown_passes = self.unknown_passes.lock().await;
         unknown_passes.retain(|task_id, _| running.contains_key(task_id));
-        let mut terminated: Vec<(TaskId, String, bool)> = Vec::new();
+        let mut terminated: Vec<(TaskId, String, Termination)> = Vec::new();
         for (task_id, container_id) in running.iter() {
             match self.runtime.state(container_id).await {
-                Some(state) if state.status == ContainerStatus::Unknown => {
+                Ok(Some(state)) if state.status == ContainerStatus::Unknown => {
                     let passes = unknown_passes.entry(task_id.clone()).or_insert(0);
                     *passes += 1;
                     if *passes >= UNKNOWN_PASSES_BEFORE_FAILED {
                         unknown_passes.remove(task_id);
-                        terminated.push((task_id.clone(), container_id.clone(), true));
+                        terminated.push((
+                            task_id.clone(),
+                            container_id.clone(),
+                            Termination::Unknown,
+                        ));
                     }
                 }
-                Some(state) if state.status.is_terminated() => {
+                Ok(Some(state)) if state.status.is_terminated() => {
                     unknown_passes.remove(task_id);
-                    terminated.push((task_id.clone(), container_id.clone(), false));
+                    terminated.push((task_id.clone(), container_id.clone(), Termination::Exited));
                 }
-                _ => {
+                // The runtime no longer has the task (containerd NotFound):
+                // a definite end. Report it as failed and restart per policy
+                // instead of leaving it Running forever.
+                Ok(None) => {
+                    unknown_passes.remove(task_id);
+                    terminated.push((task_id.clone(), container_id.clone(), Termination::Gone));
+                }
+                // A transient read error is not an end; read again next pass.
+                Err(_) | Ok(Some(_)) => {
                     unknown_passes.remove(task_id);
                 }
             }
@@ -783,8 +806,8 @@ impl Supervisor {
         drop(unknown_passes);
         drop(running);
 
-        for (task_id, container_id, unknown) in terminated {
-            if unknown {
+        for (task_id, container_id, cause) in terminated {
+            if matches!(cause, Termination::Unknown) {
                 self.gave_up_unknown.lock().await.insert(task_id.clone());
             }
             // Remove the terminated container from tracking and clean it up.
@@ -794,14 +817,17 @@ impl Supervisor {
 
             // Capture the exit code BEFORE stopping: `stop()` deletes the
             // task, which would discard the exit status we need to decide
-            // whether the restart policy applies.
-            let exit_code = if unknown {
-                None
-            } else {
-                self.runtime
+            // whether the restart policy applies. A task gone from the
+            // runtime has no exit code left to read.
+            let exit_code = match cause {
+                Termination::Exited => self
+                    .runtime
                     .state(&container_id)
                     .await
-                    .and_then(|s| s.exit_code)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.exit_code),
+                Termination::Unknown | Termination::Gone => None,
             };
 
             // Drain any output written since the last stream_logs pass before
@@ -851,13 +877,16 @@ impl Supervisor {
                     .and_then(|status| status.last_error),
                 None => None,
             };
-            let failure = if unknown {
-                Failure {
+            let failure = match cause {
+                Termination::Unknown => Failure {
                     error: failure::STATE_UNKNOWN.to_string(),
                     exit_code: None,
-                }
-            } else {
-                failure::exit(exit_code, prior_error.as_deref())
+                },
+                Termination::Gone => Failure {
+                    error: failure::TASK_GONE.to_string(),
+                    exit_code: None,
+                },
+                Termination::Exited => failure::exit(exit_code, prior_error.as_deref()),
             };
             let (spec, service_id) = match assignment {
                 Some(assignment) => (assignment.spec, assignment.service_id),

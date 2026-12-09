@@ -1819,12 +1819,25 @@ impl Runtime for ContainerdRuntime {
     }
 
     async fn status(&self, container_id: &str) -> Option<ContainerStatus> {
-        self.state(container_id).await.map(|s| s.status)
+        self.state(container_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.status)
     }
 
-    async fn state(&self, container_id: &str) -> Option<ContainerState> {
+    async fn state(&self, container_id: &str) -> Result<Option<ContainerState>, RuntimeError> {
         let mut client = self.client.clone();
-        client.get_task(container_id).await.ok().map(process_state)
+        match client.get_task(container_id).await {
+            Ok(process) => Ok(Some(process_state(process))),
+            // containerd answers NotFound when the task is gone for good
+            // (e.g. deleted with `ctr task delete`): a definite end, not a
+            // read failure.
+            Err(e) if is_missing(&e) || matches!(e, ClientError::TaskNotFound(_)) => Ok(None),
+            // Anything else (timeout, unavailable, ...) is transient: the
+            // task may still exist, so it is not reported gone.
+            Err(e) => Err(RuntimeError::Other(format!("state of {container_id}: {e}"))),
+        }
     }
 
     async fn exec(

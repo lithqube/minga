@@ -19,6 +19,10 @@ pub(crate) const HEALTHCHECK_KILL: &str = "healthcheck failed; container killed"
 /// Reason recorded when containerd keeps reporting a task's state as UNKNOWN.
 pub(crate) const STATE_UNKNOWN: &str = "containerd state unknown";
 
+/// Reason recorded when a tracked task's container is no longer in the
+/// runtime — deleted out from under the node (e.g. `ctr task delete`).
+pub(crate) const TASK_GONE: &str = "task missing from containerd";
+
 /// Why a task ended or failed to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {
