@@ -142,6 +142,19 @@ host above may run it; it is the only in-place path this candidate offers:
    `grep -l -e "minga api" -e "MINGA_ROLE=api" /etc/systemd/system/*.service /etc/minga/*.env`,
    since the shipped unit takes its role from `MINGA_ROLE`.
 
+**Binaries-only upgraders must replace the systemd unit.** A 1.2.0 unit
+keeps the old `ExecStart` path and flags, and a 1.3.0 binary at a different
+path (or given the old `--bind`) refuses to start, so the unit fails on
+every start. `install.sh --with-systemd` now writes the unit with
+`ExecStart` pointing at the binary it installed, so after updating only the
+binaries rerun `install.sh --with-systemd` (or copy `minga.service` from the
+new archive and point `ExecStart` at your binary), then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart minga
+```
+
 **Adding a manager afterwards** is safe once the upgraded manager has started
 once on 1.3.0 (`v1.3.0-rc.3` or later) and purged its old log. After that first
 start it snapshots its state and purges every Raft log entry an earlier build
