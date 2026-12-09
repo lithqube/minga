@@ -400,7 +400,9 @@ fn registration_changed(node: &ClusterNode, identity: &NodeIdentity) -> bool {
     let wireguard_changed = identity.wg_public_key.as_ref().is_some_and(|key| {
         node.wg_public_key.as_ref() != Some(key) || node.wg_endpoint != identity.wg_endpoint
     });
-    wireguard_changed || node.reserved_ports != identity.reserved_ports
+    wireguard_changed
+        || node.reserved_ports != identity.reserved_ports
+        || node.role != identity.role
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +581,13 @@ async fn queue_node_registration_with_join(
         (minga_state::types::DEFAULT_TENANT_ID.to_owned(), None)
     };
     identity.tenant_id = tenant_id.clone();
+    // The lease is self-asserted: a node's role comes from the Raft voter
+    // set, never from the lease payload (#253).
+    identity.role = if store.manager_voters().await.contains(&node_id) {
+        NodeRole::Manager
+    } else {
+        NodeRole::Worker
+    };
     let already_joined = joined_tenant.is_some();
     // After the node record committed, the deadline was cleared; a renewal
     // replacing the entry must not restore it while the status writes retry.
@@ -711,6 +720,7 @@ async fn register_pending_nodes_with_join(
                         node.wg_endpoint = identity.wg_endpoint.clone();
                     }
                     node.reserved_ports = identity.reserved_ports.clone();
+                    node.role = identity.role;
                     if let Err(error) = store.upsert_node(node).await {
                         tracing::warn!(node_id, error = %error, "cannot update node registration");
                         continue;
@@ -1659,5 +1669,139 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(joined, HashMap::from([(2, "acme".to_string())]));
+    }
+
+    #[tokio::test]
+    async fn lease_claimed_role_is_replaced_by_the_voter_set() {
+        let (store, _dir) = store().await;
+        wait_for_leader(&store).await;
+        let bus = minga_bus::MemoryBus::with_lease_ttl(Duration::from_secs(5));
+        let mut stream = bus.watch_leases().await.unwrap();
+        let mut registered = load_registered_nodes(&store, bus.as_ref()).await.unwrap();
+        let mut pending = HashMap::new();
+
+        // Node 2 is not a Raft voter: its lease claiming Manager must not stick.
+        let mut forged = identity(2);
+        forged.role = NodeRole::Manager;
+        forged.wg_public_key = Some(KEY_B.into());
+        let event = publish(&bus, &mut stream, &forged).await;
+        queue_node_registration(&store, event, &mut registered, &mut pending).await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        assert_eq!(
+            store.get_node(2).await.unwrap().unwrap().role,
+            NodeRole::Worker
+        );
+
+        // A renewal repeating the forged claim still changes nothing.
+        let event = publish(&bus, &mut stream, &forged).await;
+        queue_node_registration(&store, event, &mut registered, &mut pending).await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        assert_eq!(
+            store.get_node(2).await.unwrap().unwrap().role,
+            NodeRole::Worker
+        );
+
+        // Node 1 is this store's only voter: a lease claiming Worker still
+        // registers it as a manager.
+        let own = identity(1);
+        assert_eq!(own.role, NodeRole::Worker);
+        let event = publish(&bus, &mut stream, &own).await;
+        queue_node_registration(&store, event, &mut registered, &mut pending).await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        assert_eq!(
+            store.get_node(1).await.unwrap().unwrap().role,
+            NodeRole::Manager
+        );
+    }
+
+    const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+
+    /// A lease claiming `role: Manager` for a non-voter must leave the node
+    /// a worker, so the scheduler peers it with its own tenant only (#253).
+    #[tokio::test]
+    async fn forged_manager_lease_gets_only_its_own_tenants_peers() {
+        let (store, _dir) = store().await;
+        wait_for_leader(&store).await;
+        let bus = minga_bus::MemoryBus::with_lease_ttl(Duration::from_secs(30));
+        let mut stream = bus.watch_leases().await.unwrap();
+        let mut registered = load_registered_nodes(&store, bus.as_ref()).await.unwrap();
+        let mut pending = HashMap::new();
+
+        // While only the default tenant exists, the real manager (node 1,
+        // the store's only voter) and a worker whose lease forges Manager
+        // enroll tokenless.
+        let mut manager = identity(1);
+        manager.wg_endpoint = Some("192.0.2.1:51820".into());
+        let event = publish(&bus, &mut stream, &manager).await;
+        queue_node_registration(&store, event, &mut registered, &mut pending).await;
+        let mut forged = identity(2);
+        forged.role = NodeRole::Manager;
+        forged.wg_public_key = Some(KEY_B.into());
+        forged.wg_endpoint = Some("192.0.2.2:51820".into());
+        let event = publish(&bus, &mut stream, &forged).await;
+        queue_node_registration(&store, event, &mut registered, &mut pending).await;
+        register_pending_nodes(&store, bus.as_ref(), &mut registered, &mut pending).await;
+        assert_eq!(
+            store.get_node(2).await.unwrap().unwrap().role,
+            NodeRole::Worker,
+            "a non-voter is registered as a worker whatever its lease claims"
+        );
+
+        // A second tenant joins with its own worker.
+        create_tenant(&store, "acme").await;
+        let mut acme_record = identity(3).cluster_node_for_tenant("acme");
+        acme_record.wg_public_key = Some(KEY_C.into());
+        store.upsert_node(acme_record).await.unwrap();
+        let key = JoinTokenKey::from_bytes(&[9; 32]).unwrap();
+        let mut acme_worker = with_token(3, &key, "acme");
+        acme_worker.wg_public_key = Some(KEY_C.into());
+        acme_worker.wg_endpoint = Some("192.0.2.3:51820".into());
+        let event = publish(&bus, &mut stream, &acme_worker).await;
+        let mut joined = HashMap::new();
+        queue_node_registration_with_join(
+            &store,
+            event,
+            &mut registered,
+            &mut pending,
+            &HashMap::new(),
+            Some(&key),
+        )
+        .await;
+        register_pending_nodes_with_join(
+            &store,
+            bus.as_ref(),
+            &mut registered,
+            &mut pending,
+            &mut joined,
+        )
+        .await;
+        assert_eq!(store.get_node(3).await.unwrap().unwrap().tenant_id, "acme");
+
+        let scheduler = minga_scheduler::Scheduler::with_bus(store.clone(), bus.clone());
+        scheduler.reconcile_once().await.unwrap();
+
+        let assignments = bus.list_assignments("").await.unwrap();
+        let peer_ids = |key: &str| {
+            let (_, value) = assignments
+                .iter()
+                .find(|(k, _)| k == key)
+                .expect("peer set published");
+            let set: minga_net::wireguard::WireGuardPeerSet =
+                minga_state::codec::decode_wire(value).unwrap();
+            set.peers
+                .iter()
+                .map(|peer| peer.node_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            peer_ids("default.node.2.wg"),
+            vec![1],
+            "the forged manager peers with the real manager only, never another tenant's worker"
+        );
+        let acme_peers = peer_ids("acme.node.3.wg");
+        assert!(
+            !acme_peers.contains(&2),
+            "another tenant's worker must not peer with the forged manager"
+        );
     }
 }
