@@ -19,6 +19,7 @@ use crate::config::{Context, Resolved};
 use crate::error::CtlError;
 use crate::output::{self, Format, Rows};
 use crate::transport::{self, RemoteArg, RemoteOutput};
+use crate::{state, view};
 
 /// Image commands.
 #[derive(Debug, Subcommand)]
@@ -49,6 +50,24 @@ pub enum ImageCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Reclaim unused images on each node: lists what would be removed per
+    /// node and removes nothing without confirmation. Never removes an image
+    /// a task uses or a service's current or rollback spec names; a preloaded
+    /// image no service references is kept unless `--all` is given. Needs an
+    /// API-capable context: the protected images come from the services and
+    /// tasks API and this machine's saved rollback revisions, and go to each
+    /// node on stdin.
+    Prune {
+        /// Run on this SSH target; repeat for several.
+        #[arg(long = "ssh", value_name = "TARGET")]
+        ssh: Vec<String>,
+        /// Also remove preloaded images that no service references.
+        #[arg(long)]
+        all: bool,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 impl ImageCommand {
@@ -63,6 +82,9 @@ impl ImageCommand {
                 "image rm",
                 json!({ "image": image, "ssh": ssh, "yes": yes }),
             )),
+            ImageCommand::Prune { ssh, all, yes } => {
+                Some(("image prune", json!({ "ssh": ssh, "all": all, "yes": yes })))
+            }
         }
     }
 }
@@ -122,7 +144,144 @@ pub async fn run(
             )
             .await
         }
+        // Handled by `run_prune`, which also calls the API.
+        ImageCommand::Prune { .. } => Err(CtlError::Usage(
+            "`image prune` runs through `run_prune`".to_string(),
+        )),
     }
+}
+
+/// `minga-ctl image prune`: preview per node, confirm, then remove. Unlike
+/// the other image commands this one calls the API, to learn which images
+/// services (current and rollback specs) and tasks use; those references go
+/// to each node on stdin, never in argv.
+pub async fn run_prune(
+    cmd: &ImageCommand,
+    conn: &transport::Connection,
+    resolved: &Resolved,
+    debug: bool,
+    format: Format,
+    quiet: bool,
+) -> Result<(), CtlError> {
+    let ImageCommand::Prune { ssh, all, yes } = cmd else {
+        return Err(CtlError::Usage("not a prune command".to_string()));
+    };
+    let protected = protected_images(&conn.api, resolved).await?;
+    let stdin = protected.join("\n").into_bytes();
+    let nodes = targets(ssh, &resolved.context)?;
+    let mut argv = vec![
+        RemoteArg::Fixed("minga"),
+        RemoteArg::Fixed("image"),
+        RemoteArg::Fixed("prune"),
+    ];
+    if *all {
+        argv.push(RemoteArg::Fixed("--all"));
+    }
+
+    // Preview pass: the node lists what it would remove; nothing is removed.
+    let mut rows = Rows::new(&["NODE", "IMAGE"]);
+    let mut summary = Vec::new();
+    let mut failed = 0;
+    for node in &nodes {
+        match exec(node, &argv, Some(&stdin), "image prune", debug).await {
+            Ok(out) if out.status.success() => {
+                let mut images = Vec::new();
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let image = printable(line.trim());
+                    if !image.is_empty() {
+                        images.push(image.clone());
+                        rows.push(
+                            vec![node.name().to_string(), image.clone()],
+                            json!({ "node": node.name(), "image": image }),
+                        );
+                    }
+                }
+                if !images.is_empty() {
+                    summary.push(format!("  {}:\n    {}", node.name(), images.join("\n    ")));
+                }
+            }
+            Err(err @ CtlError::MissingBinary { .. }) if matches!(node, Node::Local) => {
+                return Err(err)
+            }
+            outcome => {
+                failed += 1;
+                eprintln!("error: {}: {}", node.name(), failure(outcome));
+            }
+        }
+    }
+    halted("image prune", failed, nodes.len())?;
+    if summary.is_empty() {
+        report(
+            format,
+            quiet,
+            "nothing to remove: no unused images on any node",
+            json!([]),
+        )?;
+        return Ok(());
+    }
+    output::print(format, quiet, &rows)?;
+    confirm(
+        "image prune",
+        *yes,
+        &format!("This removes unused images from:\n{}", summary.join("\n")),
+    )?;
+
+    // Apply pass.
+    let mut apply = argv.clone();
+    apply.push(RemoteArg::Fixed("--yes"));
+    on_each(
+        "image prune",
+        &nodes,
+        &apply,
+        Some(&stdin),
+        "pruned",
+        debug,
+        format,
+        quiet,
+    )
+    .await
+}
+
+/// Image references that must survive a prune: every service's current spec
+/// image, every task's image, and the rollback revisions saved on this
+/// machine. Gathered over the API; a context that cannot reach it cannot
+/// prune safely, so the error is fatal.
+async fn protected_images(
+    api: &crate::api::ApiClient,
+    resolved: &Resolved,
+) -> Result<Vec<String>, CtlError> {
+    let mut refs: Vec<String> = Vec::new();
+    let mut push = |value: &Value, pointer: &str| {
+        if let Some(image) = value.pointer(pointer).and_then(Value::as_str) {
+            if !image.is_empty() {
+                refs.push(image.to_string());
+            }
+        }
+    };
+    let services = api.get("services", None).await?;
+    for service in view::items(&services) {
+        push(service, "/Spec/TaskTemplate/ContainerSpec/Image");
+    }
+    let tasks = api.get("tasks", None).await?;
+    for task in view::items(&tasks) {
+        push(task, "/Spec/ContainerSpec/Image");
+    }
+    // Rollback specs this machine saved (minga-ctl's `service rollback`).
+    let dir = state::dir().join("revisions").join(&resolved.name);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(revision) = serde_json::from_slice::<state::Revision>(&bytes) else {
+                continue;
+            };
+            push(&revision.spec, "/TaskTemplate/ContainerSpec/Image");
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    Ok(refs)
 }
 
 /// `ctr -n minga images ls -q` on each node, as NODE / REF rows.

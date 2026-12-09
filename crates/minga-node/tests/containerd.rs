@@ -890,9 +890,8 @@ async fn task_deleted_from_containerd_is_failed_and_restarted() {
         eprintln!("SKIP: containerd not available at {socket}");
         return;
     }
-
-    let client = match ContainerdClient::connect(std::path::PathBuf::from(&socket)).await {
-        Ok(client) => client,
+    let mut client = match ContainerdClient::connect(socket.clone()).await {
+        Ok(c) => c,
         Err(e) => {
             assert!(
                 std::env::var_os("MINGA_REQUIRE_CONTAINERD").is_none(),
@@ -1020,4 +1019,147 @@ async fn task_deleted_from_containerd_is_failed_and_restarted() {
     }
 
     let _ = runtime.stop(&task_id).await;
+}
+
+/// Pruning an unused image removes its record and frees its snapshots; a
+/// protected or preloaded image survives until the flags allow its removal.
+/// Requires containerd and skips without it (`MINGA_REQUIRE_CONTAINERD=1`
+/// makes the skip a hard failure).
+#[tokio::test]
+async fn prune_removes_unused_image_and_frees_its_snapshots() {
+    use minga_node::containerd::image::load_image;
+    use minga_node::containerd::prune::{self, PruneOptions, PRELOADED_LABEL};
+    use minga_node::containerd::{pull_image, ContainerdClient, DEFAULT_SNAPSHOTTER};
+
+    // Exclusive: a real prune removes every unprotected image in the shared
+    // `minga` namespace, so no other test may run containers meanwhile.
+    let _namespace = NAMESPACE.write().await;
+    let socket = socket_path();
+    if !containerd_available_at(&socket) {
+        eprintln!("SKIP: containerd not available at {socket}");
+        return;
+    }
+
+    let mut client = match ContainerdClient::connect(socket.clone()).await {
+        Ok(c) => c,
+        Err(e) => {
+            assert!(
+                std::env::var_os("MINGA_REQUIRE_CONTAINERD").is_none(),
+                "required containerd connection failed: {e}"
+            );
+            eprintln!("SKIP: cannot connect to containerd: {e}");
+            return;
+        }
+    };
+
+    // Pull and unpack a unique image, the same path `minga image pull` uses.
+    let image_ref = "docker.io/library/busybox:1.36.1";
+    pull_image(&client, image_ref, DEFAULT_SNAPSHOTTER)
+        .await
+        .expect("pull busybox");
+    let image = client
+        .get_image(image_ref)
+        .await
+        .expect("get image")
+        .expect("image present after pull");
+    let config = load_image(&mut client, &image, DEFAULT_SNAPSHOTTER)
+        .await
+        .expect("load image config");
+    assert!(
+        client
+            .stat_snapshot(DEFAULT_SNAPSHOTTER, &config.parent_snapshot)
+            .await
+            .expect("stat snapshot")
+            .is_some(),
+        "unpacked snapshot exists before prune"
+    );
+
+    // Preview (`remove: false`) lists the image but removes nothing.
+    let opts = PruneOptions {
+        remove: false,
+        include_preloaded: false,
+        protected: &[],
+        snapshotter: DEFAULT_SNAPSHOTTER,
+    };
+    let report = prune::prune(&mut client, &opts)
+        .await
+        .expect("preview prune");
+    assert!(
+        report.removals().contains(&image_ref),
+        "unused image is a removal candidate: {:?}",
+        report.removals()
+    );
+    assert!(
+        client.get_image(image_ref).await.unwrap().is_some(),
+        "preview must not remove anything"
+    );
+
+    // A protected reference (service spec or task) keeps the image.
+    let opts = PruneOptions {
+        remove: true,
+        include_preloaded: false,
+        protected: &[image_ref.to_string()],
+        snapshotter: DEFAULT_SNAPSHOTTER,
+    };
+    let report = prune::prune(&mut client, &opts)
+        .await
+        .expect("protected prune");
+    assert!(
+        report.removals().is_empty(),
+        "protected image must not be pruned: {:?}",
+        report.removals()
+    );
+    assert!(client.get_image(image_ref).await.unwrap().is_some());
+
+    // A preloaded image is kept unless `include_preloaded` (`--all`) is set.
+    client
+        .update_image_labels(
+            image_ref,
+            std::collections::HashMap::from([(PRELOADED_LABEL.to_string(), "true".to_string())]),
+        )
+        .await
+        .expect("label preloaded");
+    let opts = PruneOptions {
+        remove: true,
+        include_preloaded: false,
+        protected: &[],
+        snapshotter: DEFAULT_SNAPSHOTTER,
+    };
+    let report = prune::prune(&mut client, &opts)
+        .await
+        .expect("preloaded prune");
+    assert!(
+        report.removals().is_empty(),
+        "preloaded image kept without --all: {:?}",
+        report.removals()
+    );
+    assert!(client.get_image(image_ref).await.unwrap().is_some());
+
+    // With `--all` the unreferenced preloaded image is pruned, and its
+    // snapshots are freed with it.
+    let opts = PruneOptions {
+        remove: true,
+        include_preloaded: true,
+        protected: &[],
+        snapshotter: DEFAULT_SNAPSHOTTER,
+    };
+    let report = prune::prune(&mut client, &opts).await.expect("prune");
+    assert!(
+        report.removals().contains(&image_ref),
+        "preloaded image pruned with --all: {:?}",
+        report.removals()
+    );
+    assert!(
+        client.get_image(image_ref).await.unwrap().is_none(),
+        "image record gone after prune"
+    );
+    assert!(
+        client
+            .stat_snapshot(DEFAULT_SNAPSHOTTER, &config.parent_snapshot)
+            .await
+            .expect("stat snapshot")
+            .is_none(),
+        "pruning an image frees its snapshots"
+    );
+}
 }

@@ -197,7 +197,8 @@ certificate flags, or previous Raft data directory is needed.
 | `minga state import FILE [--overwrite]` | Restores an export and creates the tenants the cluster lacks. Sends the API token. Fails on an existing service unless `--overwrite`; each service is checked against its own tenant's secrets and networks, and its agent capabilities against the imported schema. | Anywhere that reaches the API |
 | `minga migrate-v1 --manager-id ID ... [--apply]` | Dry-runs or applies the v1.2.0 worker-voter migration. Requires an administrator API token. | Anywhere that reaches the API |
 | `minga logs [-f] [--tail N] TASK_ID` | Reads task output from JetStream; task IDs include `<stack>.<service>.<n>`. | Anywhere that reaches NATS |
-| `minga image pull IMAGE` | Pulls into the `minga` containerd namespace using Docker credential config. | On the node |
+| `minga image pull IMAGE` | Pulls into the `minga` containerd namespace using Docker credential config; labels the image preloaded so `image prune` keeps it unless `--all`. | On the node |
+| `minga image prune [--all] [--yes]` | Lists unused images in the `minga` namespace (one per line on stdout) and removes nothing without `--yes`; removal frees each image's snapshots. Images a container uses or named on stdin (one reference per line) are never removed; preloaded images are kept unless `--all`. | On the node |
 | `minga secret put ID < value` | Writes/rotates a node-local secret from stdin. | On every node that may run the service |
 | `minga tls init-ca --dir DIR`, `tls init-join-key --out FILE` | Creates the cluster CA or the owner-only 32-byte join-token signing key. | Anywhere secure |
 | `minga tls issue-node ...`, `tls issue-client ... --tenant TENANT` | Issues node identity or API client certificates. Client certificates encode caller, role and tenant (`*` for cluster operators). | Anywhere secure |
@@ -366,6 +367,7 @@ On the nodes, over SSH (`--ssh TARGET`, repeatable; by default the context's
 | --- | --- |
 | `secret put ID [--ssh TARGET]... [--secret-store DIR] < value` | Writes the value on each node and declares the secret in the API. The value is read from stdin. |
 | `image pull IMAGE`, `image ls`, `image rm IMAGE [--yes]` | The `minga` containerd namespace on each node. |
+| `image prune [--all] [--yes] [--ssh TARGET]...` | Reclaims unused images per node. Lists what it would remove and removes nothing without confirmation (`--yes`). Never removes an image a task uses or a service's current or rollback spec names (gathered from the API and this machine's saved revisions, sent to each node on stdin). An image pulled with `image pull` is labelled preloaded and kept unless `--all`; an air-gapped node cannot pull a removed image again. Pruning deletes the image's snapshots first, freeing their disk. Needs an API-capable context. |
 | `registry login REGISTRY [--username USER] [--key-file FILE]` | Stores a pull credential on each node; the password is read from stdin. `REGISTRY` is a short name (`dockerhub`, `ghcr`) or a host. |
 | `registry logout REGISTRY [--yes]`, `registry list` | `list` shows which registries each node has a credential for, never the secret. |
 

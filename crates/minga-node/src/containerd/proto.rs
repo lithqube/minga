@@ -398,6 +398,41 @@ pub struct GetImageResponse {
     pub image: Option<Image>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct ListImagesRequest {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ListImagesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub images: Vec<Image>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DeleteImageRequest {
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DeleteImageResponse {}
+
+/// `containerd.services.images.v1.UpdateImageRequest`. `update_fields`
+/// carries `google.protobuf.FieldMask` paths; on the wire a FieldMask is a
+/// repeated string, so it is modelled as `Vec<String>`.
+#[derive(Clone, PartialEq, Message)]
+pub struct UpdateImageRequest {
+    #[prost(message, optional, tag = "1")]
+    pub image: Option<Image>,
+    #[prost(string, repeated, tag = "2")]
+    pub update_fields: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UpdateImageResponse {
+    #[prost(message, optional, tag = "1")]
+    pub image: Option<Image>,
+}
+
 // ---------------------------------------------------------------------------
 // Transfer and Streaming (containerd >= 1.7)
 //
@@ -628,6 +663,9 @@ pub mod paths {
     pub const TASK_WAIT: &str = "/containerd.services.tasks.v1.Tasks/Wait";
 
     pub const IMAGE_GET: &str = "/containerd.services.images.v1.Images/Get";
+    pub const IMAGE_LIST: &str = "/containerd.services.images.v1.Images/List";
+    pub const IMAGE_DELETE: &str = "/containerd.services.images.v1.Images/Delete";
+    pub const IMAGE_UPDATE: &str = "/containerd.services.images.v1.Images/Update";
     pub const TRANSFER: &str = "/containerd.services.transfer.v1.Transfer/Transfer";
     pub const STREAM: &str = "/containerd.services.streaming.v1.Streaming/Stream";
     pub const CONTENT_READ: &str = "/containerd.services.content.v1.Content/Read";

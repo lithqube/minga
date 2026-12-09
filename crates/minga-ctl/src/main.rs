@@ -156,6 +156,18 @@ fn run(cli: &Cli) -> Result<(), CtlError> {
             result
         }),
         Command::Image(cmd) => api::block_on(async {
+            // `image prune` also needs the API, to learn the service and task
+            // images that must survive; the other image commands are node-local.
+            if matches!(cmd, cmd::image::ImageCommand::Prune { .. }) {
+                let resolved = resolve(cli)?;
+                let result = async {
+                    let conn = transport::connect(&resolved, cli.debug).await?;
+                    cmd::image::run_prune(cmd, &conn, &resolved, cli.debug, format, quiet).await
+                }
+                .await;
+                audit(&resolved, cmd.audit(), &result);
+                return result;
+            }
             let resolved = resolve_target(cli)?;
             let result = cmd::image::run(cmd, &resolved, cli.debug, format, quiet).await;
             audit(&resolved, cmd.audit(), &result);

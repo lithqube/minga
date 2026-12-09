@@ -18,6 +18,7 @@ pub mod credentials;
 pub mod image;
 pub mod oci;
 pub mod proto;
+pub mod prune;
 pub mod runtime;
 
 pub use client::{ClientError, ContainerdClient, DEFAULT_SOCKET};
