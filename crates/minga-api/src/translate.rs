@@ -606,15 +606,21 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
                 "secret reference has an invalid file name `{name}`"
             ));
         }
-        if file.is_some_and(|f| {
-            (!f.UID.is_empty() && f.UID != "0")
+        // The Docker CLI sends its default file options with every secret
+        // reference: UID/GID "0" and mode 0444. Both are honoured — the node
+        // mounts secret files 0444 owned by the task's user — so the default
+        // reference is accepted. Anything else is refused rather than
+        // silently mounted with different permissions than asked for.
+        if let Some(f) = file {
+            let unsupported = (!f.UID.is_empty() && f.UID != "0")
                 || (!f.GID.is_empty() && f.GID != "0")
-                || f.Mode != 0
-        }) {
-            return Err(format!(
-                "secret `{}` has unsupported UID/GID/Mode options",
-                reference.SecretName
-            ));
+                || (f.Mode != 0 && f.Mode != 0o444);
+            if unsupported {
+                return Err(format!(
+                    "secret `{}` has unsupported UID/GID/Mode options (uid={}, gid={}, mode={:#o}); only uid/gid 0 and mode 0 or 0444 are honoured",
+                    reference.SecretName, f.UID, f.GID, f.Mode
+                ));
+            }
         }
         let target = format!("/run/secrets/{name}");
         if !targets.insert(target.clone()) {
@@ -765,11 +771,12 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
                             .next()
                             .unwrap_or(&s.secret_id)
                             .to_string(),
-                        // uid/gid/mode are not supported for secrets yet;
-                        // reporting unset values is honest.
+                        // Secrets mount 0444 owned by the task's user (Docker's
+                        // default); uid/gid stay unset because only 0 is
+                        // honoured.
                         UID: String::new(),
                         GID: String::new(),
-                        Mode: 0,
+                        Mode: 0o444,
                     }),
                 })
                 .collect(),
@@ -1631,12 +1638,42 @@ mod tests {
                 Some(vec![reference(name, 0)]);
             assert!(service_spec_to_state(&spec).is_err(), "accepted {name:?}");
         }
+        // The Docker CLI default — mode 0444, uid/gid 0 — and an unset mode
+        // (0) are both accepted, so `docker stack deploy` works unchanged.
+        for mode in [0, 0o444] {
+            let mut spec = sample_docker_spec();
+            spec.TaskTemplate.ContainerSpec.as_mut().unwrap().Secrets =
+                Some(vec![reference("safe", mode)]);
+            let service = service_spec_to_state(&spec).unwrap();
+            assert_eq!(service.secrets.len(), 1, "mode {mode:#o} refused");
+            assert_eq!(service.secrets[0].target, "/run/secrets/safe");
+        }
+        // A mode the node does not mount is still refused, with the
+        // requested values named.
         let mut spec = sample_docker_spec();
         spec.TaskTemplate.ContainerSpec.as_mut().unwrap().Secrets =
-            Some(vec![reference("safe", 0o444)]);
-        assert!(service_spec_to_state(&spec)
-            .unwrap_err()
-            .contains("unsupported UID/GID/Mode"));
+            Some(vec![reference("safe", 0o600)]);
+        let err = service_spec_to_state(&spec).unwrap_err();
+        assert!(err.contains("unsupported UID/GID/Mode"), "{err}");
+        assert!(err.contains("0o600"), "{err}");
+
+        // A UID or GID other than 0 is still refused.
+        for (uid, gid) in [("1", "0"), ("0", "1"), ("", "1000")] {
+            let mut spec = sample_docker_spec();
+            spec.TaskTemplate.ContainerSpec.as_mut().unwrap().Secrets =
+                Some(vec![models::SecretReference {
+                    SecretID: "declared".into(),
+                    SecretName: "declared".into(),
+                    File: Some(models::FileReference {
+                        Name: "safe".into(),
+                        UID: uid.into(),
+                        GID: gid.into(),
+                        Mode: 0o444,
+                    }),
+                }]);
+            let err = service_spec_to_state(&spec).unwrap_err();
+            assert!(err.contains("unsupported UID/GID/Mode"), "{err}");
+        }
 
         let mut spec = sample_docker_spec();
         spec.TaskTemplate.ContainerSpec.as_mut().unwrap().Secrets =
