@@ -47,6 +47,12 @@ pub struct Metrics {
     /// Usage events the egress proxy gave up publishing after its retries.
     pub agent_usage_events_dropped_total: CounterVec,
 
+    // Node log shipping metrics
+    /// Log chunks dropped by the node log shipper's bounded buffer, by reason
+    /// (`buffer_full` when the bus is slow/down and the buffer overflows,
+    /// `publish_failed` when the bus rejects a chunk).
+    pub log_chunks_dropped_total: CounterVec,
+
     // Containerd gRPC metrics
     pub containerd_grpc_latency_seconds: HistogramVec,
 }
@@ -238,6 +244,18 @@ impl Metrics {
             .register(Box::new(agent_usage_events_dropped_total.clone()))
             .expect("register agent_usage_events_dropped_total");
 
+        let log_chunks_dropped_total = CounterVec::new(
+            prometheus::Opts::new(
+                "minga_log_chunks_dropped_total",
+                "Log chunks dropped by the node log shipper, by reason (buffer_full, publish_failed)",
+            ),
+            &["reason"],
+        )
+        .expect("minga_log_chunks_dropped_total");
+        registry
+            .register(Box::new(log_chunks_dropped_total.clone()))
+            .expect("register log_chunks_dropped_total");
+
         Self {
             registry,
             tasks_total,
@@ -258,6 +276,7 @@ impl Metrics {
             agent_usage_output_tokens_total,
             agent_usage_cost_micros_total,
             agent_usage_events_dropped_total,
+            log_chunks_dropped_total,
             containerd_grpc_latency_seconds,
         }
     }
