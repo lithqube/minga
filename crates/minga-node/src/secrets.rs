@@ -19,6 +19,15 @@
 //! - The mount source handed to containerd is a path we constructed, never a
 //!   user-supplied string.
 //!
+//! # What a task sees
+//!
+//! A staged secret file is mounted read-only at `/run/secrets/<name>` with
+//! mode `0444` — Docker's default for secret mounts, which is what the
+//! Docker CLI sends — owned by the task's user (the containerd runtime
+//! chowns it). The staging directory stays `0700` owned by the node user and
+//! the provisioned store files stay `0600`, so on the host no other user can
+//! reach a secret value.
+//!
 //! # What this module deliberately does not do
 //!
 //! It does not distribute secrets between nodes, encrypt the store, or
@@ -33,6 +42,12 @@ use sha2::{Digest, Sha256};
 
 /// Default root for the node-local secret store.
 pub const DEFAULT_SECRET_ROOT: &str = "/var/lib/minga/secrets";
+
+/// Mode of a staged secret file as mounted into the container: `0444`,
+/// Docker's default for secret mounts. Ownership is set separately by the
+/// runtime (`chown_secrets`), which gives the file to the task's user.
+#[cfg(unix)]
+pub const STAGED_SECRET_MODE: u32 = 0o444;
 
 /// Errors from secret resolution.
 #[derive(Debug, thiserror::Error)]
@@ -139,7 +154,7 @@ impl SecretStore {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = std::fs::set_permissions(
                             &staged_path,
-                            std::fs::Permissions::from_mode(0o400),
+                            std::fs::Permissions::from_mode(STAGED_SECRET_MODE),
                         );
                     }
                 }
@@ -181,10 +196,10 @@ impl SecretStore {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o400)
+            .mode(STAGED_SECRET_MODE)
             .open(&path)?;
         std::io::Write::write_all(&mut file, token.as_bytes())?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(STAGED_SECRET_MODE))?;
         Ok(path)
     }
 }
@@ -674,9 +689,32 @@ mod staging_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "sensitive-token");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o400
+            STAGED_SECRET_MODE
         );
         store.cleanup_task("task.a");
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_secret_file_is_0444_owned_by_the_node_user() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path());
+        provision(dir.path(), "db_password", "v1-value");
+        let secret = SecretRef::new("db_password", "/run/secrets/db_password");
+        let staged = store.stage_all("task.a", &[secret]).unwrap();
+
+        let meta = std::fs::metadata(&staged[0].staged_path).unwrap();
+        // Docker's default secret mode, so the Docker CLI's default
+        // reference mounts with the permissions it asked for.
+        assert_eq!(meta.mode() & 0o7777, 0o444);
+        // Before the runtime chowns it to the task's user, the file belongs
+        // to the node user; the 0700 staging directory keeps other host
+        // users out.
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        let staged_dir_meta = std::fs::metadata(dir.path().join("staged").join("task.a")).unwrap();
+        assert_eq!(staged_dir_meta.mode() & 0o777, 0o700);
     }
 }

@@ -114,6 +114,13 @@ is missing fails to start. Talos has no shell, so
 with `minga secret put`. The secret ID is `<stack>_<compose secret key>`; the
 file's header has the commands. **Not yet run on Talos.**
 
+Inside a task the secret appears at `/run/secrets/<name>` as a read-only file
+with mode `0444` (Docker's default, which the Docker CLI sends with every
+secret reference) owned by the task's user. A `uid`, `gid` or `mode` other
+than that is refused at service create with a 400, not mounted with different
+permissions. On the host, the provisioned value stays `0600` inside the
+`0700` secret store, so other host users cannot read it.
+
 ### Deploy
 
 ```bash

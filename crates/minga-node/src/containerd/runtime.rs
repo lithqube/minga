@@ -231,8 +231,10 @@ fn hosts_file_content(
     Ok(content)
 }
 
-/// A non-root process cannot read a root-owned 0400 file. Each staged copy
-/// belongs to one task, so this exposes it to that task only.
+/// Gives each staged secret file to the task's user. The file is staged
+/// 0444 (Docker's default secret mode), so inside the container any of the
+/// task's processes can read it; on the host the 0700 staging directory
+/// keeps every other user out.
 fn chown_secrets(mounts: &[oci::SecretMount], uid: u32, gid: u32) -> Result<(), RuntimeError> {
     for mount in mounts {
         std::os::unix::fs::chown(&mount.source, Some(uid), Some(gid))
@@ -2072,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn secrets_go_to_the_task_user_at_0400_and_a_failed_chown_stops_the_task() {
+    fn secrets_go_to_the_task_user_at_0444_and_a_failed_chown_stops_the_task() {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let store = crate::secrets::SecretStore::new(dir.path());
@@ -2100,7 +2102,7 @@ mod tests {
         chown_secrets(&mounts, uid, gid).unwrap();
         let meta = std::fs::metadata(&source).unwrap();
         assert_eq!((meta.uid(), meta.gid()), (uid, gid));
-        assert_eq!(meta.mode() & 0o7777, 0o400);
+        assert_eq!(meta.mode() & 0o7777, 0o444);
 
         if !root {
             assert!(chown_secrets(&mounts, 0, 0).is_err());
