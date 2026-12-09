@@ -550,6 +550,20 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
             retries: h.Retries.and_then(|r| u32::try_from(r).ok()),
         });
 
+    // Stop behaviour: Docker API grace period is already seconds.
+    let stop_signal = match &container.StopSignal {
+        None => None,
+        Some(raw) => {
+            if minga_state::types::parse_signal(raw).is_none() {
+                return Err(format!(
+                    "invalid stop_signal {raw:?}: expected e.g. \"SIGINT\" or \"2\""
+                ));
+            }
+            Some(raw.clone())
+        }
+    };
+    let stop_grace_period_secs = container.StopGracePeriod;
+
     // Mounts: named volumes and binds are supported; anything else is
     // refused rather than dropped.
     let mut mounts = Vec::new();
@@ -672,6 +686,8 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
         update,
         rollback,
         previous: None,
+        stop_grace_period_secs,
+        stop_signal,
     };
     sync_required_egress_label(&mut service);
     Ok(service)
@@ -828,6 +844,8 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
             .collect(),
         Healthcheck: healthcheck,
         Secrets: secrets,
+        StopGracePeriod: svc.stop_grace_period_secs,
+        StopSignal: svc.stop_signal.clone(),
         ..Default::default()
     };
 
@@ -2182,6 +2200,8 @@ mod tests {
             },
             rollback: Some(UpdatePolicy::default()),
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
         }
     }
 
@@ -2360,6 +2380,8 @@ mod tests {
             },
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
             extra_hosts: vec![
                 ("db".to_string(), "10.0.0.5".to_string()),
                 (
@@ -2443,6 +2465,8 @@ mod tests {
             },
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
             extra_hosts: vec![
                 ("db".to_string(), "10.0.0.5".to_string()),
                 (
@@ -2527,6 +2551,8 @@ mod tests {
             update: Default::default(),
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
             extra_hosts: vec![],
         };
         let docker = service_to_docker(&svc);

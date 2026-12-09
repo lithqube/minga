@@ -14,8 +14,8 @@
 //!   5. Start task; rollback snapshot/container/task on failure
 //!
 //! stop(container_id):
-//!   1. Kill task with SIGTERM (TaskService.Kill)
-//!   2. Wait briefly for graceful exit
+//!   1. Kill task with the spec's stop_signal, SIGTERM by default (TaskService.Kill)
+//!   2. Wait the spec's stop_grace_period (10 s by default) for graceful exit
 //!   3. Force kill with SIGKILL if still running (TaskService.Kill)
 //!   4. Delete task (TaskService.Delete)
 //!   5. Delete container (ContainerService.Delete)
@@ -46,8 +46,44 @@ use crate::secrets::SecretStore;
 /// Exec processes are told apart by this counter within a container.
 static NEXT_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Grace period after SIGTERM before sending SIGKILL.
+/// Grace period after the stop signal before sending SIGKILL, when the task's
+/// spec does not set one.
 const GRACE_PERIOD: Duration = Duration::from_secs(10);
+
+/// How a container is stopped: the signal sent first and how long the process
+/// gets to exit before SIGKILL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StopPolicy {
+    /// Signal number sent first (15 = SIGTERM by default).
+    signal: u32,
+    /// Grace period before SIGKILL.
+    grace: Duration,
+}
+
+impl Default for StopPolicy {
+    fn default() -> Self {
+        Self {
+            signal: 15,
+            grace: GRACE_PERIOD,
+        }
+    }
+}
+
+/// The stop policy of a task, from its spec: `stop_signal` and
+/// `stop_grace_period`. `None` keeps SIGTERM and the default grace period.
+fn stop_policy_from_spec(spec: &minga_state::types::TaskSpec) -> StopPolicy {
+    StopPolicy {
+        signal: spec
+            .stop_signal
+            .as_deref()
+            .and_then(minga_state::types::parse_signal)
+            .unwrap_or(15),
+        grace: spec
+            .stop_grace_period_secs
+            .map(Duration::from_secs)
+            .unwrap_or(GRACE_PERIOD),
+    }
+}
 
 /// How long to wait for the process to exit after SIGKILL.
 const KILL_GRACE_PERIOD: Duration = Duration::from_secs(10);
@@ -453,6 +489,10 @@ pub struct ContainerdRuntime {
     client: ContainerdClient,
     /// Track which container IDs we've started (for status lookups).
     containers: Arc<Mutex<HashSet<String>>>,
+    /// Per-container stop policy recorded at start from the task spec.
+    /// Containers adopted after a node restart have no entry and get the
+    /// default (SIGTERM, 10 s).
+    stop_policies: Arc<Mutex<HashMap<String, StopPolicy>>>,
     snapshotter: String,
     runtime_name: String,
     /// Node-local secret store used to resolve secret references.
@@ -655,6 +695,7 @@ impl ContainerdRuntime {
         Self {
             client,
             containers: Arc::new(Mutex::new(HashSet::new())),
+            stop_policies: Arc::new(Mutex::new(HashMap::new())),
             snapshotter: DEFAULT_SNAPSHOTTER.to_string(),
             runtime_name: DEFAULT_RUNTIME_NAME.to_string(),
             secret_store: None,
@@ -1552,6 +1593,10 @@ impl Runtime for ContainerdRuntime {
         }
 
         self.containers.lock().await.insert(container_id.clone());
+        self.stop_policies
+            .lock()
+            .await
+            .insert(container_id.clone(), stop_policy_from_spec(&spec));
         if let Some(mut pending) = egress_token {
             let mut active_tokens = self.active_egress_tokens.lock().await;
             let token = pending
@@ -1577,28 +1622,36 @@ impl Runtime for ContainerdRuntime {
     #[tracing::instrument(level = "error", name = "task", skip_all, fields(task = %container_id))]
     async fn stop(&self, container_id: &str) -> Result<(), RuntimeError> {
         let mut client = self.client.clone();
+        // The task's stop_signal / stop_grace_period, recorded at start;
+        // SIGTERM and the default grace period for anything else.
+        let policy = self
+            .stop_policies
+            .lock()
+            .await
+            .remove(container_id)
+            .unwrap_or_default();
 
-        // 1. Try graceful shutdown: SIGTERM.
-        match client.kill_task(container_id, 15).await {
+        // 1. Try graceful shutdown: the spec's stop_signal, SIGTERM by default.
+        match client.kill_task(container_id, policy.signal).await {
             Ok(()) => {
-                tracing::debug!(container = %container_id, "sent SIGTERM");
+                tracing::debug!(container = %container_id, signal = policy.signal, "sent stop signal");
             }
             Err(ClientError::Grpc(status)) if status.code() == tonic::Code::NotFound => {
                 // Task already gone — proceed to cleanup.
                 tracing::debug!(container = %container_id, "task already stopped");
             }
             Err(e) => {
-                tracing::warn!(container = %container_id, error = %e, "SIGTERM failed, trying SIGKILL");
+                tracing::warn!(container = %container_id, error = %e, "stop signal failed, trying SIGKILL");
             }
         }
 
         // 2. Wait for the graceful exit.
-        let deadline = std::time::Instant::now() + GRACE_PERIOD;
+        let deadline = std::time::Instant::now() + policy.grace;
         if !Self::wait_for_stop(&self.client, container_id, deadline).await {
             // Grace period expired — force kill, then wait again. containerd
             // refuses to delete a task whose process is still alive, so the
             // delete below must not run until the process is really gone.
-            tracing::warn!(container = %container_id, "grace period expired, sending SIGKILL");
+            tracing::warn!(container = %container_id, grace_secs = policy.grace.as_secs(), "grace period expired, sending SIGKILL");
             let _ = client.kill_task(container_id, 9).await;
             let deadline = std::time::Instant::now() + KILL_GRACE_PERIOD;
             if !Self::wait_for_stop(&self.client, container_id, deadline).await {
@@ -1895,6 +1948,36 @@ impl Runtime for ContainerdRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_policy_defaults_to_sigterm_and_ten_seconds() {
+        let policy = stop_policy_from_spec(&Default::default());
+        assert_eq!(policy, StopPolicy::default());
+        assert_eq!(policy.signal, 15);
+        assert_eq!(policy.grace, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stop_policy_comes_from_the_task_spec() {
+        let spec = minga_state::types::TaskSpec {
+            stop_grace_period_secs: Some(60),
+            stop_signal: Some("SIGINT".into()),
+            ..Default::default()
+        };
+        let policy = stop_policy_from_spec(&spec);
+        assert_eq!(policy.signal, 2);
+        assert_eq!(policy.grace, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stop_policy_falls_back_when_the_signal_is_unknown() {
+        let spec = minga_state::types::TaskSpec {
+            stop_signal: Some("SIGNOPE".into()),
+            ..Default::default()
+        };
+        let policy = stop_policy_from_spec(&spec);
+        assert_eq!(policy.signal, 15);
+    }
 
     #[test]
     fn an_unknown_task_state_is_neither_running_nor_an_exit() {

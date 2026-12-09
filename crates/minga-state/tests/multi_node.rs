@@ -118,6 +118,8 @@ fn sample_service(id: &str) -> Service {
         rollback: None,
         previous: None,
         extra_hosts: vec![],
+        stop_grace_period_secs: None,
+        stop_signal: None,
     }
 }
 

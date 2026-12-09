@@ -1,0 +1,8 @@
+{
+  "id": "shop_settings",
+  "labels": {
+    "com.docker.stack.namespace": "shop"
+  },
+  "name": "settings",
+  "tenant_id": "default"
+}

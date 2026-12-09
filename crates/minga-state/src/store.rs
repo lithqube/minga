@@ -1392,6 +1392,7 @@ impl StateStore {
         match snapshot.format_version {
             crate::codec::FORMAT_VERSION
             | crate::codec::V9_FORMAT_VERSION
+            | crate::codec::V14_FORMAT_VERSION
             | crate::codec::V13_FORMAT_VERSION
             | crate::codec::V12_FORMAT_VERSION
             | crate::codec::V11_FORMAT_VERSION
@@ -1563,6 +1564,14 @@ fn check_legacy_shape(service: &Service, from_version: u8) -> Result<(), StateEr
             }
         }
     }
+    if from_version < crate::codec::V14_FORMAT_VERSION
+        && (service.stop_grace_period_secs.is_some() || service.stop_signal.is_some())
+    {
+        return Err(StateError::BadSnapshot(format!(
+            "service `{}`: a pre-v14 snapshot cannot declare stop_grace_period or stop_signal",
+            service.id
+        )));
+    }
     service.previous.as_deref().map_or(Ok(()), |previous| {
         check_legacy_shape(previous, from_version)
     })
@@ -1584,6 +1593,11 @@ fn legacy_growth(service: &Service, from_version: u8) -> Result<u64, StateError>
             if let Some(agent) = object.get_mut("agent").and_then(|a| a.as_object_mut()) {
                 agent.remove("capabilities");
             }
+        }
+        // v15 already stored the stop fields, so only older formats grew by them.
+        if from_version < crate::codec::V14_FORMAT_VERSION {
+            object.remove("stop_grace_period_secs");
+            object.remove("stop_signal");
         }
         if let Some(previous) = object.get_mut("previous") {
             strip(previous, from_version);

@@ -282,6 +282,8 @@ pub(crate) fn place_around(
         mounts: service.mounts.clone(),
         user: service.user.clone(),
         extra_hosts: service.extra_hosts.clone(),
+        stop_grace_period_secs: service.stop_grace_period_secs,
+        stop_signal: service.stop_signal.clone(),
     };
     let revision = spec_revision(&spec);
     // This service's tasks on a node it can still use. Reconcile keeps one
@@ -504,7 +506,19 @@ mod tests {
             rollback: None,
             previous: None,
             extra_hosts: vec![],
+            stop_grace_period_secs: None,
+            stop_signal: None,
         }
+    }
+
+    #[test]
+    fn stop_grace_period_and_signal_reach_the_placed_task_spec() {
+        let mut service = svc("shop.db", 1, ServiceMode::Replicated);
+        service.stop_grace_period_secs = Some(60);
+        service.stop_signal = Some("SIGINT".to_string());
+        let placed = place_service(&service, &[node(1, 4.0, 1 << 30, 0, &[])], &[], &[], 0);
+        assert_eq!(placed[0].spec.stop_grace_period_secs, Some(60));
+        assert_eq!(placed[0].spec.stop_signal.as_deref(), Some("SIGINT"));
     }
 
     #[test]
