@@ -105,8 +105,8 @@ export const milestones: Milestone[] = [
     source: 'CHANGELOG.md',
   },
   {
-    version: 'v1.3.0-rc.1',
-    date: '2026-11-23',
+    version: 'v1.3.0-rc.2',
+    date: '2026-11-24',
     status: 'shipped',
     title: 'Managers-only Raft',
     features: [
@@ -122,8 +122,8 @@ export const milestones: Milestone[] = [
     source: 'CHANGELOG.md',
   },
   {
-    version: 'v1.3.0-rc.1',
-    date: '2026-11-23',
+    version: 'v1.3.0-rc.2',
+    date: '2026-11-24',
     status: 'shipped',
     title: 'Tenants and API identity',
     features: [
@@ -140,8 +140,8 @@ export const milestones: Milestone[] = [
     source: 'CHANGELOG.md',
   },
   {
-    version: 'v1.3.0-rc.1',
-    date: '2026-11-23',
+    version: 'v1.3.0-rc.2',
+    date: '2026-11-24',
     status: 'shipped',
     title: 'WireGuard mesh',
     features: [
@@ -173,7 +173,6 @@ export const milestones: Milestone[] = [
     features: [],
     security: [
       'A server-side audit trail with the tenant (ADR 0005, ADR 0008)',
-      'Raft TLS required off loopback, not just warned about',
       'A seccomp profile for containers',
     ],
     source: 'docs/adr/0005-api-identity-and-roles.md',

@@ -121,7 +121,11 @@ export const rows: Row[] = [
   {
     capability: 'Transport security',
     cells: [
-      { mark: 'partial', text: 'Raft mTLS (opt-in flags), API bearer token, NATS TLS', source: 'CHANGELOG.md' },
+      {
+        mark: 'partial',
+        text: 'Raft mTLS required on any non-loopback bind, API bearer token or mTLS client certificates, NATS TLS',
+        source: 'docs/cli.md',
+      },
       {
         mark: 'yes',
         text: 'Mutual TLS between nodes by default; overlay encryption opt-in',

@@ -3,8 +3,10 @@
 #
 # Consumes the prebuilt release binaries assembled by
 # .github/workflows/release.yml into dist/linux-<arch>/, so multi-arch
-# builds never compile under QEMU. Base is ubuntu:24.04 to match the
-# glibc of the CI runners that built the binaries.
+# builds never compile under QEMU. The binaries are built in
+# debian:bullseye-slim against glibc 2.31, so they run on Debian 11+,
+# Ubuntu 20.04+ and Fedora 34+; ubuntu:24.04 is a safe runtime base
+# because glibc is forward-compatible, not backward.
 #
 # Local build (from a release archive, e.g. aarch64):
 #   mkdir -p dist/linux-arm64 && tar -xzf minga-aarch64-unknown-linux-gnu.tar.gz -C dist/linux-arm64
