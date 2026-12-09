@@ -216,8 +216,13 @@ async fn replicated_bus_survives_losing_one_server() {
     // Every server is a meta peer by now, but the leader learns each peer's
     // limits from its periodic stats; until then placement reports it offline.
     // A tenant's assignment bucket made before the cluster is raised must be
-    // raised with it.
-    bus.ensure_tenant_resources("default").await.unwrap();
+    // raised with it. The first provisioning also reads the freshly created
+    // status bucket, whose stream may not have a leader yet (#284), so it
+    // retries like the rest of the test instead of unwrapping the first try.
+    eventually("ensure default tenant resources", || {
+        bus.ensure_tenant_resources("default")
+    })
+    .await;
     eventually("raise replicas", || bus.ensure_replicas(3)).await;
     for stream in [
         "MINGA_EVENTS",
@@ -321,4 +326,43 @@ async fn replicated_bus_survives_losing_one_server() {
     servers[victim].child.wait().expect("reap stopped server");
     let status = eventually("get_status", || survivor.get_status("internal.ha-test")).await;
     assert_eq!(status.as_deref(), Some(&b"running"[..]));
+}
+
+/// Regression test for #284: on a freshly formed cluster the first KV read
+/// can happen before the freshly created bucket's stream has elected a
+/// leader, and the raw read answers `503 no responders`. Provisioning must
+/// wait that window out itself; on unfixed code this test fails with the
+/// `503` on its first `ensure_tenant_resources` call.
+#[tokio::test]
+async fn ensure_tenant_resources_retries_until_bucket_has_leader() {
+    let (_servers, seeds, _names) = start_cluster().await;
+    let bus = NatsBus::connect(&seeds)
+        .await
+        .expect("connect to the seed list");
+    // No `eventually` wrapper: `ensure_tenant_resources` itself retries the
+    // window in which the status bucket's stream has no leader yet.
+    bus.ensure_tenant_resources("default")
+        .await
+        .expect("first provisioning must wait for the bucket leader");
+
+    // Force the same race on a freshly created *replicated* bucket: raised
+    // to three copies, its leader is elected a moment after creation, and a
+    // raw read in that window is the `503 no responders` of the CI flake.
+    eventually("raise replicas", || bus.ensure_replicas(3)).await;
+    bus.ensure_tenant_resources("race")
+        .await
+        .expect("provision a tenant whose assignment bucket is born replicated");
+    assert_eq!(replicas(&bus, "KV_MINGA_ASSIGN_race").await, 3);
+    let race_bucket = bus
+        .jetstream()
+        .get_key_value("MINGA_ASSIGN_race")
+        .await
+        .expect("get the freshly raised bucket");
+    eventually("read fresh bucket", || async {
+        race_bucket
+            .entry("incarnation.race")
+            .await
+            .map_err(|e| minga_bus::BusError::Kv(e.to_string()))
+    })
+    .await;
 }
