@@ -534,6 +534,27 @@ same results before and after a raise, for the level-2 rule too. Tests with two 
 maximum levels show the refusal, through the store, the API and `minga-ctl`.
 No live rolling upgrade has exercised it.
 
+**A Raft log written by `v1.3.0-rc.1` is not supported for replay on this
+build or later (#243).** rc.1 refused a cross-tenant ingress-port conflict
+inside the Raft apply; #210 scoped that refusal to the tenant without gating
+it on a level, so an entry rc.1 refused replays as applied on rc.2 and later,
+and ADR 0009 §2 would require a new level for that. rc.1 was a pre-release,
+so its logs are declared unsupported for replay instead of gated, and a CI
+check now fails any later change to an apply refusal that does not bump the
+level. A cluster that ran rc.1 moves by export and import, not by replay:
+
+1. On the rc.1 cluster, run `minga state export -o minga-state.json` (see
+   [docs/cli.md](cli.md#client-commands) and [docs/backup.md](backup.md); it carries
+   desired state, not secret values, volume data or TLS material).
+2. Build a fresh cluster on this build and deploy its managers and workers.
+3. Restore with `minga state import minga-state.json` (add `--overwrite` to
+   replace objects that already exist). The import is written through Raft
+   under the new cluster's apply rules, so nothing replays an rc.1 entry.
+
+Do not rejoin a manager whose `raft_log.redb` was written by rc.1 to an
+rc.2-or-later cluster; the purge of #242 disposes of old logs after a first
+start on this build but cannot undo an entry already applied differently.
+
 ## Known issues and limits in this candidate
 
 Open on 2026-11-30: the high-priority issues and the medium ones that affect an

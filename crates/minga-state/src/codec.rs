@@ -56,10 +56,15 @@ pub const V11_FORMAT_VERSION: u8 = 11;
 
 /// The newest apply-rule level this build implements (ADR 0009).
 ///
-/// Level 1 is every refusal `apply_command` made through v1.3.0-rc.1. Level 2
-/// refuses to remove a secret a service names (#289). A change that makes an
-/// entry fail which an earlier build applied must be gated on the next level
-/// and bump this constant; see the ADR before adding one.
+/// Level 1 is every refusal `apply_command` makes in v1.3.0-rc.2 and later,
+/// including the ingress-port conflict scoped to one tenant (#210). That
+/// scoping is deliberately not gated: a log written by v1.3.0-rc.1 is not
+/// supported for replay (#243, see the 1.3.0 release notes), so no level has
+/// to preserve rc.1's cross-tenant refusal. Level 2 refuses to remove a
+/// secret a service names (#289). Any later change that makes an entry fail
+/// which an earlier supported build applied must be gated on the next level
+/// and bump this constant; see the ADR before adding one, and note that
+/// scripts/check-apply-rules-gate.sh fails CI without the bump.
 pub const APPLY_RULES_VERSION: u32 = 2;
 
 /// Metadata key that holds the apply-rule level in force in each redb file.

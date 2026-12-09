@@ -63,6 +63,25 @@ jobs:
 
       - name: Workspace tests
         run: cargo test --workspace
+
+  apply-rules-gate:
+    # ADR 0009 §2, #243: an apply refusal that changes what an earlier
+    # supported build applied must be gated on a new level. Fails the PR when
+    # minga-state's apply code changes a refusal without bumping
+    # APPLY_RULES_VERSION. Escape hatch: "apply-rules: exempt" in a commit
+    # message, with the reason.
+    name: Apply-refusal changes bump the rule level
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check apply refusals are level-gated
+        run: sh scripts/check-apply-rules-gate.sh "origin/${{ github.base_ref }}" HEAD
+
   nats:
     name: NATS suites (never silently skipped)
     runs-on: ubuntu-24.04
