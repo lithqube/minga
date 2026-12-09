@@ -2405,6 +2405,8 @@ pub async fn update_service(
 
     let comparable = |s: &minga_state::types::Service| minga_state::types::Service {
         previous: None,
+        stop_grace_period_secs: None,
+        stop_signal: None,
         update: Default::default(),
         rollback: None,
         ..s.clone()
@@ -2414,6 +2416,8 @@ pub async fn update_service(
     } else {
         Some(Box::new(minga_state::types::Service {
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
             ..existing.clone()
         }))
     };
@@ -5467,6 +5471,8 @@ mod tests {
             update: Default::default(),
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
             extra_hosts: Vec::new(),
         }
     }

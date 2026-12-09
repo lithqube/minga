@@ -582,6 +582,13 @@ pub struct Service {
     /// The spec this one replaced, kept until the rollout settles.
     #[serde(default)]
     pub previous: Option<Box<Service>>,
+    /// Compose `stop_grace_period`, parsed to seconds. `None` = the runtime
+    /// default (10 s between the stop signal and SIGKILL).
+    #[serde(default)]
+    pub stop_grace_period_secs: Option<u64>,
+    /// Compose `stop_signal`, e.g. `SIGINT`. `None` = SIGTERM.
+    #[serde(default)]
+    pub stop_signal: Option<String>,
 }
 
 impl Service {
@@ -855,6 +862,58 @@ pub struct TaskSpec {
     /// Additional `/etc/hosts` entries: `[(hostname, ip)]`.
     #[serde(default)]
     pub extra_hosts: Vec<(String, String)>,
+    /// Seconds between the stop signal and SIGKILL. `None` = the runtime
+    /// default (10 s).
+    #[serde(default)]
+    pub stop_grace_period_secs: Option<u64>,
+    /// Signal sent first on stop, e.g. `SIGINT`. `None` = SIGTERM.
+    #[serde(default)]
+    pub stop_signal: Option<String>,
+}
+
+/// Parses a Compose/Docker `stop_signal` value — a signal name with or without
+/// the `SIG` prefix (`SIGINT`, `INT`) or a bare number (`2`) — into a signal
+/// number. `None` when the value names no known signal.
+pub fn parse_signal(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    if let Ok(n) = trimmed.parse::<u32>() {
+        return (1..=31).contains(&n).then_some(n);
+    }
+    let name = trimmed.strip_prefix("SIG").unwrap_or(trimmed);
+    Some(match name {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "ILL" => 4,
+        "TRAP" => 5,
+        "ABRT" | "IOT" => 6,
+        "BUS" => 7,
+        "FPE" => 8,
+        "KILL" => 9,
+        "USR1" => 10,
+        "SEGV" => 11,
+        "USR2" => 12,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "TERM" => 15,
+        "STKFLT" => 16,
+        "CHLD" | "CLD" => 17,
+        "CONT" => 18,
+        "STOP" => 19,
+        "TSTP" => 20,
+        "TTIN" => 21,
+        "TTOU" => 22,
+        "URG" => 23,
+        "XCPU" => 24,
+        "XFSZ" => 25,
+        "VTALRM" => 26,
+        "PROF" => 27,
+        "WINCH" => 28,
+        "IO" | "POLL" => 29,
+        "PWR" => 30,
+        "SYS" => 31,
+        _ => return None,
+    })
 }
 
 /// Restart policy for a task.
@@ -1309,6 +1368,8 @@ mod tests {
             update: UpdatePolicy::default(),
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
         }
     }
 
@@ -1482,6 +1543,8 @@ mod tests {
             rollback: None,
             previous: None,
             extra_hosts: vec![],
+            stop_grace_period_secs: None,
+            stop_signal: None,
         };
         let bytes = crate::codec::encode(&svc).unwrap();
         let back: Service = crate::codec::decode(&bytes).unwrap();
@@ -1563,5 +1626,20 @@ mod tests {
         let bytes = crate::codec::encode(&spec).unwrap();
         let back: TaskSpec = crate::codec::decode(&bytes).unwrap();
         assert_eq!(back, spec);
+    }
+
+    #[test]
+    fn parse_signal_accepts_names_and_numbers() {
+        assert_eq!(parse_signal("SIGTERM"), Some(15));
+        assert_eq!(parse_signal("TERM"), Some(15));
+        assert_eq!(parse_signal("SIGINT"), Some(2));
+        assert_eq!(parse_signal("int"), None); // names are case-sensitive
+        assert_eq!(parse_signal("2"), Some(2));
+        assert_eq!(parse_signal(" 9 "), Some(9));
+        assert_eq!(parse_signal("SIGKILL"), Some(9));
+        assert_eq!(parse_signal("0"), None);
+        assert_eq!(parse_signal("32"), None);
+        assert_eq!(parse_signal("SIGNOPE"), None);
+        assert_eq!(parse_signal(""), None);
     }
 }

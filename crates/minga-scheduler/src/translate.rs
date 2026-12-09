@@ -347,6 +347,31 @@ fn translate_service(
         .map(|(host, ip)| (host.clone(), ip.clone().unwrap_or_default()))
         .collect();
 
+    // stop_grace_period is a Go-style duration; an unparseable value fails the
+    // deploy loudly instead of being dropped.
+    let stop_grace_period_secs = match &svc.stop_grace_period {
+        None => None,
+        Some(raw) => Some(parse_duration_secs(raw).ok_or_else(|| {
+            TranslateError::Service(
+                name.to_string(),
+                format!("invalid stop_grace_period {raw:?}: expected e.g. \"60s\", \"1m30s\""),
+            )
+        })?),
+    };
+    // stop_signal must name a known signal; it is parsed again on the node.
+    let stop_signal = match &svc.stop_signal {
+        None => None,
+        Some(raw) => {
+            if minga_state::types::parse_signal(raw).is_none() {
+                return Err(TranslateError::Service(
+                    name.to_string(),
+                    format!("invalid stop_signal {raw:?}: expected e.g. \"SIGINT\" or \"2\""),
+                ));
+            }
+            Some(raw.clone())
+        }
+    };
+
     Ok(Service {
         id: format!("{stack}.{name}"),
         tenant_id: DEFAULT_TENANT_ID.to_owned(),
@@ -377,6 +402,8 @@ fn translate_service(
             Some(r) => Some(compose_update_config_to_policy(r, name, "rollback_config")?),
         },
         previous: None,
+        stop_grace_period_secs,
+        stop_signal,
     })
 }
 
@@ -1399,6 +1426,58 @@ volumes:
             .expect("compose should load")
             .project;
         translate_project(&project, "shop", None).map(|mut s| s.services.remove(0))
+    }
+
+    #[test]
+    fn translate_carries_stop_grace_period_and_stop_signal() {
+        let svc = translate_one(
+            r#"
+services:
+  db:
+    image: postgres:17
+    stop_grace_period: 60s
+    stop_signal: SIGINT
+"#,
+        )
+        .unwrap();
+        assert_eq!(svc.stop_grace_period_secs, Some(60));
+        assert_eq!(svc.stop_signal.as_deref(), Some("SIGINT"));
+    }
+
+    #[test]
+    fn translate_stop_keys_default_to_none() {
+        let svc = translate_one(
+            r#"
+services:
+  web:
+    image: nginx
+"#,
+        )
+        .unwrap();
+        assert_eq!(svc.stop_grace_period_secs, None);
+        assert_eq!(svc.stop_signal, None);
+    }
+
+    #[test]
+    fn translate_rejects_invalid_stop_grace_period_and_signal() {
+        let bad_grace = translate_one(
+            r#"
+services:
+  db:
+    image: postgres:17
+    stop_grace_period: whenever
+"#,
+        );
+        assert!(bad_grace.is_err());
+        let bad_signal = translate_one(
+            r#"
+services:
+  db:
+    image: postgres:17
+    stop_signal: SIGNOPE
+"#,
+        );
+        assert!(bad_signal.is_err());
     }
 
     /// `docker stack rm` removes what carries the stack label (#289), so an

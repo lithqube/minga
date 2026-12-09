@@ -1069,6 +1069,8 @@ mod tests {
             update: Default::default(),
             rollback: None,
             previous: None,
+            stop_grace_period_secs: None,
+            stop_signal: None,
         };
 
         let ca_key = rcgen::KeyPair::generate().unwrap();
