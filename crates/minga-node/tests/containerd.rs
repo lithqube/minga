@@ -841,6 +841,7 @@ async fn task_deleted_from_containerd_is_failed_and_restarted() {
             condition: RestartCondition::Any,
             delay_secs: 1,
             max_attempts: None,
+            window_secs: None,
         },
         ..Default::default()
     };

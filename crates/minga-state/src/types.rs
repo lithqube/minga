@@ -928,6 +928,12 @@ pub struct RestartPolicy {
     /// Maximum number of restart attempts. `None` = unlimited.
     #[serde(default)]
     pub max_attempts: Option<u32>,
+    /// Time window in seconds over which `max_attempts` is counted. A run
+    /// that lasts longer than the window resets the attempt count, as in
+    /// Swarm, so crashes spread out over time never exhaust the limit.
+    /// `None` (or 0) = the count never resets.
+    #[serde(default)]
+    pub window_secs: Option<u64>,
 }
 
 fn default_restart_delay() -> u64 {
@@ -940,6 +946,7 @@ impl Default for RestartPolicy {
             condition: RestartCondition::None,
             delay_secs: default_restart_delay(),
             max_attempts: None,
+            window_secs: None,
         }
     }
 }
@@ -1595,6 +1602,7 @@ mod tests {
             condition: RestartCondition::OnFailure,
             delay_secs: 5,
             max_attempts: Some(3),
+            window_secs: Some(60),
         };
         let bytes = crate::codec::encode(&policy).unwrap();
         let back: RestartPolicy = crate::codec::decode(&bytes).unwrap();
@@ -1607,6 +1615,7 @@ mod tests {
         assert_eq!(policy.condition, RestartCondition::None);
         assert_eq!(policy.delay_secs, 1);
         assert_eq!(policy.max_attempts, None);
+        assert_eq!(policy.window_secs, None);
     }
 
     #[test]
@@ -1620,6 +1629,7 @@ mod tests {
                 condition: RestartCondition::Any,
                 delay_secs: 10,
                 max_attempts: Some(5),
+                window_secs: None,
             },
             ..Default::default()
         };

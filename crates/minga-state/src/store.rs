@@ -1392,6 +1392,7 @@ impl StateStore {
         match snapshot.format_version {
             crate::codec::FORMAT_VERSION
             | crate::codec::V9_FORMAT_VERSION
+            | crate::codec::V15_FORMAT_VERSION
             | crate::codec::V14_FORMAT_VERSION
             | crate::codec::V13_FORMAT_VERSION
             | crate::codec::V12_FORMAT_VERSION
@@ -1629,6 +1630,14 @@ fn check_legacy_shape(service: &Service, from_version: u8) -> Result<(), StateEr
             service.id
         )));
     }
+    if from_version <= crate::codec::V15_FORMAT_VERSION
+        && service.restart_policy.window_secs.is_some()
+    {
+        return Err(StateError::BadSnapshot(format!(
+            "service `{}`: a pre-v16 snapshot cannot declare restart_policy.window_secs",
+            service.id
+        )));
+    }
     service.previous.as_deref().map_or(Ok(()), |previous| {
         check_legacy_shape(previous, from_version)
     })
@@ -1655,6 +1664,16 @@ fn legacy_growth(service: &Service, from_version: u8) -> Result<u64, StateError>
         if from_version < crate::codec::V14_FORMAT_VERSION {
             object.remove("stop_grace_period_secs");
             object.remove("stop_signal");
+        }
+        // v16 is the first format that stored the restart window, so only
+        // older formats grew by it.
+        if from_version <= crate::codec::V15_FORMAT_VERSION {
+            if let Some(rp) = object
+                .get_mut("restart_policy")
+                .and_then(|r| r.as_object_mut())
+            {
+                rp.remove("window_secs");
+            }
         }
         if let Some(previous) = object.get_mut("previous") {
             strip(previous, from_version);

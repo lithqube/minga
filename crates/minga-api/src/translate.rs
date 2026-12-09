@@ -369,6 +369,10 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
                 .MaxAttempts
                 .filter(|&n| n > 0)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            window_secs: p
+                .Window
+                .filter(|&n| n > 0)
+                .map(|n| n.div_ceil(1_000_000_000)),
         },
     };
 
@@ -963,7 +967,7 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
                     ),
                     Delay: Some(svc.restart_policy.delay_secs * 1_000_000_000),
                     MaxAttempts: svc.restart_policy.max_attempts.map(u64::from),
-                    Window: None,
+                    Window: svc.restart_policy.window_secs.map(|s| s * 1_000_000_000),
                 }),
                 Networks: networks.clone(),
                 LogDriver: None,
@@ -2156,6 +2160,27 @@ mod tests {
         let svc = service_spec_to_state(&spec).unwrap();
         assert_eq!(svc.restart_policy.condition, RestartCondition::OnFailure);
         assert_eq!(svc.restart_policy.delay_secs, 1);
+
+        // #257: a window is carried as whole seconds, rounded up, and 0
+        // means no window.
+        spec.TaskTemplate.RestartPolicy = Some(models::RestartPolicy {
+            Window: Some(90_000_000_000),
+            ..Default::default()
+        });
+        let svc = service_spec_to_state(&spec).unwrap();
+        assert_eq!(svc.restart_policy.window_secs, Some(90));
+        spec.TaskTemplate.RestartPolicy = Some(models::RestartPolicy {
+            Window: Some(500_000_000),
+            ..Default::default()
+        });
+        let svc = service_spec_to_state(&spec).unwrap();
+        assert_eq!(svc.restart_policy.window_secs, Some(1));
+        spec.TaskTemplate.RestartPolicy = Some(models::RestartPolicy {
+            Window: Some(0),
+            ..Default::default()
+        });
+        let svc = service_spec_to_state(&spec).unwrap();
+        assert_eq!(svc.restart_policy.window_secs, None);
     }
 
     #[test]
@@ -2202,6 +2227,7 @@ mod tests {
                 condition: RestartCondition::OnFailure,
                 delay_secs: 5,
                 max_attempts: Some(3),
+                window_secs: None,
             },
             secrets: vec![SecretRef::new("stack_key", "/run/secrets/key")],
             command: vec!["--port".into(), "8000".into()],

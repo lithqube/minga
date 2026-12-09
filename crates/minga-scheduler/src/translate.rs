@@ -501,6 +501,11 @@ fn translate_restart_policy(
         if let Some(delay) = &rp.delay {
             policy.delay_secs = parse_duration_secs(delay).unwrap_or(1);
         }
+        // A window of 0 means no window, as in the Docker API: the attempt
+        // count then never resets.
+        if let Some(window) = &rp.window {
+            policy.window_secs = parse_duration_secs(window).filter(|&w| w > 0);
+        }
         policy.max_attempts = rp.max_attempts;
     } else if let Some((condition, max_attempts)) = legacy {
         policy.condition = condition;
@@ -1275,6 +1280,41 @@ mod tests {
     }
 
     #[test]
+    fn restart_policy_window_is_carried() {
+        // #257: deploy.restart_policy.window was parsed and dropped.
+        let svc = make_compose_service(
+            "image: nginx:latest\ndeploy:\n  restart_policy:\n    condition: on-failure\n    max_attempts: 3\n    window: 60s",
+        );
+        let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+        assert_eq!(result.restart_policy.max_attempts, Some(3));
+        assert_eq!(result.restart_policy.window_secs, Some(60));
+
+        // Compound and hour-scale Go durations parse too.
+        let svc = make_compose_service(
+            "image: nginx:latest\ndeploy:\n  restart_policy:\n    window: 1m30s",
+        );
+        let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+        assert_eq!(result.restart_policy.window_secs, Some(90));
+
+        // A zero or unparseable window means no window, as in the Docker API.
+        for window in ["0s", "not-a-duration"] {
+            let svc = make_compose_service(&format!(
+                "image: nginx:latest\ndeploy:\n  restart_policy:\n    window: {window}"
+            ));
+            let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+            assert_eq!(
+                result.restart_policy.window_secs, None,
+                "window {window:?} must mean no window"
+            );
+        }
+
+        // No window declared: the attempt count never resets.
+        let svc = make_compose_service("image: nginx:latest\nrestart: on-failure:3");
+        let result = translate_service("web", &svc, "test", &empty_project(), None).unwrap();
+        assert_eq!(result.restart_policy.window_secs, None);
+    }
+
+    #[test]
     fn restart_policy_unknown_value_is_refused() {
         for (yaml, value) in [
             (
@@ -1321,6 +1361,7 @@ mod tests {
         );
         assert_eq!(result.restart_policy.delay_secs, 5);
         assert_eq!(result.restart_policy.max_attempts, Some(3));
+        assert_eq!(result.restart_policy.window_secs, None);
     }
 
     #[test]
