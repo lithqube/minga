@@ -435,6 +435,83 @@ async fn containerd_task_has_a_pids_limit() {
     assert_eq!(out.trim(), "pids-max=4096");
 }
 
+/// Every task runs under the default seccomp profile: the filter is loaded
+/// (Seccomp: 2 in /proc/self/status) and a syscall the profile denies fails,
+/// while the ordinary busybox image itself starts fine under the filter.
+#[tokio::test]
+async fn containerd_seccomp_profile_is_enforced() {
+    let _namespace = NAMESPACE.read().await;
+    let socket = socket_path();
+    if !containerd_available_at(&socket) {
+        eprintln!("SKIP: containerd not available at {socket}");
+        return;
+    }
+    let runtime = match ContainerdRuntime::connect(&socket).await {
+        Ok(rt) => rt,
+        Err(e) => {
+            assert!(
+                std::env::var_os("MINGA_REQUIRE_CONTAINERD").is_none(),
+                "required containerd connection failed: {e}"
+            );
+            eprintln!("SKIP: cannot connect to containerd: {e}");
+            return;
+        }
+    };
+    let logs_dir = tempfile::tempdir().unwrap();
+    let runtime = runtime.with_logs_dir(logs_dir.path());
+
+    let task_id = "minga-test-seccomp-001".to_string();
+    let spec = minga_state::types::TaskSpec {
+        image: "docker.io/library/busybox:latest".to_string(),
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            // Seccomp: 2 = filter mode. `mount` is only allowed with
+            // CAP_SYS_ADMIN, which the default profile/caps withhold, so the
+            // syscall must fail; without any filter the container would run
+            // unfiltered (Seccomp: 0).
+            "grep -E '^Seccomp' /proc/self/status; mount -t tmpfs none /mnt 2>&1; echo mount_rc=$?; sleep 30"
+                .to_string(),
+        ],
+        ..Default::default()
+    };
+    runtime
+        .start(&task_id, &spec)
+        .await
+        .expect("failed to start container");
+
+    let mut out = String::new();
+    for _ in 0..20 {
+        out = runtime
+            .logs(&task_id, 0)
+            .await
+            .iter()
+            .filter(|c| c.stream == minga_node::runtime::LogStream::Stdout)
+            .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+            .collect();
+        if out.contains("mount_rc=") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    runtime
+        .stop(&task_id)
+        .await
+        .expect("failed to stop container");
+    let seccomp_line = out
+        .lines()
+        .find(|l| l.starts_with("Seccomp:"))
+        .unwrap_or_default();
+    assert!(
+        seccomp_line.ends_with('2'),
+        "seccomp filter must be active (Seccomp: 2): {out:?}"
+    );
+    assert!(
+        out.contains("mount_rc=") && !out.contains("mount_rc=0"),
+        "denied syscall must fail inside the task: {out:?}"
+    );
+}
+
 /// A named `user:` resolves against the image's own /etc/passwd and
 /// /etc/group (BusyBox: user `nobody` is 65534, group `root` is 0).
 #[tokio::test]

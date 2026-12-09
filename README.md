@@ -27,7 +27,7 @@ Named after the [minga](https://en.wikipedia.org/wiki/Minga) of Chiloé, where a
 >
 > These are in `v1.3.0-rc.2` and on `main`, not in the v1.2.0 release.
 >
-> Other current limits: no seccomp profile; Raft TLS without mTLS still warns rather than refusing off-loopback; `minga-ctl` client-certificate contexts currently support tenant-scoped change-request workflows over direct HTTPS.
+> Other current limits: Raft TLS without mTLS still warns rather than refusing off-loopback; `minga-ctl` client-certificate contexts currently support tenant-scoped change-request workflows over direct HTTPS. (Container tasks do run under Moby's default seccomp profile, with no tenant opt-out.)
 >
 > Details: [changelog](CHANGELOG.md), [release notes](docs/release-1.2.0.md), [architecture](docs/architecture.md), [supported topologies](docs/topologies.md), [CLI reference](docs/cli.md), [planning state](.planning/STATE.md).
 >

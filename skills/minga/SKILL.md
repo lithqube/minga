@@ -151,8 +151,9 @@ tagged v1.2.0 does not include Phase 13 mesh, Phase 15 tenants or agent usage.
 - Wasmtime fuel, epoch timeout and memory limits are enforced. Capability
   grants are parsed and validated, but WASI host imports are not linked, so
   guest I/O and HTTP egress are unavailable. Firecracker remains a stub.
-- No seccomp profile. Raft TLS without mTLS warns rather than refusing
-  off-loopback binds.
+- Every container task runs under Moby's default seccomp profile (no tenant
+  opt-out). Raft TLS without mTLS warns rather than refusing off-loopback
+  binds.
 
 ## Where to read more
 

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use minga_state::types::TaskSpec;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::image::ImageConfiguration;
 use super::proto::Mount;
@@ -87,6 +87,55 @@ pub struct OciLinux {
     pub masked_paths: Vec<String>,
     #[serde(rename = "readonlyPaths", skip_serializing_if = "Vec::is_empty")]
     pub readonly_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seccomp: Option<OciSeccomp>,
+}
+
+/// `linux.seccomp` of the OCI runtime spec: a syscall filter runc installs
+/// before the container process starts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciSeccomp {
+    #[serde(rename = "defaultAction")]
+    pub default_action: String,
+    #[serde(rename = "defaultErrnoRet", skip_serializing_if = "Option::is_none")]
+    pub default_errno_ret: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architectures: Option<Vec<String>>,
+    #[serde(rename = "archMap", skip_serializing_if = "Vec::is_empty")]
+    pub arch_map: Vec<OciSeccompArchMap>,
+    pub syscalls: Vec<OciSeccompSyscall>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciSeccompArchMap {
+    pub architecture: String,
+    #[serde(rename = "subArchitectures", skip_serializing_if = "Option::is_none")]
+    pub sub_architectures: Option<Vec<String>>,
+}
+
+/// One seccomp rule. `names` and `action` are typed; the remaining keys
+/// (`errnoRet`, `args`, `includes`, `excludes`) round-trip verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OciSeccompSyscall {
+    pub names: Vec<String>,
+    pub action: String,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Moby's default seccomp profile, embedded verbatim. Apache-2.0 licensed —
+/// see `seccomp_default.json.NOTE.md` for the notice.
+const DEFAULT_SECCOMP_JSON: &str = include_str!("seccomp_default.json");
+
+/// The seccomp profile every container task runs under: Moby's default
+/// (defaultAction `SCMP_ACT_ERRNO`, with `archMap` covering x86_64/x86/x32
+/// and aarch64/arm, so the same profile applies on arm64 and x86_64).
+///
+/// There is deliberately no opt-out: the API refuses an active
+/// `privileges.seccomp` and no Compose key disables the filter, so a tenant
+/// cannot run a task without it.
+pub fn default_seccomp() -> OciSeccomp {
+    serde_json::from_str(DEFAULT_SECCOMP_JSON).expect("embedded default seccomp profile must parse")
 }
 
 /// Paths runc hides (bind-mounts /dev/null or an empty tmpfs over), as Docker does.
@@ -497,10 +546,11 @@ pub fn spec_from_task(container_id: &str, spec: &TaskSpec) -> OciSpec {
             cgroups_path: None,
             // Docker's defaults: a root task must not write host-global
             // kernel knobs (core_pattern, sysrq-trigger) or read kernel memory.
-            // shortcut: no seccomp profile yet; add Docker's default profile
-            // when the Compose and API hardening keys are honoured.
             masked_paths: MASKED_PATHS.iter().map(|p| p.to_string()).collect(),
             readonly_paths: READONLY_PATHS.iter().map(|p| p.to_string()).collect(),
+            // Every task gets Moby's default syscall filter; there is no
+            // opt-out (see `default_seccomp`).
+            seccomp: Some(default_seccomp()),
         },
         annotations,
     }
@@ -923,6 +973,47 @@ mod tests {
         for path in ["/proc/sys", "/proc/sysrq-trigger"] {
             assert!(readonly.iter().any(|p| p == path), "{path} not read-only");
         }
+    }
+
+    #[test]
+    fn spec_carries_default_seccomp_profile() {
+        for task in [base_spec(), {
+            let mut ts = base_spec();
+            ts.resources.memory_bytes = 512 * 1024 * 1024;
+            ts
+        }] {
+            let json = serde_json::to_value(spec_from_task("c1", &task)).unwrap();
+            let sc = &json["linux"]["seccomp"];
+            assert_eq!(sc["defaultAction"], "SCMP_ACT_ERRNO");
+            assert_eq!(sc["defaultErrnoRet"], 1);
+            // The profile maps both supported host architectures.
+            let archs: Vec<&str> = sc["archMap"]
+                .as_array()
+                .expect("archMap present")
+                .iter()
+                .map(|a| a["architecture"].as_str().unwrap())
+                .collect();
+            assert!(archs.contains(&"SCMP_ARCH_X86_64"), "x86_64: {archs:?}");
+            assert!(archs.contains(&"SCMP_ARCH_AARCH64"), "aarch64: {archs:?}");
+        }
+    }
+
+    #[test]
+    fn seccomp_profile_allows_ordinary_denies_kernel_syscalls() {
+        let sc = default_seccomp();
+        assert_eq!(sc.default_action, "SCMP_ACT_ERRNO");
+        let allowed = |name: &str| {
+            sc.syscalls
+                .iter()
+                .any(|s| s.action == "SCMP_ACT_ALLOW" && s.names.iter().any(|n| n == name))
+        };
+        // Ordinary workloads need these; kernel-level operations stay denied.
+        assert!(allowed("getpid") && allowed("execve") && allowed("chroot"));
+        assert!(!allowed("kexec_load"));
+        assert!(!allowed("swapon"));
+        assert!(!allowed("swapoff"));
+        assert!(!allowed("pivot_root"));
+        assert!(!allowed("create_module"));
     }
 
     #[test]
