@@ -19,6 +19,7 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 libc.workspace = true
+minga-state = { path = "../minga-state" }
 # The workspace reqwest has no TLS backend; https:// endpoints need one.
 reqwest = { workspace = true, features = ["rustls-tls"] }
 rpassword.workspace = true

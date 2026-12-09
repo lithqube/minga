@@ -2214,8 +2214,17 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // Shared with the node networking setup (Linux containerd) so task
+    // namespaces quarantined at start are published in the node label (#260).
+    let quarantine = std::sync::Arc::new(minga_node::QuarantineState::default());
     // The node announces itself only after its bus connection is ready.
-    let _membership = match minga_node::NodeMembership::start(bus.clone(), identity).await {
+    let _membership = match minga_node::NodeMembership::start_with_quarantine(
+        bus.clone(),
+        identity,
+        quarantine.clone(),
+    )
+    .await
+    {
         Ok(membership) => membership,
         Err(error) => {
             eprintln!("error: cannot publish node lease: {error}");
@@ -2296,6 +2305,7 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
     let networking: Option<Arc<minga_node::NetworkSetup>> = if args.runtime == "containerd" {
         Some(Arc::new(
             minga_node::NetworkSetup::new(format!("{}/net", args.data_dir))
+                .with_quarantine_state(quarantine.clone())
                 .with_reserved_tcp_ports(node_tcp_reserved.clone())
                 .with_reserved_udp_ports([(args.common.wg_listen, "WireGuard".to_string())])
                 .with_egress_proxy_port(

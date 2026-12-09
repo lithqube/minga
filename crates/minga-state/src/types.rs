@@ -33,6 +33,11 @@ pub type TenantId = String;
 /// Tenant that owns all state written before tenant-aware deployments.
 pub const DEFAULT_TENANT_ID: &str = "default";
 
+/// Node label carrying the names of the node's quarantined task namespaces
+/// (comma-separated), so `minga-ctl doctor` can report them by name. The node
+/// maintains this label itself; absent or empty means nothing is quarantined.
+pub const NODE_QUARANTINED_NETNS_LABEL: &str = "minga.io/quarantined-netns";
+
 fn default_tenant_id() -> TenantId {
     DEFAULT_TENANT_ID.to_owned()
 }
