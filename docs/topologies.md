@@ -13,7 +13,7 @@ reference](cli.md).
 | [Container image](#container-image) | Supported | Image verified on arm64 |
 | [Multi-node](#multi-node) | **Supported; T2 and T3 live-verified** | Raft mTLS, NATS client/route mTLS, worker partition/rejoin, cross-node ingress, isolation and manager-relay failover on OrbStack Ubuntu VMs. T4 scale remains untested. |
 
-Not supported: nodes running different versions and TLS on the API listener.
+Not supported: nodes running different versions.
 See [what is not supported](#not-supported) for alternatives and limits.
 
 ## Single host
@@ -207,12 +207,26 @@ option. See [ADR 0006](adr/0006-workers-leave-raft.md#11-bus-partitions-preserve
   endpoints; NAT-isolated workers use manager relays. Keep manager hosts
   trusted because relay traffic is visible.
 
+## API client TLS and roles
+
+The manager's API listener supports HTTPS with mandatory client-certificate
+authentication: `--api-tls-cert`, `--api-tls-key` and `--api-client-ca`, all
+three together (a partial set fails startup; see
+[cli.md](cli.md#api-flags-manager-only)). A non-loopback `--api-bind` without
+`--api-token` or API client TLS is refused at start. Reach the API through SSH
+(`minga-ctl`) when no TLS or token is configured.
+
+Client certificates from `minga tls issue-client` carry the caller, a role
+(`viewer`, `agent`, `deployer` or `admin`) and a tenant; `O=*` marks a cluster
+operator. The membership and tenant-administration endpoints require a
+cluster-operator identity (an `O=*` client certificate or the configured API
+token), and the token remains the cluster-operator path. [ADR 0005](adr/0005-api-identity-and-roles.md)
+tracks the design and its remaining audit work.
+
 ## Not supported
 
 | Currently unsupported | What to do instead |
 | --- | --- |
 | A multi-manager cluster with a manager lacking a reachable WireGuard endpoint | Configure `--wg-endpoint` and allow its UDP listen port (default 51820) from every node. |
 | Nodes on different Minga versions | Upgrade all nodes together. |
-| TLS on the API listener | Reach the API through SSH (`minga-ctl`) or keep it on a trusted network with a token. |
-| Read-only or per-user API access | One shared token; [ADR 0005](adr/0005-api-identity-and-roles.md) is the proposed design. |
 | macOS or Windows nodes | Linux only; macOS is for building and running the CLIs. |
