@@ -18,6 +18,33 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Child;
 
+/// Parses a byte size as `nats-server` reads it: a plain integer is bytes,
+/// and the suffixes KB, MB, GB, TB, PB (or KiB, MiB, …) are powers of 1024,
+/// case-insensitive, with an optional space, e.g. `8GB`, `512 MiB`,
+/// `8589934592`. Returns `None` for anything else.
+pub fn parse_byte_size(input: &str) -> Option<i64> {
+    let trimmed = input.trim();
+    let split = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let (number, suffix) = trimmed.split_at(split);
+    let value: f64 = number.parse().ok()?;
+    if value <= 0.0 || value > i64::MAX as f64 {
+        return None;
+    }
+    let multiplier: i64 = match suffix.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "KB" | "KIB" | "K" => 1024,
+        "MB" | "MIB" | "M" => 1024_i64.pow(2),
+        "GB" | "GIB" | "G" => 1024_i64.pow(3),
+        "TB" | "TIB" | "T" => 1024_i64.pow(4),
+        "PB" | "PIB" | "P" => 1024_i64.pow(5),
+        _ => return None,
+    };
+    let bytes = value * multiplier as f64;
+    (bytes <= i64::MAX as f64).then_some(bytes as i64)
+}
+
 #[derive(Debug, Error)]
 pub enum SidecarError {
     #[error("failed to create data directory: {0}")]
@@ -960,6 +987,23 @@ mod tests {
         assert_eq!(opts.monitor_port, 8222);
         assert_eq!(opts.max_memory_store, "64MB");
         assert_eq!(opts.max_file_store, "8GB");
+    }
+
+    #[test]
+    fn byte_sizes_parse_like_nats_server_reads_them() {
+        assert_eq!(parse_byte_size("8GB"), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("8gb"), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("512 MiB"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_byte_size("64MB"), Some(64 * 1024 * 1024));
+        assert_eq!(parse_byte_size("1TB"), Some(1024_i64.pow(4)));
+        assert_eq!(parse_byte_size("8589934592"), Some(8_589_934_592));
+        assert_eq!(parse_byte_size("100B"), Some(100));
+        assert_eq!(parse_byte_size("8.5GB"), Some(9_126_805_504));
+        assert_eq!(parse_byte_size("0"), None);
+        assert_eq!(parse_byte_size("-5GB"), None);
+        assert_eq!(parse_byte_size("eight"), None);
+        assert_eq!(parse_byte_size("8XB"), None);
+        assert_eq!(parse_byte_size(""), None);
     }
 
     #[test]

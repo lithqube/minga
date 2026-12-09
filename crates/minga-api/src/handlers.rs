@@ -298,6 +298,12 @@ async fn provision_tenant(app: &AppState, actor: &str, tenant: &Tenant) -> ApiRe
         )));
     }
     let provisioned: ApiResult<()> = async {
+        // Refused before JetStream refuses: a tenant whose reservations would
+        // exceed the file store is rejected here, with the store size and the
+        // total reserved named (issue #261).
+        bus.check_tenant_capacity(&tenant.id)
+            .await
+            .map_err(|error| lifecycle_error("cannot check the JetStream store capacity", error))?;
         bus.claim_tenant(&tenant.id, tenant.generation)
             .await
             .map_err(|error| lifecycle_error("cannot claim the tenant on the bus", error))?;
@@ -391,6 +397,8 @@ async fn append_tenant_audit(
 fn lifecycle_error(what: &str, error: minga_bus::BusError) -> ApiError {
     match error {
         minga_bus::BusError::Fenced(message) => conflict(message),
+        // The store is full for this tenant: a refusal, not a bus failure (#261).
+        minga_bus::BusError::Capacity(message) => conflict(message),
         error => ApiError::Unavailable(format!("{what}: {error}")),
     }
 }
@@ -3772,6 +3780,31 @@ mod tests {
             name: id.into(),
             quotas: Default::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn a_tenant_whose_reservations_exceed_the_store_is_refused_with_409() {
+        let (app, _dir) = app_with_node(1.0).await;
+        let bus = app.bus.clone().unwrap();
+        // 2 GiB: the shared streams (1 GiB) plus one tenant (1088 MiB) do not fit.
+        let store = 2 * 1024 * 1024 * 1024i64;
+        bus.set_max_file_store(store);
+        let error = create_tenant(State(app.clone()), default_caller(), tenant_request("acme"))
+            .await
+            .unwrap_err();
+        let ApiError::Conflict(message) = &error else {
+            panic!("expected 409, got {error:?}");
+        };
+        let reserved = 1024 * 1024 * 1024i64 + 2 * 512 * 1024 * 1024 + 64 * 1024 * 1024;
+        assert!(message.contains(&store.to_string()), "{message}");
+        assert!(message.contains(&reserved.to_string()), "{message}");
+        assert!(app.store.get_tenant("acme").await.unwrap().is_none());
+
+        // Raising the store cap raises the tenant limit with it (#261).
+        bus.set_max_file_store(3 * 1024 * 1024 * 1024);
+        let _ = create_tenant(State(app.clone()), default_caller(), tenant_request("acme"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

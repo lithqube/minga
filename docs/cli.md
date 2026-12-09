@@ -91,6 +91,7 @@ the first start on a build that has to purge an older Raft log
 | `--nats-token`, `MINGA_NATS_TOKEN` | none | Development-only plaintext-loopback token authentication. Mutually exclusive with NATS JWT credentials. |
 | `MINGA_NATS_CREDENTIALS_FILE` | none | Owner-only NATS user `.creds` file for operator/JWT authentication; requires mTLS. |
 | `--nats-replicas <N>` | `1` | Copies of the event, status, lease, and assignment streams/buckets. Set 3 or 5 on a cluster with at least that many servers. Works with external NATS or route-TLS sidecars. |
+| `--nats-max-file-store <SIZE>`, `MINGA_NATS_MAX_FILE_STORE` | `8GB` | Manager only. JetStream file store cap, e.g. `8GB` (KB–TB are powers of 1024, as `nats-server` reads them; a plain number is bytes). With the bundled sidecar this is the server's `max_file_store`; either way it is also the cap tenant creation is checked against: creating a tenant whose stream reservations would exceed it answers 409 naming the store size and the total reserved, so raising the flag raises both the store and the tenant limit. Supported tenant count per store size: 8 GB → 6 tenants, 16 GB → 14, 32 GB → 29, 64 GB → 59 (formula: `(cap − 1 GiB shared) / 1088 MiB per tenant`). |
 | `--nats-server-cert <PEM>`, `--nats-server-key <PEM>`, `--nats-client-ca <PEM>` | none | Manager only. Client-facing TLS for the built-in NATS sidecar; client certificates are required for transport. |
 | `--nats-listen-addr <ADDR>` | loopback | Manager only. Address of the built-in sidecar's listener; a non-loopback address requires TLS. |
 | `--nats-cluster-route <URL>` | none | Repeat for existing sidecar routes, e.g. `nats://manager-1:6222`. Requires route TLS. |
@@ -409,6 +410,7 @@ race.
 | `MINGA_NATS_SYS_CREDENTIALS_FILE` | `minga manager` | Owner-only `.creds` file for the NATS system account. |
 | `MINGA_NATS_TLS_CA`, `MINGA_NATS_TLS_CERT`, `MINGA_NATS_TLS_KEY`, `MINGA_NATS_TLS_SERVER_NAME` | Everything that connects to NATS | Client certificate settings for a `tls://` URL. |
 | `MINGA_NATS_REPLICAS` | Node roles | Same as `--nats-replicas`. |
+| `MINGA_NATS_MAX_FILE_STORE` | `minga manager` | Same as `--nats-max-file-store`. |
 | `MINGA_TENANT_ID` | `minga worker` | Tenant bound to this worker node (default `default`). |
 | `MINGA_NODE_JOIN_TOKEN_FILE` | `minga worker` | File containing the short-lived token for first enrollment of a non-default tenant worker. |
 | `MINGA_JOIN_TOKEN_KEY_FILE` | Managers | Shared owner-only HMAC key file used to issue/validate tenant-bound node join tokens. |
