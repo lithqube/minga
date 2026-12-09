@@ -113,6 +113,13 @@ pub struct MemoryBus {
     failing_audit: Mutex<HashSet<String>>,
     /// Set by [`MemoryBus::fail_account_claim_updates`].
     failing_account_claims: AtomicBool,
+    /// Test hook: when set, log publishes never return (simulates a stopped
+    /// NATS sidecar whose JetStream ack never arrives). Set by
+    /// [`MemoryBus::set_hang_logs`].
+    hang_logs: AtomicBool,
+    /// Test hook: when set, log publishes fail immediately (simulates a down
+    /// bus). Set by [`MemoryBus::set_fail_logs`].
+    fail_logs: AtomicBool,
 }
 struct Lease {
     refreshed_at: Instant,
@@ -165,7 +172,35 @@ impl MemoryBus {
             usage_ids: Mutex::new(HashSet::new()),
             failing_status: Mutex::new(HashSet::new()),
             failing_assignments: Mutex::new(HashSet::new()),
+            hang_logs: AtomicBool::new(false),
+            fail_logs: AtomicBool::new(false),
         })
+    }
+
+    /// Makes log publishes hang forever (`true`) or return to normal
+    /// (`false`), simulating a stopped NATS sidecar whose JetStream ack
+    /// never arrives.
+    pub fn set_hang_logs(&self, hang: bool) {
+        self.hang_logs.store(hang, Ordering::SeqCst);
+    }
+
+    /// Makes log publishes fail immediately (`true`) or succeed again
+    /// (`false`), simulating a bus that is down.
+    pub fn set_fail_logs(&self, fail: bool) {
+        self.fail_logs.store(fail, Ordering::SeqCst);
+    }
+
+    /// Test hook shared by the log publish paths: hangs when
+    /// [`MemoryBus::set_hang_logs`] was called, errors when
+    /// [`MemoryBus::set_fail_logs`] was called.
+    async fn log_publish_gate(&self) -> Result<()> {
+        if self.hang_logs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.fail_logs.load(Ordering::SeqCst) {
+            return Err(BusError::Publish("log bus down".to_string()));
+        }
+        Ok(())
     }
 
     fn check_fence(&self, tenant_id: &str, fence: crate::DeleteFence) -> Result<()> {
@@ -1021,6 +1056,7 @@ impl EventBus for MemoryBus {
     }
 
     async fn publish_log(&self, task_id: &str, entry: &LogEntry) -> Result<()> {
+        self.log_publish_gate().await?;
         if entry.task_id != task_id {
             return Err(BusError::Publish(
                 "log subject task ID does not match entry".to_string(),
@@ -1049,6 +1085,7 @@ impl EventBus for MemoryBus {
         task_id: &str,
         entry: &LogEntry,
     ) -> Result<()> {
+        self.log_publish_gate().await?;
         validate_tenant_id(tenant_id)?;
         if entry.task_id != task_id {
             return Err(BusError::Publish(

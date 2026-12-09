@@ -9,7 +9,8 @@
 //! task status and agent run steps go through JetStream."
 //!
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use minga_state::types::{
     TaskState, WorkloadKind,
 };
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::agent::{AgentError, AgentExecutor, AgentStatus};
 use crate::failure::{self, Failure};
@@ -326,6 +327,92 @@ fn build_dns_store(
     store
 }
 
+/// Bounded capacity of the log ship buffer, in chunks. When the bus is slow
+/// or down and the buffer fills, the oldest chunk is dropped and counted
+/// (#276).
+const LOG_SHIP_BUFFER_CAPACITY: usize = 1024;
+
+/// Bounded buffer of log chunks waiting to be published to the bus.
+///
+/// `stream_logs` only enqueues here; a background task drains the queue and
+/// performs the (potentially blocking) JetStream publish+ack, so the
+/// reconcile pass never waits on the bus and `check_restarts` runs on time
+/// even during a NATS outage (#276). When the buffer is full the oldest
+/// chunk is dropped and counted in `minga_log_chunks_dropped_total`.
+struct LogShipper {
+    queue: Mutex<VecDeque<LogEntry>>,
+    notify: Notify,
+    capacity: usize,
+    /// Per-shipper drop counter, mirrored into the Prometheus metric. Kept
+    /// locally so tests can assert exact deltas without global-registry
+    /// pollution from other tests running in parallel.
+    dropped: AtomicU64,
+    /// Set once the background drain task has been spawned.
+    spawned: tokio::sync::OnceCell<()>,
+}
+
+impl LogShipper {
+    fn new(capacity: usize) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            capacity,
+            dropped: AtomicU64::new(0),
+            spawned: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// Number of chunks dropped so far (buffer overflow + publish failures).
+    #[cfg(test)]
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn count_drop(&self, reason: &str) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        minga_telemetry::METRICS
+            .log_chunks_dropped_total
+            .with_label_values(&[reason])
+            .inc();
+    }
+
+    /// Enqueue a chunk for shipping. Never blocks on the bus: if the buffer
+    /// is full the oldest chunk is dropped (and counted) to make room.
+    async fn enqueue(&self, entry: LogEntry) {
+        let mut queue = self.queue.lock().await;
+        if queue.len() >= self.capacity {
+            if let Some(oldest) = queue.pop_front() {
+                let task_id = oldest.task_id.clone();
+                self.count_drop("buffer_full");
+                tracing::warn!(
+                    task = %task_id,
+                    "log ship buffer full; dropped oldest chunk"
+                );
+            }
+        }
+        queue.push_back(entry);
+        drop(queue);
+        self.notify.notify_one();
+    }
+
+    /// Pop and publish every queued chunk. Called by the background drain
+    /// task; tests also call it inline (via [`Supervisor::flush_logs`]) to
+    /// make the async shipper deterministic.
+    async fn drain(&self, bus: &Arc<dyn EventBus>, tenant_id: &str, node_id: NodeId) {
+        loop {
+            let next = self.queue.lock().await.pop_front();
+            let Some(entry) = next else { break };
+            if let Err(e) = bus
+                .publish_tenant_node_log(tenant_id, node_id, &entry.task_id, &entry)
+                .await
+            {
+                self.count_drop("publish_failed");
+                tracing::warn!(task = %entry.task_id, error = %e, "failed to publish log entry");
+            }
+        }
+    }
+}
+
 /// The node supervisor. Runs a reconcile loop that converges the local
 /// container/agent state with the tasks assigned to this node.
 ///
@@ -360,6 +447,10 @@ pub struct Supervisor {
     gave_up_unknown: Mutex<HashSet<TaskId>>,
     /// Marked after every finished pass; `/healthz` reads it.
     progress: minga_telemetry::SupervisorProgress,
+    /// Bounded log ship buffer. The reconcile pass only enqueues here; a
+    /// background task publishes to the bus so restarts never wait on a
+    /// slow/down JetStream (#276).
+    log_shipper: Arc<LogShipper>,
     #[cfg(target_os = "linux")]
     networking: Option<SupervisorNetworking>,
 }
@@ -452,9 +543,17 @@ impl Supervisor {
             unknown_passes: Mutex::new(HashMap::new()),
             gave_up_unknown: Mutex::new(HashSet::new()),
             progress: minga_telemetry::SupervisorProgress::new(),
+            log_shipper: Arc::new(LogShipper::new(LOG_SHIP_BUFFER_CAPACITY)),
             #[cfg(target_os = "linux")]
             networking: None,
         }
+    }
+
+    /// Override the log ship buffer capacity (tests use a small buffer to
+    /// exercise the drop-oldest path without enqueueing thousands of chunks).
+    pub fn with_log_ship_capacity(mut self, capacity: usize) -> Self {
+        self.log_shipper = Arc::new(LogShipper::new(capacity));
+        self
     }
 
     /// Reports each finished pass to `progress`, which backs `/healthz`.
@@ -494,7 +593,8 @@ impl Supervisor {
         let mut actions = self.assignment_reconcile().await;
         if let Some(bus) = &self.bus {
             self.publish_status(bus).await;
-            self.stream_logs(bus).await;
+            self.ensure_log_drainer(bus).await;
+            self.stream_logs().await;
         }
         self.check_health().await;
 
@@ -1025,10 +1125,53 @@ impl Supervisor {
         actions
     }
 
-    /// Stream log output from running containers and agents to the bus.
-    /// Uses per-task sequence cursors so evicted ring chunks do not stall
-    /// shipping (AC1) and gaps are counted and logged exactly once (AC2).
-    async fn stream_logs(&self, bus: &Arc<dyn EventBus>) {
+    /// Ensure the background log-shipping task is running (spawned once per
+    /// supervisor). The task drains the bounded buffer to the bus, so the
+    /// reconcile pass itself never waits on a JetStream ack (#276).
+    async fn ensure_log_drainer(&self, bus: &Arc<dyn EventBus>) {
+        let shipper = self.log_shipper.clone();
+        let bus = bus.clone();
+        let tenant_id = self.tenant_id.clone();
+        let node_id = self.node_id;
+        self.log_shipper
+            .spawned
+            .get_or_init(move || {
+                let shipper = shipper.clone();
+                let bus = bus.clone();
+                let tenant_id = tenant_id.clone();
+                async move {
+                    tokio::spawn(async move {
+                        loop {
+                            // Drain whatever is queued, then wait for the next
+                            // enqueue. `notify_one` stores a permit when no
+                            // one is waiting, so an enqueue that happens
+                            // during the drain is not missed.
+                            shipper.drain(&bus, &tenant_id, node_id).await;
+                            shipper.notify.notified().await;
+                        }
+                    });
+                }
+            })
+            .await;
+    }
+
+    /// Drain every queued log chunk to the bus inline. Production ships from
+    /// the background task; tests call this after `reconcile_once` to make
+    /// the async shipper deterministic.
+    #[cfg(test)]
+    async fn flush_logs(&self) {
+        if let Some(bus) = &self.bus {
+            self.log_shipper
+                .drain(bus, &self.tenant_id, self.node_id)
+                .await;
+        }
+    }
+
+    /// Collect log output from running containers and agents into the ship
+    /// buffer. Uses per-task sequence cursors so evicted ring chunks do not
+    /// stall shipping (AC1) and gaps are counted and logged exactly once
+    /// (AC2). Publishing happens in the background task, never here (#276).
+    async fn stream_logs(&self) {
         // --- Container logs ---
         let running = self.running.lock().await;
         for (task_id, container_id) in running.iter() {
@@ -1071,12 +1214,7 @@ impl Supervisor {
                     data: chunk.data.clone(),
                     timestamp: now_millis(),
                 };
-                if let Err(e) = bus
-                    .publish_tenant_node_log(&self.tenant_id, self.node_id, task_id, &entry)
-                    .await
-                {
-                    tracing::warn!(task = %task_id, error = %e, "failed to publish log entry");
-                }
+                self.log_shipper.enqueue(entry).await;
                 *cursor = chunk.seq;
             }
         }
@@ -1120,21 +1258,7 @@ impl Supervisor {
                                 data,
                                 timestamp: now_millis(),
                             };
-                            if let Err(e) = bus
-                                .publish_tenant_node_log(
-                                    &self.tenant_id,
-                                    self.node_id,
-                                    task_id,
-                                    &entry,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    task = %task_id,
-                                    error = %e,
-                                    "failed to publish agent log"
-                                );
-                            }
+                            self.log_shipper.enqueue(entry).await;
                         }
                         *offset = 1; // Mark as published
                     }
@@ -2745,6 +2869,7 @@ mod assignment_tests {
         let runtime = Arc::new(MockRuntime::new());
         let supervisor = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
 
         let status = bus
             .get_tenant_status("default", &subjects::kv_node_task_status(7, "task-1"))
@@ -2962,6 +3087,7 @@ mod assignment_tests {
         let (supervisor, _, bus) = setup(7).await;
         write_assignment(&bus, &assignment("task-1")).await;
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let first_count = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -2970,6 +3096,7 @@ mod assignment_tests {
         assert!(first_count > 0);
 
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         assert_eq!(
             bus.tenant_log_history("default", "task-1", 0)
                 .await
@@ -2985,6 +3112,7 @@ mod assignment_tests {
         write_assignment(&bus, &agent_assignment("agent-1")).await;
 
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         assert!(!bus
             .tenant_log_history("default", "agent-1", 0)
             .await
@@ -3195,6 +3323,7 @@ mod assignment_tests {
 
         // First reconcile: all 20 must ship.
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let after_first = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3204,6 +3333,7 @@ mod assignment_tests {
 
         // Second reconcile with same ring: nothing new must ship.
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let after_second = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3227,6 +3357,7 @@ mod assignment_tests {
             .insert(container_id, evicted_ring);
 
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let after_third = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3289,6 +3420,7 @@ mod assignment_tests {
             .unwrap()
             .insert(container_id.clone(), first_batch);
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let count_a = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3318,6 +3450,7 @@ mod assignment_tests {
         // (a) Gap pass: 5 surviving chunks ship; cursor advances to 14.
         //     The gap-warn must fire EXACTLY ONCE (once per gap, not per chunk).
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let count_b = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3342,6 +3475,7 @@ mod assignment_tests {
             .unwrap()
             .insert(container_id.clone(), gap_batch);
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let count_c = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3372,6 +3506,7 @@ mod assignment_tests {
             .unwrap()
             .insert(container_id, second_gap_batch);
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let count_d = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3436,6 +3571,7 @@ mod assignment_tests {
         // cursor == 0, first.seq == 5 → 4 dropped chunks.
         // AC4: gap-warn MUST fire exactly once.
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let after_first = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3456,6 +3592,7 @@ mod assignment_tests {
             .unwrap()
             .insert(container_id, overflowed);
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         assert_eq!(
             gap_warn_count.load(Ordering::SeqCst),
             1,
@@ -3498,6 +3635,7 @@ mod assignment_tests {
 
         // First reconcile: cursor==0, first.seq==1 → 1 > 0+1 is false → no gap.
         supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
         let count = bus
             .tenant_log_history("default", "task-1", 0)
             .await
@@ -3509,5 +3647,191 @@ mod assignment_tests {
             0,
             "fresh ring with seq==1 and cursor==0: gap-warn must NOT fire"
         );
+    }
+
+    // --- #276: log shipping ships from its own task; restarts never wait ---
+
+    fn log_chunks(from: u64, to: u64) -> Vec<crate::runtime::ContainerLog> {
+        use crate::runtime::LogStream as RtStream;
+        (from..=to)
+            .map(|s| crate::runtime::ContainerLog {
+                stream: RtStream::Stdout,
+                data: format!("chunk-{s}\n").into_bytes(),
+                seq: s,
+            })
+            .collect()
+    }
+
+    fn dropped_metric_total() -> f64 {
+        ["buffer_full", "publish_failed"]
+            .iter()
+            .map(|reason| {
+                minga_telemetry::METRICS
+                    .log_chunks_dropped_total
+                    .with_label_values(&[reason])
+                    .get()
+            })
+            .sum()
+    }
+
+    /// AC1 (#276): with the bus hanging on every log publish (NATS sidecar
+    /// stopped, JetStream ack never arrives), a crashed task must still
+    /// restart within one reconcile pass. Before the fix `stream_logs`
+    /// awaited each publish inline, so `check_restarts` never ran.
+    #[tokio::test]
+    async fn crashed_task_restarts_while_log_publish_hangs_276_ac1() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        let mut logging = assignment("logging");
+        logging.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: None,
+        };
+        let mut crashed = assignment("crashed");
+        crashed.spec.restart_policy = minga_state::types::RestartPolicy {
+            condition: RestartCondition::Any,
+            delay_secs: 0,
+            max_attempts: None,
+        };
+        write_assignment(&bus, &logging).await;
+        write_assignment(&bus, &crashed).await;
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(runtime.container_count(), 2);
+
+        // The logging task writes chunks steadily...
+        let logging_container = runtime
+            .list()
+            .await
+            .iter()
+            .find(|c| c.task_id == "logging")
+            .unwrap()
+            .id
+            .clone();
+        runtime
+            .injected_logs
+            .lock()
+            .unwrap()
+            .insert(logging_container, log_chunks(1, 50));
+
+        // ...the NATS sidecar "stops" (every log publish hangs forever)...
+        bus.set_hang_logs(true);
+        // ...and the other task crashes.
+        let crashed_container = runtime
+            .list()
+            .await
+            .iter()
+            .find(|c| c.task_id == "crashed")
+            .unwrap()
+            .id
+            .clone();
+        runtime.mark_failed(&crashed_container);
+
+        // One pass must restart the crashed task even though log shipping
+        // waits on JetStream: reconcile_once must complete, not hang.
+        let actions = tokio::time::timeout(Duration::from_secs(10), supervisor.reconcile_once())
+            .await
+            .expect("reconcile_once must not wait on JetStream log acks (#276)")
+            .unwrap();
+        assert!(actions >= 1, "crashed task must restart in the same pass");
+        assert!(
+            supervisor
+                .running_tasks()
+                .await
+                .contains(&"crashed".to_string()),
+            "crashed task must be running again after one pass"
+        );
+    }
+
+    /// AC2 (#276): when the bus is down and the bounded ship buffer fills,
+    /// the oldest chunks are dropped and every drop is counted in
+    /// `minga_log_chunks_dropped_total`.
+    #[tokio::test]
+    async fn dropped_log_chunks_are_counted_while_bus_is_down_276_ac2() {
+        // Drive the shipper directly so the counts are exact (no background
+        // drainer racing the assertions).
+        let shipper = LogShipper::new(4);
+        let memory = MemoryBus::new();
+        memory.set_fail_logs(true);
+        let bus: Arc<dyn EventBus> = memory;
+
+        let metric_before = dropped_metric_total();
+
+        // 10 chunks into a buffer of 4: 6 dropped as oldest (buffer_full)...
+        for s in 1..=10u64 {
+            shipper
+                .enqueue(LogEntry::stdout("task-1", format!("chunk-{s}\n")))
+                .await;
+        }
+        assert_eq!(shipper.dropped_count(), 6, "oldest 6 chunks dropped");
+        // ...then the drainer fails all 4 remaining publishes (bus down).
+        shipper.drain(&bus, "default", 7).await;
+        assert_eq!(
+            shipper.dropped_count(),
+            10,
+            "6 buffer_full + 4 publish_failed drops, all counted"
+        );
+
+        // AC2: the drops are visible in the metric, not just the local counter.
+        let metric_after = dropped_metric_total();
+        assert_eq!(
+            metric_after - metric_before,
+            10.0,
+            "every dropped chunk must be counted in minga_log_chunks_dropped_total"
+        );
+        assert!(
+            bus.tenant_log_history("default", "task-1", 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing may reach the bus while it is down"
+        );
+    }
+
+    /// AC3 (#276): after the bus returns, log shipping resumes without a
+    /// node restart.
+    #[tokio::test]
+    async fn logs_resume_after_bus_returns_276_ac3() {
+        let (supervisor, runtime, bus) = setup(7).await;
+        write_assignment(&bus, &assignment("task-1")).await;
+        supervisor.reconcile_once().await.unwrap();
+
+        let container_id = runtime.list().await[0].id.clone();
+        let inject = |from: u64, to: u64| {
+            runtime
+                .injected_logs
+                .lock()
+                .unwrap()
+                .insert(container_id.clone(), log_chunks(from, to));
+        };
+
+        inject(1, 5);
+        supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
+        assert_eq!(
+            bus.tenant_log_history("default", "task-1", 0)
+                .await
+                .unwrap()
+                .len(),
+            5,
+            "chunks before the outage ship normally"
+        );
+
+        // Bus goes down: chunks 6-8 are dropped (counted), then it returns.
+        bus.set_fail_logs(true);
+        inject(6, 8);
+        supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
+        bus.set_fail_logs(false);
+
+        // New chunks after the outage ship normally — no node restart.
+        inject(9, 12);
+        supervisor.reconcile_once().await.unwrap();
+        supervisor.flush_logs().await;
+        let history = bus
+            .tenant_log_history("default", "task-1", 0)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 9, "5 before the outage + 4 after recovery");
+        assert_eq!(history.last().unwrap().data, b"chunk-12\n".to_vec());
     }
 }
