@@ -59,8 +59,6 @@ services:
       - source: api_token
         target: /run/secrets/token
         mode: "0400"
-    configs:
-      - agent_config
     environment:
       INFERENCE_URL: http://inference:8000
       LOG_LEVEL: ${LOG_LEVEL:-info}

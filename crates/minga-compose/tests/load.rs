@@ -450,3 +450,36 @@ fn network_that_is_not_internal_still_loads() {
         load(&yaml, &opts(&[], &[])).unwrap_or_else(|e| panic!("{network:?}: {e}"));
     }
 }
+
+#[test]
+fn service_configs_are_refused() {
+    // Short and long syntax are both refused, even when the referenced
+    // top-level config is declared: the file would never be mounted.
+    for configs in [
+        "[c]",
+        "[{source: c, target: /etc/app.conf, mode: \"0444\"}]",
+    ] {
+        let yaml = format!(
+            "services:\n  web:\n    image: web\n    configs: {configs}\nconfigs:\n  c: {{content: hi}}\n"
+        );
+        let err = load(&yaml, &opts(&[], &[])).expect_err("service configs must not load");
+        assert!(
+            matches!(&err.0[..], [ComposeError::Unsupported { path, key, .. }]
+                if path == "services.web.configs" && key == "configs"),
+            "{configs}: {err}"
+        );
+        assert!(
+            err.to_string().contains("services.web.configs"),
+            "{configs}: {err}"
+        );
+    }
+}
+
+#[test]
+fn empty_service_configs_list_still_loads() {
+    load(
+        "services:\n  web: {image: web, configs: []}\n",
+        &opts(&[], &[]),
+    )
+    .unwrap_or_else(|e| panic!("an empty configs list mounts nothing: {e}"));
+}
