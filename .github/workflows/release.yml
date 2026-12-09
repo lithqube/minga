@@ -104,7 +104,7 @@ jobs:
       # `shared-key` or `prefix-key` no ci.yml job uses, so a branch-built
       # cache can never feed the tagged release.
       - name: Build the release binary
-        run: cargo build --release -p minga-cli -p minga-ctl --target ${{ matrix.target }}
+        run: cargo build --locked --release -p minga-cli -p minga-ctl --target ${{ matrix.target }}
 
       - name: Fetch and verify nats-server
         run: |

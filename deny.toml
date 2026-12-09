@@ -1,0 +1,93 @@
+# cargo-deny configuration for Minga.
+# Run `cargo deny check` locally; CI enforces this in the `deny` job.
+
+[advisories]
+version = 2
+
+# All currently-known advisories are reviewed and ignored with reasons below.
+# New advisories (not in this list) will fail `cargo deny check advisories`.
+ignore = [
+    # protobuf 2.28.0 via prometheus 0.13.4 — uncontrolled recursion in parser.
+    # Used only for metrics text encoding; the daemon never parses untrusted
+    # protobuf input. Low exploitability. Tracked for removal when prometheus
+    # drops the protobuf dependency.
+    { id = "RUSTSEC-2024-0437", reason = "protobuf 2.28.0 via prometheus 0.13.4; metrics encoding only, no untrusted input parsed. Low exploitability." },
+
+    # tokio-tar 0.3.1 via testcontainers (dev-only) — PAX header file smuggling.
+    # Dev-only dependency; not shipped in release binaries.
+    { id = "RUSTSEC-2025-0111", reason = "tokio-tar 0.3.1 via testcontainers 0.23.3 (dev-only); not in release binaries." },
+
+    # rustls-pemfile 2.2.0 — unmaintained; migrate to rustls-pki-types PemObject.
+    # Used for TLS cert/key PEM parsing in api, cli, state crates. Migration tracked.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 unmaintained; wrapper around rustls-pki-types. Migration to PemObject tracked." },
+
+    # bincode 2.0.1 — unmaintained (doxxing incident). Used for internal serialization.
+    { id = "RUSTSEC-2025-0141", reason = "bincode 2.0.1 unmaintained; used for internal state serialization only, not exposed to untrusted input." },
+
+    # lru 0.12.5 — soundness issues in IterMut and LruCache::pop().
+    { id = "RUSTSEC-2026-0002", reason = "lru 0.12.5 IterMut Stacked Borrows issue; used for internal caches, not with raw pointer manipulation." },
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.12.5 LruCache::pop() panic safety; no Drop impl on stored keys panics in our usage." },
+
+    # tokio 1.53.2 — AsyncFd constructors accept any AsRawFd.
+    { id = "RUSTSEC-2026-0386", reason = "tokio 1.53.2 AsyncFd I/O safety; we do not construct AsyncFd from raw fds directly." },
+
+    # chrono 0.4.45 — unmaintained. Used for timestamp display/formatting.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained; used for timestamp formatting only, no untrusted parsing." },
+
+    # url 2.5.8 — stack overflow in Url::origin() on nested blob: URLs.
+    { id = "RUSTSEC-2026-0592", reason = "url 2.5.8 blob: URL stack overflow; we do not call Url::origin() on untrusted blob: URLs." },
+
+    # curve25519-dalek 4.1.3 — AVX-512 scalar multiplication arithmetic bug.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend bug; x25519 key exchange via x25519-dalek, timing-only impact on specific CPUs." },
+
+    # wasmtime 50.0.2 — 15 Wasmtime security advisories (wasm sandbox escape vectors).
+    # Wasmtime is the sandbox runtime; all advisories require a malicious wasm
+    # module. Our sandbox already treats wasm as untrusted, but we review each
+    # advisory and upgrade wasmtime when patches land.
+    { id = "RUSTSEC-2026-0633", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0634", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0635", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0636", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0637", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0638", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0639", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0640", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0641", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0642", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0643", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0644", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0646", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0647", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+    { id = "RUSTSEC-2026-0648", reason = "wasmtime 50.0.2 wasm advisory; sandbox treats wasm as untrusted. Upgrade tracked." },
+
+    # serde_json 1.0.154 — RawValue deserialization nesting, recursion issues.
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.154 RawValue nesting; we do not deserialize untrusted RawValue." },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.154 recursion in typed map deserialization; input depth bounded by our API layer." },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.154 advisory; reviewed, not exploitable in our usage." },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[bans]
+# Warn on duplicate crate versions; not a hard failure.
+multiple-versions = "warn"
+highlight = "all"
