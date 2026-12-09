@@ -2538,6 +2538,57 @@ mod tests {
         assert_eq!(arr[0]["IPAM"]["Config"][0]["Subnet"], "10.100.0.0/24");
     }
 
+    /// Docker CLI 29.x `docker stack deploy` sends `"Options": null` (Go nil
+    /// map, no `omitempty`) in the network-create request; the API must still
+    /// create the network instead of refusing the body.
+    #[tokio::test]
+    async fn create_network_accepts_docker_cli_null_fields() {
+        let (router, _dir) = test_router().await;
+
+        let req_body = serde_json::json!({
+            "Name": "stack_default",
+            "CheckDuplicate": true,
+            "Driver": "overlay",
+            "EnableIPv6": false,
+            "IPAM": {
+                "Driver": "default",
+                "Config": null,
+                "Options": null
+            },
+            "Internal": false,
+            "Attachable": true,
+            "Ingress": false,
+            "Labels": {"com.docker.stack.namespace": "stack"},
+            "Options": null
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1.41/networks/create")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+            .unwrap();
+        let (status, json) = send_request(router.clone(), req).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json["ID"], "stack_default");
+
+        // A wrong type for Options is still refused (axum's JSON extractor
+        // answers 422 for a body that fails to deserialize), not a silent
+        // default.
+        let bad_body = serde_json::json!({
+            "Name": "stack_bad",
+            "Options": "not-a-map"
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1.41/networks/create")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&bad_body).unwrap()))
+            .unwrap();
+        let (status, _json) = send_request(router.clone(), req).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
     #[tokio::test]
     async fn create_secret_with_inline_data_is_rejected() {
         let (router, _dir) = test_router().await;
