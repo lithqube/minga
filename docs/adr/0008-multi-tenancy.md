@@ -126,6 +126,7 @@ Every plan, ADR and PR that adds state, an endpoint, a bus subject, a node-local
   - Tenants sharing hardware: there is no co-location, so there are no microVM or cgroup fairness guarantees to give.
   - Billing.
   - Federation across clusters.
+  - **Subnet-overlap oracle ([#254](https://github.com/lithqube/minga/issues/254)).** Subnets stay unique across the whole cluster because the WireGuard mesh routes a remote task's address as a `/32` in the relevant peer's `AllowedIPs` and the manager relay needs one cluster-unique address per task (ADR 0007), so `create_network` rejects an explicit subnet that overlaps any existing network's — including another tenant's (`crates/minga-api/src/handlers.rs`, `SUBNET_OVERLAP` in `crates/minga-state/src/state_machine.rs`). The 409 never says whose network it overlaps, but a tenant can sweep the overlay supernet with explicit subnets and learn which subnets other tenants use, and from the count how many networks they have. Accepted as a known cross-tenant leak for 1.3.0; per-tenant allocation ranges, which remove the oracle, are the 1.4 follow-up [#379](https://github.com/lithqube/minga/issues/379).
 
 ## Alternatives considered
 
