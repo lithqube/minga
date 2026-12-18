@@ -832,7 +832,7 @@ Supersedes S25 in §8 ("there is no motion anyway").
 | In-page jumps ("Known limits") | Keeps spatial context on the long page | `scroll-behavior: smooth` |
 
 - Everything above is off under `prefers-reduced-motion: reduce`. Nothing animates layout properties, so there is no layout shift.
-- A theme switch is one instant swap, from the toggle or from an OS change while no theme is saved: `.theme-swap` on `<html>` for two frames turns every transition off while the colour tokens change.
+- A theme switch is one instant swap, from the toggle or from an OS change while no theme is saved: `.theme-swap` on `<html>` for two frames turns every transition off while the colour tokens change. That needs the toggle script: with JavaScript off, an OS change mid-visit can still ease text and border colours over 120ms while backgrounds snap. That is accepted, since the alternative is making all hover easing depend on JavaScript.
 - The hero reveal plays once per page load. Its wide and tall layouts swap with `display`, which would restart the animation, so crossing 640px (during the reveal or after it) marks the figure `played`, and the layout it swaps to shows its end state. With the toggle and copy scripts, it is the site's third script.
 - **Icons** come from one hand-drawn 24px stroke set in `src/data/icons.ts`. Each glyph is documented with what it stands for, and it always sits next to text that says the same thing (`aria-hidden`).
 - **Diagram legend:** the outline colours of the deploy and process diagrams (cyan process, magenta Raft, green JetStream) now have a key in the caption. The swatches sit on the dark diagram surface, so they read the same in both themes.

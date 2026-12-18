@@ -76,7 +76,8 @@
 
 /* State changes ease instead of snapping, so the eye links the pointer to what reacted. Only colour,
    border, shadow and a 1px press: nothing that moves layout. A theme switch turns every transition off
-   for its frame (ThemeToggle adds .theme-swap), so the whole page changes in one instant swap. */
+   for its frame (ThemeToggle adds .theme-swap), so the whole page changes in one instant swap. Without
+   JavaScript an OS theme change mid-visit can still ease text colours for 120ms (DESIGN.md §13). */
 .theme-swap,
 .theme-swap * {
   transition: none !important;
