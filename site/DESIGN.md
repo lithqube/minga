@@ -831,7 +831,9 @@ Supersedes S25 in §8 ("there is no motion anyway").
 | Footprint bars | The length gap between Minga and Swarm is the point, so the bars grow from the baseline as the chart scrolls in | CSS scroll-driven (`animation-timeline: view()`); static where unsupported |
 | In-page jumps ("Known limits") | Keeps spatial context on the long page | `scroll-behavior: smooth` |
 
-- Everything above is off under `prefers-reduced-motion: reduce`. Nothing animates layout properties, so there is no layout shift. Page backgrounds don't transition, so a theme switch stays an instant swap.
+- Everything above is off under `prefers-reduced-motion: reduce`. Nothing animates layout properties, so there is no layout shift.
+- A theme switch is one instant swap: the toggle adds `.theme-swap` to `<html>` for two frames, which turns every transition off while the colour tokens change.
+- The hero reveal plays once per page load. Its wide and tall layouts swap with `display`, which would restart the animation, so a small script marks the figure `played` when the last stage lands, and the other layout then starts in its end state. With the toggle and copy scripts, it is the site's third script.
 - **Icons** come from one hand-drawn 24px stroke set in `src/data/icons.ts`. Each glyph is documented with what it stands for, and it always sits next to text that says the same thing (`aria-hidden`).
 - **Diagram legend:** the outline colours of the deploy and process diagrams (cyan process, magenta Raft, green JetStream) now have a key in the caption. The swatches sit on the dark diagram surface, so they read the same in both themes.
 - **Fit lists** mark limits with ✕ in `--warn` and fits with ✓ in `--ok`: shape plus colour.

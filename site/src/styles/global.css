@@ -75,8 +75,12 @@
 }
 
 /* State changes ease instead of snapping, so the eye links the pointer to what reacted. Only colour,
-   border, shadow and a 1px press: nothing that moves layout. Backgrounds of page surfaces are left out
-   so a theme switch stays one instant swap instead of a staggered fade. */
+   border, shadow and a 1px press: nothing that moves layout. A theme switch turns every transition off
+   for its frame (ThemeToggle adds .theme-swap), so the whole page changes in one instant swap. */
+.theme-swap,
+.theme-swap * {
+  transition: none !important;
+}
 @media (prefers-reduced-motion: no-preference) {
   html {
     scroll-behavior: smooth;

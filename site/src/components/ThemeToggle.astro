@@ -19,7 +19,11 @@
   paint();
   btn.addEventListener('click', () => {
     const next = current() === 'dark' ? 'light' : 'dark';
+    // The swap is one frame: colour transitions are off while the tokens change,
+    // so text and borders don't ease while backgrounds snap (DESIGN.md §13).
+    root.classList.add('theme-swap');
     root.dataset.theme = next;
+    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-swap')));
     try {
       localStorage.setItem('theme', next);
     } catch {

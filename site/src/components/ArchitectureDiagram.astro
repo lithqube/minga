@@ -24,7 +24,7 @@ const processSteps = [
 ];
 ---
 
-<figure class="diagram-fig">
+<figure class="diagram-fig" data-reveal={variant === 'hero' ? '' : undefined}>
   {variant === 'hero' && (
     <>
       <svg class="wide" viewBox="0 0 960 190" role="img" aria-labelledby="dh-t dh-d">
@@ -93,7 +93,7 @@ const processSteps = [
           </text>
         </g>
         <line class="wire" style="--i:11" pathLength="1" x1="730" y1="146" x2="776" y2="146" />
-        <g class="step" style="--i:12">
+        <g class="step last" style="--i:12">
           <rect x="780" y="118" width="170" height="56" />
           <text x="865" y="151">
             containerd
@@ -112,7 +112,7 @@ const processSteps = [
           const [head, sub] = s.split(': ');
           const y = 8 + i * 74;
           return (
-            <g class="step" style={`--i:${i * 2}`}>
+            <g class={i === heroSteps.length - 1 ? 'step last' : 'step'} style={`--i:${i * 2}`}>
               <rect x="20" y={y} width="260" height="50" class={i === 2 ? 'raft' : i === 4 ? 'bus' : ''} />
               <text x="150" y={sub ? y + 21 : y + 30}>
                 {head}
@@ -237,6 +237,17 @@ const processSteps = [
     </details>
   </figcaption>
 </figure>
+
+<script>
+  // The hero reveal plays once per page load. Its two layouts swap with `display`, and a newly shown
+  // SVG restarts its CSS animations, so once the last stage lands the figure is marked played and the
+  // other layout (shown when the viewport crosses 640px) starts in its end state.
+  for (const fig of document.querySelectorAll<HTMLElement>('[data-reveal]')) {
+    fig.addEventListener('animationend', (e) => {
+      if (e.target instanceof Element && e.target.classList.contains('last')) fig.classList.add('played');
+    });
+  }
+</script>
 
 <style>
   .diagram-fig {
@@ -367,6 +378,10 @@ const processSteps = [
       animation: wire-in var(--dur) var(--ease-in-out) both;
       animation-delay: calc(var(--i) * 110ms + 150ms);
     }
+  }
+  .played .step,
+  .played .wire {
+    animation: none;
   }
   @keyframes stage-in {
     from {
