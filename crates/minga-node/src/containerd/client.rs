@@ -397,22 +397,27 @@ impl ContainerdClient {
         }
     }
 
-    /// Replace an image's labels (field mask `labels`), e.g. to mark an
+    /// Set `labels` on an image and keep its other labels, e.g. to mark an
     /// image `minga/preloaded` when it was pulled on purpose.
+    ///
+    /// The request carries the stored image, target included: containerd's
+    /// Update handler converts the target before it applies the field mask,
+    /// and an image sent without one took the daemon down in CI. The mask
+    /// names each key (`labels.<key>`), so containerd's own labels survive.
     pub async fn update_image_labels(
         &mut self,
         name: &str,
         labels: std::collections::HashMap<String, String>,
     ) -> Result<(), ClientError> {
+        let mut image = self
+            .get_image(name)
+            .await?
+            .ok_or_else(|| ClientError::ImageNotFound(name.to_string()))?;
+        let mask_paths = labels.keys().map(|key| format!("labels.{key}")).collect();
+        image.labels.extend(labels);
         let request = UpdateImageRequest {
-            image: Some(Image {
-                name: name.to_string(),
-                labels,
-                target: None,
-            }),
-            update_mask: Some(FieldMask {
-                paths: vec!["labels".to_string()],
-            }),
+            image: Some(image),
+            update_mask: Some(FieldMask { paths: mask_paths }),
         };
         let _: UpdateImageResponse = self.unary(request, paths::IMAGE_UPDATE, "").await?;
         Ok(())
