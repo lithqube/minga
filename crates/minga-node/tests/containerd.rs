@@ -1162,4 +1162,3 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
         "pruning an image frees its snapshots"
     );
 }
-}
