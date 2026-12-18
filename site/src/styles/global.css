@@ -27,6 +27,13 @@
   --radius: 2px;
   --header-h: 56px;
   --max: 1200px;
+
+  /* Motion tokens (DESIGN.md §13). Fast for state feedback, slower only for the one-time diagram reveal. */
+  --dur-fast: 120ms;
+  --dur: 220ms;
+  --dur-slow: 360ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 }
 
 :root[data-theme='light'] {
@@ -64,6 +71,37 @@
 @media (prefers-contrast: more), (prefers-reduced-motion: reduce) {
   :root {
     --glow: none;
+  }
+}
+
+/* State changes ease instead of snapping, so the eye links the pointer to what reacted. Only colour,
+   border, shadow and a 1px press: nothing that moves layout. A theme switch turns every transition off
+   for its frame (ThemeToggle adds .theme-swap), so the whole page changes in one instant swap. Without
+   JavaScript an OS theme change mid-visit can still ease text colours for 120ms (DESIGN.md §13). */
+.theme-swap,
+.theme-swap * {
+  transition: none !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+  a,
+  .btn,
+  .copy,
+  .card,
+  .pill,
+  summary {
+    transition:
+      color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur) var(--ease-out),
+      text-decoration-thickness var(--dur-fast) var(--ease-out),
+      transform var(--dur-fast) var(--ease-out);
+  }
+  .btn:active,
+  .copy:active {
+    transform: translateY(1px);
   }
 }
 

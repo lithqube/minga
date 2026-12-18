@@ -817,3 +817,23 @@ A whale with a house where the containers go is a textbook derivative of Moby Do
 #### Glow budget (antislop audit 001)
 
 Glow appears in three places only: the focus ring, the primary button hover, and the hero background light (the cyan and magenta of the Dev-Ferru covers, kept to the hero as its focal point). Nothing else glows.
+
+## 13. Addendum (2026-12-18): motion and explanatory graphics
+
+Supersedes S25 in §8 ("there is no motion anyway").
+
+**Design read:** a developer-tool landing for skeptical ops engineers, in an industrial terminal language with neon-noir accents. Dial ENERGY 2 / RHYTHM 2 / MOTION 2. Motion is allowed only where it explains or confirms something:
+
+| Motion | Purpose | Spec |
+|---|---|---|
+| Hover, focus, press on links, buttons, cards, copy button | Ties the pointer to what reacted, instead of a snap | colour, border, shadow over `--dur-fast` (120ms) `--ease-out`; 1px press on buttons |
+| Hero deploy diagram | Plays the deploy once, in order: each stage appears, then the wire to the next draws | 360ms per stage, 110ms stagger, about 1.6s in all; never loops |
+| Footprint bars | The length gap between Minga and Swarm is the point, so the bars grow from the baseline as the chart scrolls in | CSS scroll-driven (`animation-timeline: view()`); static where unsupported |
+| In-page jumps ("Known limits") | Keeps spatial context on the long page | `scroll-behavior: smooth` |
+
+- Everything above is off under `prefers-reduced-motion: reduce`. Nothing animates layout properties, so there is no layout shift.
+- A theme switch is one instant swap, from the toggle or from an OS change while no theme is saved: `.theme-swap` on `<html>` for two frames turns every transition off while the colour tokens change. That needs the toggle script: with JavaScript off, an OS change mid-visit can still ease text and border colours over 120ms while backgrounds snap. That is accepted, since the alternative is making all hover easing depend on JavaScript.
+- The hero reveal plays once per page load. Its wide and tall layouts swap with `display`, which would restart the animation, so crossing 640px (during the reveal or after it) marks the figure `played`, and the layout it swaps to shows its end state. With the toggle and copy scripts, it is the site's third script.
+- **Icons** come from one hand-drawn 24px stroke set in `src/data/icons.ts`. Each glyph is documented with what it stands for, and it always sits next to text that says the same thing (`aria-hidden`).
+- **Diagram legend:** the outline colours of the deploy and process diagrams (cyan process, magenta Raft, green JetStream) now have a key in the caption. The swatches sit on the dark diagram surface, so they read the same in both themes.
+- **Fit lists** mark limits with ✕ in `--warn` and fits with ✓ in `--ok`: shape plus colour.
