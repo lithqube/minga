@@ -890,7 +890,7 @@ async fn task_deleted_from_containerd_is_failed_and_restarted() {
         eprintln!("SKIP: containerd not available at {socket}");
         return;
     }
-    let mut client = match ContainerdClient::connect(socket.clone()).await {
+    let client = match ContainerdClient::connect(socket.clone()).await {
         Ok(c) => c,
         Err(e) => {
             assert!(
@@ -1052,8 +1052,25 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
         }
     };
 
-    // Pull and unpack a unique image, the same path `minga image pull` uses.
+    // Images other suites preloaded into the shared namespace stay protected
+    // in every prune below, so this test can only ever remove its own image and
+    // never deletes a fixture another test needs.
     let image_ref = "docker.io/library/busybox:1.36.1";
+    let others: Vec<String> = client
+        .list_images()
+        .await
+        .expect("list images")
+        .into_iter()
+        .map(|i| i.name)
+        .filter(|name| name != image_ref)
+        .collect();
+    let others_and_ours: Vec<String> = others
+        .iter()
+        .cloned()
+        .chain([image_ref.to_string()])
+        .collect();
+
+    // Pull and unpack a unique image, the same path `minga image pull` uses.
     pull_image(&client, image_ref, DEFAULT_SNAPSHOTTER)
         .await
         .expect("pull busybox");
@@ -1098,7 +1115,7 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
     let opts = PruneOptions {
         remove: true,
         include_preloaded: false,
-        protected: &[image_ref.to_string()],
+        protected: &others_and_ours,
         snapshotter: DEFAULT_SNAPSHOTTER,
     };
     let report = prune::prune(&mut client, &opts)
@@ -1122,7 +1139,7 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
     let opts = PruneOptions {
         remove: true,
         include_preloaded: false,
-        protected: &[],
+        protected: &others,
         snapshotter: DEFAULT_SNAPSHOTTER,
     };
     let report = prune::prune(&mut client, &opts)
@@ -1140,7 +1157,7 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
     let opts = PruneOptions {
         remove: true,
         include_preloaded: true,
-        protected: &[],
+        protected: &others,
         snapshotter: DEFAULT_SNAPSHOTTER,
     };
     let report = prune::prune(&mut client, &opts).await.expect("prune");
@@ -1161,5 +1178,4 @@ async fn prune_removes_unused_image_and_frees_its_snapshots() {
             .is_none(),
         "pruning an image frees its snapshots"
     );
-}
 }
