@@ -416,15 +416,22 @@ pub struct DeleteImageRequest {
 #[derive(Clone, PartialEq, Message)]
 pub struct DeleteImageResponse {}
 
-/// `containerd.services.images.v1.UpdateImageRequest`. `update_fields`
-/// carries `google.protobuf.FieldMask` paths; on the wire a FieldMask is a
-/// repeated string, so it is modelled as `Vec<String>`.
+/// `google.protobuf.FieldMask`: a message whose field 1 holds the paths. It
+/// must be encoded as a nested message; sent as a bare repeated string,
+/// containerd rejects the request as invalid wire-format data.
+#[derive(Clone, PartialEq, Message)]
+pub struct FieldMask {
+    #[prost(string, repeated, tag = "1")]
+    pub paths: Vec<String>,
+}
+
+/// `containerd.services.images.v1.UpdateImageRequest`.
 #[derive(Clone, PartialEq, Message)]
 pub struct UpdateImageRequest {
     #[prost(message, optional, tag = "1")]
     pub image: Option<Image>,
-    #[prost(string, repeated, tag = "2")]
-    pub update_fields: Vec<String>,
+    #[prost(message, optional, tag = "2")]
+    pub update_mask: Option<FieldMask>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -677,6 +684,21 @@ pub mod paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_image_mask_is_a_nested_field_mask() {
+        let request = UpdateImageRequest {
+            image: None,
+            update_mask: Some(FieldMask {
+                paths: vec!["labels".to_string()],
+            }),
+        };
+        // Field 2 (length 8) wraps a FieldMask whose field 1 (length 6) is
+        // "labels", as containerd's Images/Update expects.
+        let mut expected = vec![0x12, 8, 0x0a, 6];
+        expected.extend_from_slice(b"labels");
+        assert_eq!(request.encode_to_vec(), expected);
+    }
 
     #[test]
     fn descriptor_digest_is_wire_string() {
