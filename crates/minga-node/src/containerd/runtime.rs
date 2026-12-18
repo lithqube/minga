@@ -358,7 +358,11 @@ impl EstablishedFifo {
             .open(&fifo)?;
         // SAFETY: fcntl on a valid fd.
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-        let fd = tokio::io::unix::AsyncFd::new(file)?;
+        // SAFETY: `file` is an owned `File` moved into the `AsyncFd`, so its fd
+        // stays open and refers to the same FIFO until the `AsyncFd` drops it,
+        // and `File::as_raw_fd` always returns that fd. Nothing in this type
+        // closes, dups over or takes back the fd; `run` only `read`s through it.
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(file) }?;
         Ok(Self {
             fd,
             fifo,
