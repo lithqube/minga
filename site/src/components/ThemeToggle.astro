@@ -15,15 +15,22 @@
     btn.setAttribute('aria-pressed', String(dark));
     btn.querySelector('.label')!.textContent = dark ? 'Dark theme' : 'Light theme';
   };
+  // A theme swap is one frame: transitions are off while the colour tokens change, so text and borders
+  // don't ease while backgrounds snap (DESIGN.md §13).
+  const instant = (change: () => void) => {
+    root.classList.add('theme-swap');
+    change();
+    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-swap')));
+  };
   btn.hidden = false;
   paint();
+  // With no saved choice the page follows the OS; its change event fires before the restyle.
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (!root.dataset.theme) instant(paint);
+  });
   btn.addEventListener('click', () => {
     const next = current() === 'dark' ? 'light' : 'dark';
-    // The swap is one frame: colour transitions are off while the tokens change,
-    // so text and borders don't ease while backgrounds snap (DESIGN.md §13).
-    root.classList.add('theme-swap');
-    root.dataset.theme = next;
-    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-swap')));
+    instant(() => (root.dataset.theme = next));
     try {
       localStorage.setItem('theme', next);
     } catch {
