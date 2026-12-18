@@ -1,30 +1,17 @@
 ---
-// `lead`: a card with an icon for the claims an evaluator checks first. Default: a compact list item.
+// `lead`: a card with a large icon for the claims an evaluator checks first. Default: a compact list item
+// with a small icon, so the two tiers differ in size, not only in border (antislop R-14).
 import { url } from '../config/site';
 import type { Feature } from '../data/features';
+import Icon from './Icon.astro';
 
 type Props = Feature;
 const { title, body, caveat, href, linkLabel, source, lead, icon } = Astro.props;
-const paths = {
-  api: 'M8 6l-5 6 5 6m8-12 5 6-5 6M14 4l-4 16',
-  loud: 'M12 4v10m0 4v2M4 20h16L12 4z',
-};
 ---
 
 {lead ? (
   <article class="lead card">
-    {icon && (
-      <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true" focusable="false">
-        <path
-          d={paths[icon]}
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
-    )}
+    <Icon name={icon} size={28} />
     <h3>{title}</h3>
     <p>{body}</p>
     {caveat && <p class="caveat">Limit: {caveat}</p>}
@@ -35,6 +22,7 @@ const paths = {
 ) : (
   <li class="compact">
     <h3>
+      <Icon name={icon} size={18} />
       <a href={url(href)} title={`Source: ${source}`}>
         {title}
       </a>
@@ -54,8 +42,8 @@ const paths = {
   .lead p {
     font-size: 1.05rem;
   }
-  svg {
-    color: var(--accent);
+  .lead > :global(.icon) {
+    display: block;
     margin-bottom: 8px;
   }
   .lead:hover {
@@ -66,6 +54,9 @@ const paths = {
     padding: 12px 0 4px;
   }
   .compact h3 {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
     font-size: var(--step-1);
     margin: 0 0 0.3em;
   }
@@ -73,6 +64,10 @@ const paths = {
   .lead > a {
     display: inline-block;
     padding-block: 11px;
+  }
+  /* Centre on the first line of a wrapping title: the link's 11px padding plus half the leftover line box. */
+  .compact h3 > :global(.icon) {
+    margin-top: 14px;
   }
   .compact p {
     margin: 0 0 0.4em;

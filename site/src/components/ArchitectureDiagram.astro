@@ -35,11 +35,15 @@ const processSteps = [
             <path d="M0 0 10 5 0 10z" fill="#22d3ee" />
           </marker>
         </defs>
-        <g class="row">
+        {/* Each stage is a group with --i, its place in the deploy order; the hero reveals them in that order once. */}
+        <g class="step" style="--i:0">
           <rect x="10" y="20" width="200" height="56" />
           <text x="110" y="53">
             compose.yaml
           </text>
+        </g>
+        <line class="wire" style="--i:1" pathLength="1" x1="210" y1="48" x2="286" y2="48" />
+        <g class="step" style="--i:2">
           <rect x="290" y="20" width="250" height="56" />
           <text x="415" y="45">
             minga manager
@@ -47,6 +51,9 @@ const processSteps = [
           <text class="sub" x="415" y="63">
             Docker Engine API v1.41
           </text>
+        </g>
+        <line class="wire" style="--i:3" pathLength="1" x1="540" y1="48" x2="616" y2="48" />
+        <g class="step" style="--i:4">
           <rect x="620" y="20" width="330" height="56" class="raft" />
           <text x="785" y="45">
             Raft log
@@ -54,10 +61,9 @@ const processSteps = [
           <text class="sub" x="785" y="63">
             desired state · placement
           </text>
-          <line x1="210" y1="48" x2="286" y2="48" />
-          <line x1="540" y1="48" x2="616" y2="48" />
         </g>
-        <g class="row">
+        <path class="wire" style="--i:5" pathLength="1" d="M785 76 V97 H110 V114" fill="none" />
+        <g class="step" style="--i:6">
           <rect x="10" y="118" width="200" height="56" />
           <text x="110" y="143">
             scheduler
@@ -65,6 +71,9 @@ const processSteps = [
           <text class="sub" x="110" y="161">
             Raft leader
           </text>
+        </g>
+        <line class="wire" style="--i:7" pathLength="1" x1="210" y1="146" x2="256" y2="146" />
+        <g class="step" style="--i:8">
           <rect x="260" y="118" width="200" height="56" class="bus" />
           <text x="360" y="143">
             JetStream
@@ -72,6 +81,9 @@ const processSteps = [
           <text class="sub" x="360" y="161">
             assign · status · logs
           </text>
+        </g>
+        <line class="wire" style="--i:9" pathLength="1" x1="460" y1="146" x2="506" y2="146" />
+        <g class="step" style="--i:10">
           <rect x="510" y="118" width="220" height="56" />
           <text x="620" y="143">
             node supervisor
@@ -79,14 +91,13 @@ const processSteps = [
           <text class="sub" x="620" y="161">
             netns · IP · secrets
           </text>
+        </g>
+        <line class="wire" style="--i:11" pathLength="1" x1="730" y1="146" x2="776" y2="146" />
+        <g class="step" style="--i:12">
           <rect x="780" y="118" width="170" height="56" />
           <text x="865" y="151">
             containerd
           </text>
-          <line x1="210" y1="146" x2="256" y2="146" />
-          <line x1="460" y1="146" x2="506" y2="146" />
-          <line x1="730" y1="146" x2="776" y2="146" />
-          <path d="M785 76 V97 H110 V114" fill="none" />
         </g>
       </svg>
       <svg class="tall" viewBox="0 0 300 520" role="img" aria-labelledby="dhv-t dhv-d">
@@ -101,7 +112,7 @@ const processSteps = [
           const [head, sub] = s.split(': ');
           const y = 8 + i * 74;
           return (
-            <g class="row-v">
+            <g class="step" style={`--i:${i * 2}`}>
               <rect x="20" y={y} width="260" height="50" class={i === 2 ? 'raft' : i === 4 ? 'bus' : ''} />
               <text x="150" y={sub ? y + 21 : y + 30}>
                 {head}
@@ -198,6 +209,24 @@ const processSteps = [
   )}
   <figcaption class="muted">
     {caption}
+    {/* The outline colours carry meaning (Raft vs JetStream), so they get a key; the swatches sit on the
+        diagram's own dark surface so they read the same in the light theme. */}
+    <ul class="legend">
+      <li>
+        <span class="swatch" aria-hidden="true" />
+        Minga process or client
+      </li>
+      {variant === 'hero' && (
+        <li>
+          <span class="swatch raft" aria-hidden="true" />
+          Raft: desired state, placement
+        </li>
+      )}
+      <li>
+        <span class="swatch bus" aria-hidden="true" />
+        JetStream: commands, status, logs
+      </li>
+    </ul>
     <details>
       <summary>Text description</summary>
       <ol>
@@ -297,6 +326,65 @@ const processSteps = [
   figcaption {
     font-size: var(--step--1);
     margin-top: 8px;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+    list-style: none;
+    padding: 0;
+    margin: 6px 0 0;
+  }
+  .legend li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .swatch {
+    width: 18px;
+    height: 12px;
+    background: #16213a;
+    border: 2px solid #22d3ee;
+    border-radius: 2px;
+  }
+  .swatch.raft {
+    border-color: #e879f9;
+  }
+  .swatch.bus {
+    border-color: #4ade80;
+  }
+
+  /* Motion (DESIGN.md §13): the hero plays the deploy once, in order, so the reader sees the sequence the
+     arrows describe: stage appears, then the wire to the next stage draws. No loop, no replay on scroll. */
+  @media (prefers-reduced-motion: no-preference) {
+    .wide .step,
+    .tall .step {
+      animation: stage-in var(--dur-slow) var(--ease-out) both;
+      animation-delay: calc(var(--i) * 110ms + 150ms);
+    }
+    .wire {
+      stroke-dasharray: 1;
+      animation: wire-in var(--dur) var(--ease-in-out) both;
+      animation-delay: calc(var(--i) * 110ms + 150ms);
+    }
+  }
+  @keyframes stage-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  @keyframes wire-in {
+    from {
+      opacity: 0;
+      stroke-dashoffset: 1;
+    }
+    40% {
+      opacity: 1;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
   }
   details {
     margin-top: 4px;

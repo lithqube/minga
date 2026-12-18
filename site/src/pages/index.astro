@@ -8,6 +8,7 @@ import CTA from '../components/CTA.astro';
 import FAQ from '../components/FAQ.astro';
 import FeatureCard from '../components/FeatureCard.astro';
 import Hero from '../components/Hero.astro';
+import Icon from '../components/Icon.astro';
 import SocialProof from '../components/SocialProof.astro';
 import { site, url } from '../config/site';
 import { asOf, columns, rows } from '../data/comparison';
@@ -26,6 +27,30 @@ const limitsHtml = (await renderRepoMarkdown(limits.items.map((i) => `- ${i}`).j
 const limitsNote = (await renderRepoMarkdown(limits.note, 'README.md')).html;
 const adrs = listAdrs();
 const crate = (name: string) => `${site.repoUrl}/tree/${site.repoBranch}/crates/${name}`;
+
+// Idle RSS from docs/benchmark.md (v1.0.1, one snapshot per host). Both charts share one scale so the
+// second reads as "the first plus containerd", not as a new axis.
+const footprint: { title: string; note: string; rows: [string, number][] }[] = [
+  {
+    title: 'Orchestration layer',
+    note: 'Minga manager, API and NATS sidecar against dockerd.',
+    rows: [
+      ['Minga', 59],
+      ['Docker Compose host', 101],
+      ['Docker Swarm manager', 311],
+    ],
+  },
+  {
+    title: 'With containerd',
+    note: 'The same hosts, counting the container runtime.',
+    rows: [
+      ['Minga', 119],
+      ['Docker Compose host', 169],
+      ['Docker Swarm manager', 377],
+    ],
+  },
+];
+const footprintMax = Math.max(...footprint.flatMap((g) => g.rows.map(([, mb]) => mb)));
 
 const terminal = `$ cargo build --release -p minga-cli
 $ sudo install -m 0755 target/release/minga /usr/local/bin/minga
@@ -83,11 +108,20 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
           </p>
         </div>
         <dl class="sites">
-          <dt>Edge sites</dt>
+          <dt>
+            <Icon name="edge" />
+            Edge sites
+          </dt>
           <dd>A handful of ARM boards, an uplink that drops, and no room for a heavyweight control plane.</dd>
-          <dt>Air-gapped networks</dt>
+          <dt>
+            <Icon name="airgap" />
+            Air-gapped networks
+          </dt>
           <dd>Nothing pulls from a registry, and every dependency has to be vendored and checksummed.</dd>
-          <dt>Agent workloads</dt>
+          <dt>
+            <Icon name="sandbox" />
+            Agent workloads
+          </dt>
           <dd>They need sandboxed execution, token budgets and LLM egress control, not just “run a container”.</dd>
         </dl>
       </div>
@@ -158,27 +192,37 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
         Idle memory (RSS) of the orchestration layer, measured on three Hetzner ARM64 hosts: Minga v1.0.1, a Docker
         Compose host and a Docker Swarm manager.
       </p>
-      <div class="grid grid-3">
-        <div class="card">
-          <p class="stat mono">59 MB</p>
-          <h3>Minga control plane</h3>
-          <p>
-            Manager, API and the NATS sidecar. <code>dockerd</code> used 101 MB on the Compose host and 311 MB on the
-            Swarm manager.
-          </p>
-        </div>
-        <div class="card">
-          <p class="stat mono">119 MB</p>
-          <h3>With containerd</h3>
-          <p>The same comparison counting the container runtime: 169 MB for Compose, 377 MB for Swarm.</p>
-        </div>
-        <div class="card">
+      <div class="footprint">
+        {footprint.map((g) => (
+          <figure class="card bars">
+            <figcaption>
+              <h3>{g.title}</h3>
+              <p class="muted">{g.note}</p>
+            </figcaption>
+            <dl>
+              {g.rows.map(([name, mb], i) => (
+                <div class={i === 0 ? 'row self' : 'row'}>
+                  <dt>{name}</dt>
+                  <dd>
+                    <span class="track">
+                      <span class="bar" style={`--w:${((mb / footprintMax) * 100).toFixed(1)}%`} />
+                    </span>
+                    <span class="v mono">{mb} MB</span>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </figure>
+        ))}
+        <div class="card proxies">
           <p class="stat mono">0</p>
-          <h3>Port proxy processes</h3>
-          <p>
-            Published ports use iptables DNAT. The Compose host ran one <code>docker-proxy</code> per published port, 4
-            in all.
-          </p>
+          <div>
+            <h3>Port proxy processes</h3>
+            <p>
+              Published ports use iptables DNAT. The Compose host ran one <code>docker-proxy</code> per published port,
+              4 in all.
+            </p>
+          </div>
         </div>
       </div>
       <Callout kind="limit">
@@ -443,8 +487,15 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
     margin: 0;
   }
   .sites dt {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     font: 700 var(--step-1) var(--mono);
     margin-top: 1em;
+  }
+  /* Indent the description under the label text, past the 24px icon and its gap. */
+  .sites dd {
+    padding-left: 34px;
   }
   .sites dt:first-child {
     margin-top: 0;
@@ -456,6 +507,108 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
     font: 700 var(--step-4) var(--mono);
     color: var(--accent);
     margin: 0 0 0.2em;
+  }
+  .footprint {
+    display: grid;
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  @media (min-width: 960px) {
+    .footprint {
+      grid-template-columns: 1fr 1fr;
+    }
+    .proxies {
+      grid-column: 1 / -1;
+    }
+  }
+  .bars {
+    margin: 0;
+  }
+  .bars figcaption p {
+    margin: 0 0 16px;
+  }
+  .bars dl {
+    display: grid;
+    gap: 12px;
+    margin: 0;
+  }
+  .bars .row {
+    display: grid;
+    grid-template-columns: 11.5rem 1fr;
+    gap: 4px 12px;
+    align-items: center;
+  }
+  @media (max-width: 479px) {
+    .bars .row {
+      grid-template-columns: 1fr;
+    }
+  }
+  .bars dt {
+    font-size: var(--step--1);
+  }
+  .bars .self dt {
+    font-weight: 700;
+  }
+  .bars dd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+  }
+  .track {
+    flex: 1;
+  }
+  /* Data end rounded, baseline end square; Minga carries the accent, the others the neutral ink. */
+  .bar {
+    display: block;
+    width: var(--w);
+    height: 12px;
+    background: var(--muted);
+    border-radius: 0 4px 4px 0;
+    transform-origin: left;
+  }
+  .self .bar {
+    background: var(--accent);
+  }
+  /* Fixed width so every track is the same length and all bars share one scale. */
+  .v {
+    flex: none;
+    width: 6ch;
+    text-align: right;
+    font-size: var(--step--1);
+    white-space: nowrap;
+  }
+  /* Bars grow from the baseline as the chart scrolls in, so the length difference is what the eye
+     tracks. One timeline per chart (the figure's), never per bar: every bar is at the same fraction in
+     every frame, so mid-scroll the ratios are still true. Scroll-driven, no JS; browsers without it,
+     and reduced-motion users, get the static bars. */
+  @supports (animation-timeline: view()) {
+    @media (prefers-reduced-motion: no-preference) {
+      .bars {
+        view-timeline-name: --chart;
+      }
+      .bar {
+        animation: bar-grow var(--ease-out) both;
+        animation-timeline: --chart;
+        animation-range: entry 25% cover 35%;
+      }
+    }
+  }
+  @keyframes bar-grow {
+    from {
+      transform: scaleX(0);
+    }
+  }
+  .proxies {
+    display: flex;
+    gap: 20px;
+    align-items: center;
+  }
+  .proxies .stat {
+    margin: 0;
+  }
+  .proxies p {
+    margin: 0;
   }
   .compact-list {
     list-style: none;
@@ -530,13 +683,23 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
     border-left: 3px solid var(--warn);
     padding-left: 16px;
   }
-  .not :global(ul),
-  .limits {
+  /* Lists only: the README limits arrive as a ul inside div.limits, which must not indent a second time. */
+  .not :global(ul) {
     padding-left: 1.2em;
     margin-bottom: 0.6em;
   }
   .not :global(li) {
     margin-bottom: 0.5em;
+  }
+  /* Shape plus colour, never colour alone: a cross for a limit, a tick for a fit. Browsers without
+     ::marker content keep the plain bullet, and the headings still say which list is which. */
+  .not :global(li)::marker {
+    content: '✕  ';
+    color: var(--warn);
+  }
+  .fits li::marker {
+    content: '✓  ';
+    color: var(--ok);
   }
   .arch h3 {
     margin-top: 1.2em;
