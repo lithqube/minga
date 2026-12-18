@@ -410,7 +410,9 @@ impl ContainerdClient {
                 labels,
                 target: None,
             }),
-            update_fields: vec!["labels".to_string()],
+            update_mask: Some(FieldMask {
+                paths: vec!["labels".to_string()],
+            }),
         };
         let _: UpdateImageResponse = self.unary(request, paths::IMAGE_UPDATE, "").await?;
         Ok(())

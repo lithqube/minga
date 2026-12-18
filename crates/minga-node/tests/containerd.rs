@@ -890,7 +890,7 @@ async fn task_deleted_from_containerd_is_failed_and_restarted() {
         eprintln!("SKIP: containerd not available at {socket}");
         return;
     }
-    let mut client = match ContainerdClient::connect(socket.clone()).await {
+    let client = match ContainerdClient::connect(socket.clone()).await {
         Ok(c) => c,
         Err(e) => {
             assert!(
