@@ -4,6 +4,7 @@
 
 ### Changes
 - **A tagged release publishes its archives again (#383).** The release workflow looked up the pushed image's digest by the git tag (`v1.3.0-rc.3`), but the image is tagged without the `v` (`1.3.0-rc.3`), so the lookup failed and the publish job never ran: `v1.3.0-rc.3` has no archives, `SHA256SUMS`, signatures or SBOM. The digest now comes from the push itself. Re-running the rc.3 workflow does not help, because it runs the workflow file from the tag; the archives ship with the next tag. The rc.3 image is published as `ghcr.io/lithqube/minga:1.3.0-rc.3`.
+- **`minga image pull` labels the image as preloaded again (#394).** The label update sent containerd its field mask as a bare string instead of a `FieldMask` message, so containerd refused it, the pull printed `warning: pulled, but cannot label as preloaded`, and `minga image prune` (#274) then treated the image as unused. The update now sends the stored image, target included, and names only the `minga/preloaded` key, so labels containerd set itself are kept. Images pulled on rc.3 have no label: pull them again to keep them out of a prune.
 
 ## [1.3.0-rc.3] — 2026-12-09
 
