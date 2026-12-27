@@ -39,7 +39,7 @@ export const strengths: Strength[] = [
   },
   {
     title: 'Control over LLM traffic.',
-    body: 'Containers call models through a proxy that keeps provider keys out of the container, restricts routes and models, and records tokens and cost.',
+    body: 'Containers call models through a proxy that keeps provider keys out of the container, restricts routes and models, and records tokens, plus cost for routes that set input and output prices.',
     source: 'docs/agent-usage.md',
   },
   {

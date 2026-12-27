@@ -53,7 +53,7 @@ These describe the `v1.3.0` release candidates and `main`; the note at the top l
 - **Encrypted networking between nodes, built in.** Containers on different nodes talk over WireGuard, with service DNS included. Workers behind NAT need no open port: traffic relays through a manager when no direct path exists.
 - **Air-gapped installs.** Copy one archive and your image tarballs to the site. [No step needs a network connection](docs/topologies.md#air-gapped).
 - **Several customers on one cluster.** Each tenant owns its nodes, stacks and secrets, with roles, quotas and an audit trail. The proof on real machines is [still pending](docs/release-1.3.0.md#not-yet-verified).
-- **Control over LLM traffic.** Containers call models through a proxy that keeps provider keys out of the container, restricts routes and models, and [records tokens and cost](docs/agent-usage.md).
+- **Control over LLM traffic.** Containers call models through a proxy that keeps provider keys out of the container, restricts routes and models, and [records tokens](docs/agent-usage.md), plus cost for routes that set input and output prices.
 - **MIT licensed.** No paid edition: roles, quotas and audit are in the same binary.
 
 ### How Minga compares
