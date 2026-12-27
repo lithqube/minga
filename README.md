@@ -43,6 +43,38 @@ Docker Swarm is a fine orchestrator for a datacenter, but it was not built for t
 
 Minga ships as **one binary** (plus the `nats-server` it supervises). There's no Docker daemon, no Kubernetes and no etcd. It reads a `compose.yaml` and runs it, with Raft for desired state and NATS/JetStream for status, logs and liveness.
 
+### Strong points
+
+These describe the `v1.3.0` release candidates and `main`; the note at the top lists what `v1.2.0` lacks.
+
+- **Small enough for edge hardware.** The `v1.3.0-rc.2` release archive is under 40 MB and holds everything Minga adds to a Linux host with containerd: `minga`, `minga-ctl`, `nats-server` and `ctr`. The orchestrator and its NATS sidecar idled at 59 MB of memory on one ARM64 node ([v1.0.1 benchmark](docs/benchmark.md)).
+- **Compose, without Kubernetes.** You keep writing `compose.yaml`. Minga supports a subset of the spec, and `minga validate` catches most unsupported service keys before you deploy; `minga deploy` refuses the rest it knows about, such as `deploy.labels`.
+- **Built for links that drop.** A worker that loses its managers keeps its tasks running. With several managers, deploys keep working while a majority of managers and the NATS message bus are both available. The bus keeps one copy of its data by default; with `--nats-replicas 3` it survives losing any one server. [One loss of two managers out of five](docs/topologies.md#multi-node) is tested, on one machine.
+- **Encrypted networking between nodes, built in.** Containers on different nodes talk over WireGuard, with service DNS included. Workers behind NAT need no open port: traffic relays through a manager when no direct path exists.
+- **Air-gapped installs.** Copy one archive and your image tarballs to the site. [No step needs a network connection](docs/topologies.md#air-gapped).
+- **Several customers on one cluster.** Each tenant owns its nodes, stacks and secrets, with roles, quotas and an audit trail. The proof on real machines is [still pending](docs/release-1.3.0.md#not-yet-verified).
+- **Control over LLM traffic.** Containers call models through a proxy that keeps provider keys out of the container, restricts routes and models, and [records tokens](docs/agent-usage.md), plus cost for routes that set input and output prices.
+- **MIT licensed.** No paid edition: roles, quotas and audit are in the same binary.
+
+### How Minga compares
+
+| | Minga (1.3 candidate) | Docker Swarm | k3s | Nomad | OpenShift |
+| --- | --- | --- | --- | --- | --- |
+| **App format** | Compose subset; most unsupported keys refused | Compose; [unsupported keys skipped](https://docs.docker.com/engine/swarm/stack-deploy/) | Kubernetes manifests, Helm | HCL job files | Kubernetes manifests, Helm, Operators |
+| **Needs** | containerd | Docker Engine | Nothing extra; bundles Kubernetes and containerd | A task driver, such as Docker | Kubernetes, included |
+| **Published server sizing** | None yet | None | [2 cores, 2 GB](https://docs.k3s.io/installation/requirements) minimum | [4-8+ cores, 16-32+ GB](https://developer.hashicorp.com/nomad/docs/deploy/production/requirements) recommended | [4 vCPU, 16 GB](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/installing_on_a_single_node/preparing-to-install-sno) minimum, single node |
+| **Network between nodes** | WireGuard, always encrypted | VXLAN; [encryption optional](https://docs.docker.com/engine/network/drivers/overlay/) | VXLAN; [WireGuard optional](https://docs.k3s.io/networking/basic-network-options) | [Host ports](https://developer.hashicorp.com/nomad/docs/networking); CNI or Consul for more | OVN-Kubernetes |
+| **Tenancy** | Tenants own nodes and objects; quotas, audit | Not built in | Namespaces, RBAC, quotas | Namespaces, ACLs; [quotas and audit are Enterprise](https://developer.hashicorp.com/nomad/docs/enterprise) | Projects, RBAC, quotas |
+| **LLM egress proxy** | Built in | Not built in | Not built in | Not built in | Not built in |
+| **Storage** | Volumes stay on one node | Volumes stay on one node, unless a driver shares them | [Local storage](https://docs.k3s.io/installation/packaged-components) bundled; CSI | [Host volumes, CSI](https://developer.hashicorp.com/nomad/docs/architecture/storage) | CSI |
+| **Upgrades** | All nodes together | Node by node | [Servers, then agents](https://docs.k3s.io/upgrades/manual) | [Servers, then clients](https://developer.hashicorp.com/nomad/docs/upgrade) | Rolling, run by operators |
+| **First released** | 2026 | 2016 | 2019 | 2015 | 2011 |
+| **Licence** | MIT | Apache 2.0 | Apache 2.0 | [BUSL 1.1](https://github.com/hashicorp/nomad/blob/main/LICENSE) | Paid subscription |
+
+Linked cells were checked against upstream documentation in December 2026; corrections are welcome as [issues](https://github.com/lithqube/minga/issues).
+
+**Choose something else when** you need Helm charts or Kubernetes operators (k3s, OpenShift), storage that follows a task to another node (k3s, Nomad, OpenShift), rolling upgrades, or vendor support and certifications (OpenShift). Moving a Swarm stack? Run `minga validate -c compose.yaml` first, and note that service `configs` are [not mounted yet](https://github.com/lithqube/minga/issues/300).
+
 ## Features
 
 - **Compose-native.** Full spec parsing with interpolation, profiles, merge keys and `x-` extensions. Unknown keys fail loudly with suggestions. `command`, `entrypoint`, `labels`, `healthcheck` (gates task readiness), volumes, bind mounts, placement constraints and `deploy.restart_policy` reach the container.

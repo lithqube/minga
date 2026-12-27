@@ -15,6 +15,7 @@ import { asOf, columns, rows } from '../data/comparison';
 import { faq } from '../data/faq';
 import { features } from '../data/features';
 import { assertInReadme, deployOutput, deployOutputLabel, prerequisites, steps } from '../data/quickstart';
+import { strengths } from '../data/strengths';
 import { featuredArticles } from '../data/writing';
 import { latestRelease, listAdrs, readRepo, readmeLimits, renderRepoMarkdown } from '../lib/repo';
 import { githubUrl } from '../lib/routes';
@@ -288,12 +289,28 @@ ${deployOutput.split('\n').slice(3).join('\n')}`;
     </div>
   </section>
 
+  <section class="section" aria-labelledby="strengths">
+    <div class="wrap">
+      <h2 id="strengths">Strong points</h2>
+      <p class="lede">
+        These describe the v1.3 release candidates. <a href="#when-not">What v{version} lacks</a> is listed below.
+      </p>
+      <ul class="benefits">
+        {strengths.map((s) => (
+          <li>
+            <strong>{s.title}</strong> {s.body} <a href={githubUrl(s.source)}>Source: {s.source}</a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </section>
+
   <section class="section" aria-labelledby="compare">
     <div class="wrap">
       <h2 id="compare">How it compares</h2>
       <p class="lede">
-        Swarm and k3s are mature and run far larger fleets today. Minga’s case is narrower: Compose-native, one binary,
-        no registry, at the edge.
+        Swarm, k3s, Nomad and OpenShift are mature and run far larger fleets today. Minga’s case is narrower: Compose
+        stacks, one binary, no registry, at the edge. The Minga column describes the v1.3 candidate, not v{version}.
       </p>
       <ComparisonTable
         columns={columns}
