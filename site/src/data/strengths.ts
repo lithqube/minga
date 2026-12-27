@@ -19,7 +19,7 @@ export const strengths: Strength[] = [
   },
   {
     title: 'Built for links that drop.',
-    body: 'A worker that loses its managers keeps its tasks running, and five managers with a replicated message bus survive losing two (tested on one machine).',
+    body: 'A worker that loses its managers keeps its tasks running, and with three managers and a message bus set to three copies, deploys survive losing any one manager.',
     source: 'docs/topologies.md',
   },
   {
