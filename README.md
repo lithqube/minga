@@ -47,9 +47,9 @@ Minga ships as **one binary** (plus the `nats-server` it supervises). There's no
 
 These describe the `v1.3.0` release candidates and `main`; the note at the top lists what `v1.2.0` lacks.
 
-- **Small enough for edge hardware.** The v1.2.0 release archive is about 28 MB and holds everything Minga adds to a Linux host with containerd: `minga`, `minga-ctl`, `nats-server` and `ctr`. The orchestrator and its NATS sidecar idled at 59 MB of memory on one ARM64 node ([v1.0.1 benchmark](docs/benchmark.md)).
+- **Small enough for edge hardware.** The `v1.3.0-rc.2` release archive is under 40 MB and holds everything Minga adds to a Linux host with containerd: `minga`, `minga-ctl`, `nats-server` and `ctr`. The orchestrator and its NATS sidecar idled at 59 MB of memory on one ARM64 node ([v1.0.1 benchmark](docs/benchmark.md)).
 - **Compose, without Kubernetes.** You keep writing `compose.yaml`. Minga supports a subset of the spec, and `minga validate` catches most unsupported service keys before you deploy; `minga deploy` refuses the rest it knows about, such as `deploy.labels`.
-- **Built for links that drop.** A worker that loses its managers keeps its tasks running. With several managers, the cluster keeps accepting deploys as long as a majority is up; [losing two of five](docs/topologies.md#multi-node) is tested, with all five on one machine.
+- **Built for links that drop.** A worker that loses its managers keeps its tasks running. With several managers and a replicated message bus (`--nats-replicas 3`; the default is one copy), the cluster keeps accepting deploys while a majority is up; [losing two of five](docs/topologies.md#multi-node) is tested, with all five on one machine.
 - **Encrypted networking between nodes, built in.** Containers on different nodes talk over WireGuard, with service DNS included. Workers behind NAT need no open port: traffic relays through a manager when no direct path exists.
 - **Air-gapped installs.** Copy one archive and your image tarballs to the site. [No step needs a network connection](docs/topologies.md#air-gapped).
 - **Several customers on one cluster.** Each tenant owns its nodes, stacks and secrets, with roles, quotas and an audit trail. The proof on real machines is [still pending](docs/release-1.3.0.md#not-yet-verified).
