@@ -15,10 +15,10 @@ use std::collections::HashMap;
 use chrono::Utc;
 use minga_bus::{TaskActualState, TaskStatusReport};
 use minga_state::types::{
-    AgentSpec, ClusterNode, Config as MingaConfig, FailureAction, Network, NetworkId, NodeId,
-    NodeStatus as MingaNodeStatus, PortMapping, ResourceSpec, RestartCondition, RestartPolicy,
-    Secret as MingaSecret, SecretRef, Service, ServiceMode, Task, TaskState, UpdateOrder,
-    UpdatePolicy, DEFAULT_TENANT_ID,
+    AgentSpec, ClusterNode, Config as MingaConfig, FailureAction, Hardening, Network, NetworkId,
+    NodeId, NodeStatus as MingaNodeStatus, PortMapping, ResourceSpec, RestartCondition,
+    RestartPolicy, Secret as MingaSecret, SecretRef, Service, ServiceMode, Task, TaskState,
+    TmpfsMount, UpdateOrder, UpdatePolicy, DEFAULT_TENANT_ID,
 };
 
 use crate::models;
@@ -234,17 +234,11 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
 
     // Refuse active hardening fields instead of silently dropping them: the
     // container would run with the defaults while the deployer believes
-    // the requested isolation is in effect. Explicit no-ops
-    // (`ReadOnly: false`, empty lists/Privileges/nested strings,
-    // `SELinuxContext.Disable: false`, `NoNewPrivileges: false`, and unlimited
-    // `Pids: 0`) ask for nothing and stay accepted. OCI also always enables
-    // `NoNewPrivileges`, so a true value is already enforced by the runtime.
-    if container.ReadOnly == Some(true) {
-        return Err(format!(
-            "service '{name}': ContainerSpec.ReadOnly is not supported"
-        ));
-    }
-
+    // the requested isolation is in effect. Explicit no-ops (empty
+    // lists/Privileges/nested strings, `SELinuxContext.Disable: false`,
+    // `NoNewPrivileges: false`) ask for nothing and stay accepted. OCI also
+    // always enables `NoNewPrivileges`, so a true value is already enforced by
+    // the runtime.
     if container.Privileges.as_ref().is_some_and(|privileges| {
         privileges.CredentialSpec.as_ref().is_some_and(|spec| {
             spec.Config
@@ -291,15 +285,6 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
     }) {
         return Err(format!(
             "service '{name}': ContainerSpec.Privileges is not supported"
-        ));
-    }
-    if container
-        .CapabilityDrop
-        .as_ref()
-        .is_some_and(|drops| !drops.is_empty())
-    {
-        return Err(format!(
-            "service '{name}': ContainerSpec.CapabilityDrop is not supported"
         ));
     }
     if container.Ulimits.as_ref().is_some_and(|u| !u.is_empty()) {
@@ -410,19 +395,37 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
             .or_insert_with(|| stack.clone());
     }
 
+    let mut hardening = Hardening {
+        read_only: container.ReadOnly == Some(true),
+        cap_drop: container
+            .CapabilityDrop
+            .iter()
+            .flatten()
+            .map(|cap| minga_state::types::normalize_capability(cap))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("service '{name}': CapabilityDrop: {e}"))?,
+        ..Default::default()
+    };
+
     // Resources.
     let mut resources = ResourceSpec::default();
     if let Some(res) = &spec.TaskTemplate.Resources {
-        // Non-zero Pids limits are dropped by the OCI translation; refuse
-        // them like the ContainerSpec hardening fields above. Zero is
-        // unlimited in the Docker API.
-        for resource_spec in [&res.Limits, &res.Reservations].into_iter().flatten() {
-            if resource_spec.Pids.is_some_and(|pids| pids != 0) {
-                return Err(format!(
-                    "service '{name}': Resources Pids limits are not supported"
-                ));
-            }
+        let pids = |spec: &Option<models::ResourceSpec>| {
+            spec.as_ref().and_then(|r| r.Pids).filter(|&pids| pids != 0)
+        };
+        if pids(&res.Reservations).is_some() {
+            return Err(format!(
+                "service '{name}': Resources.Reservations.Pids is not supported; \
+                 set Resources.Limits.Pids"
+            ));
         }
+        // Zero asks for no limit of the service's own: the node's applies.
+        hardening.pids_limit = pids(&res.Limits)
+            .map(|pids| {
+                u32::try_from(pids)
+                    .map_err(|_| format!("service '{name}': invalid Pids limit {pids}"))
+            })
+            .transpose()?;
         // Only whole-GPU counts fit `resources.gpus`; anything else would
         // run without the device, so it is refused.
         if res
@@ -572,12 +575,34 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
     // refused rather than dropped.
     let mut mounts = Vec::new();
     for m in &container.Mounts {
+        if m.mount_type == "tmpfs" {
+            if m.ReadOnly == Some(true) || m.Source.as_deref().is_some_and(|s| !s.is_empty()) {
+                return Err(format!(
+                    "tmpfs mount `{}` must be writable and have no source",
+                    m.Target
+                ));
+            }
+            let options = m.TmpfsOptions.as_ref();
+            hardening.tmpfs.push(TmpfsMount {
+                target: m.Target.clone(),
+                size_bytes: options
+                    .and_then(|o| o.SizeBytes)
+                    .filter(|&size| size != 0)
+                    .map(|size| {
+                        u64::try_from(size)
+                            .map_err(|_| format!("tmpfs mount `{}`: invalid size {size}", m.Target))
+                    })
+                    .transpose()?,
+                mode: options.and_then(|o| o.Mode),
+            });
+            continue;
+        }
         let kind = match m.mount_type.as_str() {
             "volume" => minga_state::types::MountKind::Volume,
             "bind" => minga_state::types::MountKind::Bind,
             other => {
                 return Err(format!(
-                    "mount type {other:?} is not supported (use volumes or binds)"
+                    "mount type {other:?} is not supported (use volumes, binds or tmpfs)"
                 ));
             }
         };
@@ -698,7 +723,11 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
         previous: None,
         stop_grace_period_secs,
         stop_signal,
+        hardening,
     };
+    service
+        .check_hardening()
+        .map_err(|e| format!("service '{}': {e}", service.name))?;
     sync_required_egress_label(&mut service);
     Ok(service)
 }
@@ -828,6 +857,18 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
             VolumeOptions: None,
             TmpfsOptions: None,
         })
+        .chain(svc.hardening.tmpfs.iter().map(|m| models::Mount {
+            mount_type: "tmpfs".to_string(),
+            Source: None,
+            Target: m.target.clone(),
+            ReadOnly: None,
+            BindOptions: None,
+            VolumeOptions: None,
+            TmpfsOptions: Some(models::TmpfsOptions {
+                SizeBytes: m.size_bytes.and_then(|size| i64::try_from(size).ok()),
+                Mode: m.mode,
+            }),
+        }))
         .collect();
 
     let container_spec = models::ContainerSpec {
@@ -857,6 +898,9 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
         Secrets: secrets,
         StopGracePeriod: svc.stop_grace_period_secs,
         StopSignal: svc.stop_signal.clone(),
+        ReadOnly: svc.hardening.read_only.then_some(true),
+        CapabilityDrop: (!svc.hardening.cap_drop.is_empty())
+            .then(|| svc.hardening.cap_drop.clone()),
         ..Default::default()
     };
 
@@ -867,6 +911,7 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
     if svc.resources.memory_bytes > 0 {
         limits.MemoryBytes = Some(svc.resources.memory_bytes as i64);
     }
+    limits.Pids = svc.hardening.pids_limit.map(i64::from);
     let reservations = (svc.resources.gpus > 0).then(|| models::ResourceSpec {
         GenericResources: Some(vec![models::GenericResource {
             NamedResourceSpec: None,
@@ -1714,11 +1759,6 @@ mod tests {
         }
 
         let mut spec = sample_docker_spec();
-        container(&mut spec).ReadOnly = Some(true);
-        let err = service_spec_to_state(&spec).unwrap_err();
-        assert!(err.contains("ReadOnly"), "{err}");
-
-        let mut spec = sample_docker_spec();
         container(&mut spec).Privileges = Some(models::Privileges {
             CredentialSpec: Some(models::CredentialSpec {
                 Config: Some("credentialspec.json".to_string()),
@@ -1751,7 +1791,7 @@ mod tests {
         assert!(err.contains("Privileges"), "{err}");
 
         let mut spec = sample_docker_spec();
-        container(&mut spec).CapabilityDrop = Some(vec!["CAP_NET_RAW".to_string()]);
+        container(&mut spec).CapabilityDrop = Some(vec!["CAP_NET_RAWW".to_string()]);
         let err = service_spec_to_state(&spec).unwrap_err();
         assert!(err.contains("CapabilityDrop"), "{err}");
 
@@ -1764,7 +1804,8 @@ mod tests {
         let err = service_spec_to_state(&spec).unwrap_err();
         assert!(err.contains("Ulimits"), "{err}");
 
-        for in_limits in [true, false] {
+        // A reservation is no limit, and no limit may exceed the node's.
+        for (in_limits, pids) in [(false, 100), (true, 4097), (true, -1)] {
             let mut spec = sample_docker_spec();
             let resources = spec.TaskTemplate.Resources.as_mut().unwrap();
             let target = if in_limits {
@@ -1773,9 +1814,8 @@ mod tests {
                 resources.Reservations = Some(models::ResourceSpec::default());
                 resources.Reservations.as_mut().unwrap()
             };
-            target.Pids = Some(100);
-            let err = service_spec_to_state(&spec).unwrap_err();
-            assert!(err.contains("Pids"), "{err}");
+            target.Pids = Some(pids);
+            assert!(service_spec_to_state(&spec).is_err(), "{pids}");
         }
 
         // No-op values and fields already enforced by OCI stay accepted.
@@ -1873,7 +1913,7 @@ mod tests {
 
     #[test]
     fn hardening_keys_in_json_are_captured_and_refused() {
-        // CapabilityDrop/Ulimits were previously unmodelled: serde
+        // CapabilityAdd/Ulimits were previously unmodelled: serde
         // dropped them before translation ever saw the request.
         let spec: models::ServiceSpec = serde_json::from_str(
             r#"{
@@ -1881,7 +1921,7 @@ mod tests {
                 "TaskTemplate": {
                     "ContainerSpec": {
                         "Image": "nginx:1.25",
-                        "CapabilityDrop": ["CAP_NET_RAW"],
+                        "CapabilityAdd": ["CAP_NET_RAW"],
                         "Ulimits": [{"Name": "nofile", "Soft": 1024, "Hard": 2048}]
                     }
                 }
@@ -1889,12 +1929,15 @@ mod tests {
         )
         .unwrap();
         let err = service_spec_to_state(&spec).unwrap_err();
-        assert!(err.contains("CapabilityDrop"), "{err}");
+        assert!(
+            err.contains("Ulimits") || err.contains("CapabilityAdd"),
+            "{err}"
+        );
     }
 
     #[test]
     fn ulimits_key_in_json_is_captured_and_refused() {
-        // The combined test above errors on CapabilityDrop first, so it
+        // The combined test above may error on CapabilityAdd first, so it
         // never proves the Ulimits key binds. A misnamed serde field here
         // would silently drop Ulimits again — the exact bug being fixed.
         let spec: models::ServiceSpec = serde_json::from_str(
@@ -2265,6 +2308,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         }
     }
 
@@ -2354,6 +2398,29 @@ mod tests {
             Reservations: None,
         };
         assert!(refuse(limit).contains("GenericResources"));
+    }
+
+    #[test]
+    fn hardening_survives_the_docker_spec() {
+        let mut svc = fully_populated_service();
+        svc.agent = None;
+        svc.hardening = Hardening {
+            read_only: true,
+            tmpfs: vec![
+                TmpfsMount {
+                    target: "/tmp".into(),
+                    ..Default::default()
+                },
+                TmpfsMount {
+                    target: "/run".into(),
+                    size_bytes: Some(65_536),
+                    mode: Some(0o755),
+                },
+            ],
+            cap_drop: vec!["CAP_NET_RAW".into()],
+            pids_limit: Some(200),
+        };
+        assert_eq!(docker_round_trip_check(&svc), Ok(()));
     }
 
     #[test]

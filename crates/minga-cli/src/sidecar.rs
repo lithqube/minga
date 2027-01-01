@@ -1115,6 +1115,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         };
 
         let ca_key = rcgen::KeyPair::generate().unwrap();

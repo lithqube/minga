@@ -284,6 +284,7 @@ pub(crate) fn place_around(
         extra_hosts: service.extra_hosts.clone(),
         stop_grace_period_secs: service.stop_grace_period_secs,
         stop_signal: service.stop_signal.clone(),
+        hardening: service.hardening.clone(),
     };
     let revision = spec_revision(&spec);
     // This service's tasks on a node it can still use. Reconcile keeps one
@@ -529,6 +530,7 @@ mod tests {
             extra_hosts: vec![],
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         }
     }
 

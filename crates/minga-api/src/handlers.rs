@@ -1280,6 +1280,9 @@ pub async fn import_state(
             current
                 .check_agent_egress()
                 .map_err(|e| bad_request(format!("service '{}': {e}", service.id)))?;
+            current
+                .check_hardening()
+                .map_err(|e| bad_request(format!("service '{}': {e}", service.id)))?;
             // Under the owner: a rollback revision's own tenant is the file's word.
             check_tenant_binds(&app, &service.tenant_id, current)?;
             if let Some(policy) = &current.egress {
@@ -5150,7 +5153,6 @@ mod tests {
     async fn create_and_update_refuse_unimplemented_hardening_json_with_bad_request() {
         let (app, _dir) = app_with_node(1.0).await;
         let cases = [
-            ("read-only", "ReadOnly", serde_json::json!(true)),
             (
                 "privileges",
                 "Privileges",
@@ -5169,14 +5171,14 @@ mod tests {
             (
                 "capability-drop",
                 "CapabilityDrop",
-                serde_json::json!(["CAP_NET_RAW"]),
+                serde_json::json!(["CAP_NOT_ONE"]),
             ),
             (
                 "ulimits",
                 "Ulimits",
                 serde_json::json!([{"Name": "nofile", "Soft": 1024, "Hard": 2048}]),
             ),
-            ("pids", "Pids", serde_json::json!(100)),
+            ("pids", "Pids", serde_json::json!(4097)),
         ];
         for (name, field, value) in cases {
             let mut payload = serde_json::json!({
@@ -5243,7 +5245,7 @@ mod tests {
             "TaskTemplate": {
                 "ContainerSpec": {
                     "Image": "alpine:latest",
-                    "ReadOnly": true
+                    "Init": true
                 }
             }
         }))

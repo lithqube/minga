@@ -329,22 +329,6 @@ fn hardening_cap_add_is_rejected() {
 }
 
 #[test]
-fn hardening_cap_drop_is_rejected() {
-    assert_eq!(
-        unsupported_key("services:\n  s:\n    image: i\n    cap_drop: [ALL]\n"),
-        "cap_drop"
-    );
-}
-
-#[test]
-fn hardening_read_only_is_rejected() {
-    assert_eq!(
-        unsupported_key("services:\n  s:\n    image: i\n    read_only: true\n"),
-        "read_only"
-    );
-}
-
-#[test]
 fn hardening_ulimits_is_rejected() {
     assert_eq!(
         unsupported_key("services:\n  s:\n    image: i\n    ulimits:\n      nofile: 65536\n"),
@@ -390,29 +374,10 @@ fn hardening_sysctls_is_rejected() {
 }
 
 #[test]
-fn hardening_tmpfs_is_rejected() {
-    assert_eq!(
-        unsupported_key("services:\n  s:\n    image: i\n    tmpfs: /tmp\n"),
-        "tmpfs"
-    );
-}
-
-#[test]
 fn hardening_init_is_rejected() {
     assert_eq!(
         unsupported_key("services:\n  s:\n    image: i\n    init: true\n"),
         "init"
-    );
-}
-
-#[test]
-fn hardening_deploy_pids_is_rejected() {
-    // deploy.resources.limits.pids is a nested hardening key.
-    assert_eq!(
-        unsupported_key(
-            "services:\n  s:\n    image: i\n    deploy:\n      resources:\n        limits:\n          pids: 100\n"
-        ),
-        "pids"
     );
 }
 

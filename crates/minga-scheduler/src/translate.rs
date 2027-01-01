@@ -18,8 +18,8 @@ use minga_compose::{
 };
 use minga_state::types::{
     AgentCapabilities, AgentDirGrant, AgentGrant, AgentSpec, Config as StateConfig, FailureAction,
-    Network, ResourceSpec, Secret, Service, ServiceMode, UpdateOrder, UpdatePolicy, Volume,
-    DEFAULT_TENANT_ID,
+    Hardening, Network, ResourceSpec, Secret, Service, ServiceMode, TmpfsMount, UpdateOrder,
+    UpdatePolicy, Volume, DEFAULT_TENANT_ID, MAX_PIDS_LIMIT,
 };
 use thiserror::Error;
 
@@ -372,7 +372,7 @@ fn translate_service(
         }
     };
 
-    Ok(Service {
+    let service = Service {
         id: format!("{stack}.{name}"),
         tenant_id: DEFAULT_TENANT_ID.to_owned(),
         is_job: false,
@@ -404,7 +404,103 @@ fn translate_service(
         previous: None,
         stop_grace_period_secs,
         stop_signal,
+        hardening: translate_hardening(name, svc, &deploy)?,
+    };
+    service
+        .check_hardening()
+        .map_err(|e| TranslateError::Service(name.to_string(), e))?;
+    Ok(service)
+}
+
+/// `read_only`, `tmpfs`, `cap_drop`, `security_opt` and the process limit.
+/// [`Service::check_hardening`] checks the values.
+fn translate_hardening(
+    name: &str,
+    svc: &minga_compose::Service,
+    deploy: &minga_compose::Deploy,
+) -> Result<Hardening, TranslateError> {
+    let err = |message: String| TranslateError::Service(name.to_string(), message);
+
+    // Every container already runs with it, so there is nothing to store.
+    if let Some(other) = svc
+        .security_opt
+        .iter()
+        .find(|option| *option != "no-new-privileges:true")
+    {
+        return Err(err(format!(
+            "security_opt {other:?} is not supported (only `no-new-privileges:true`)"
+        )));
+    }
+
+    let deploy_pids = deploy
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.limits.as_ref()?.pids);
+    let pids = match (svc.pids_limit, deploy_pids) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(err(format!(
+                "`pids_limit` is {a} but `deploy.resources.limits.pids` is {b}"
+            )))
+        }
+        (a, b) => a.or(b),
+    };
+    let pids_limit = pids
+        .map(|n| {
+            u32::try_from(n).map_err(|_| {
+                err(format!(
+                    "process limit {n} is not between 1 and {MAX_PIDS_LIMIT}"
+                ))
+            })
+        })
+        .transpose()?;
+
+    Ok(Hardening {
+        read_only: svc.read_only.unwrap_or(false),
+        tmpfs: svc
+            .tmpfs
+            .clone()
+            .map(|entries| entries.into_vec())
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| parse_tmpfs(entry).map_err(|e| err(format!("tmpfs {entry:?}: {e}"))))
+            .collect::<Result<_, _>>()?,
+        cap_drop: svc
+            .cap_drop
+            .iter()
+            .map(|cap| {
+                minga_state::types::normalize_capability(cap)
+                    .map_err(|e| err(format!("cap_drop: {e}")))
+            })
+            .collect::<Result<_, _>>()?,
+        pids_limit,
     })
+}
+
+/// A Compose `tmpfs` entry: `path` or `path:option,...`.
+fn parse_tmpfs(entry: &str) -> Result<TmpfsMount, String> {
+    let (target, options) = entry.split_once(':').unwrap_or((entry, ""));
+    let mut mount = TmpfsMount {
+        target: target.to_string(),
+        ..Default::default()
+    };
+    for option in options.split(',').filter(|option| !option.is_empty()) {
+        match option.split_once('=') {
+            Some(("size", size)) => mount.size_bytes = Some(parse_memory(size)?),
+            Some(("mode", mode)) => {
+                mount.mode = Some(
+                    u32::from_str_radix(mode, 8).map_err(|_| format!("invalid mode {mode:?}"))?,
+                );
+            }
+            // How every tmpfs is mounted.
+            None if matches!(option, "rw" | "noexec" | "nosuid" | "nodev") => {}
+            _ => {
+                return Err(format!(
+                    "option {option:?} is not supported (only `size` and `mode`)"
+                ))
+            }
+        }
+    }
+    Ok(mount)
 }
 
 fn compose_update_config_to_policy(
@@ -837,6 +933,69 @@ pub fn parse_memory(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hardened(keys: &str) -> Result<Hardening, String> {
+        let yaml = format!("services:\n  web:\n    image: nginx\n{keys}");
+        let options = minga_compose::LoadOptions::default();
+        let loaded = minga_compose::load(&yaml, &options).map_err(|e| e.to_string())?;
+        translate_project(&loaded.project, "shop", None)
+            .map(|stack| stack.services[0].hardening.clone())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn hardening_keys_are_carried() {
+        let hardening = hardened(
+            "    read_only: true\n    tmpfs: ['/tmp', '/run:size=64m,mode=755,noexec']\n    \
+             cap_drop: [all, NET_RAW]\n    security_opt: ['no-new-privileges:true']\n    \
+             pids_limit: 200\n",
+        )
+        .unwrap();
+        assert!(hardening.read_only);
+        assert_eq!(hardening.cap_drop, ["ALL", "CAP_NET_RAW"]);
+        assert_eq!(hardening.pids_limit, Some(200));
+        assert_eq!(hardening.tmpfs[0].target, "/tmp");
+        assert_eq!(hardening.tmpfs[1].size_bytes, Some(64 << 20));
+        assert_eq!(hardening.tmpfs[1].mode, Some(0o755));
+
+        let limits = "    deploy: {resources: {limits: {pids: 100}}}\n";
+        assert_eq!(hardened(limits).unwrap().pids_limit, Some(100));
+        assert!(hardened("    read_only: false\n").unwrap().is_default());
+    }
+
+    #[test]
+    fn hardening_that_cannot_be_applied_is_refused() {
+        for (keys, named) in [
+            (
+                "    security_opt: ['seccomp:unconfined']\n",
+                "seccomp:unconfined",
+            ),
+            (
+                "    security_opt: ['no-new-privileges:false']\n",
+                "no-new-privileges:false",
+            ),
+            ("    cap_drop: [NET_RAWW]\n", "NET_RAWW"),
+            ("    tmpfs: '/tmp:exec'\n", "exec"),
+            ("    tmpfs: '/tmp:uid=1000'\n", "uid=1000"),
+            ("    tmpfs: '/proc'\n", "/proc"),
+            ("    pids_limit: -1\n", "-1"),
+            ("    pids_limit: 0\n", "0"),
+            ("    pids_limit: 4097\n", "4097"),
+            (
+                "    pids_limit: 5\n    deploy: {resources: {limits: {pids: 6}}}\n",
+                "pids_limit",
+            ),
+            (
+                "    deploy: {resources: {reservations: {pids: 6}}}\n",
+                "pids",
+            ),
+            ("    cap_add: [NET_ADMIN]\n", "cap_add"),
+            ("    privileged: true\n", "privileged"),
+        ] {
+            let err = hardened(keys).unwrap_err();
+            assert!(err.contains(named), "{keys}: {err}");
+        }
+    }
 
     #[test]
     fn memory_plain_bytes() {

@@ -44,12 +44,19 @@ fails closed when it cannot check something. Its diagnostics endpoints are new
 in 1.3.0, so run it against an upgraded manager, not a 1.2.0 one.
 
 **State migrates in place, one way.** 1.2.0 state is format 2; 1.3.0 is format
-14. Opening a store migrates state and Raft logs from v2 through v13, and a
+17. Opening a store migrates state and Raft logs from v2 through v16, and a
 binary of an older format refuses a store of a newer one. Nodes of different
 formats refuse each other's Raft messages, so every node must change together.
 Take the backup in [docs/backup.md](backup.md) first, including the Raft data
 and JetStream directories while stopped, because a migrated store cannot be
 converted back: [rolling back](#rolling-back-to-120) starts from that copy.
+
+**From 1.3.0-rc.3** (format 16) the same rules apply: back up, stop every node,
+replace the binary on all of them, then start them. Running tasks are not
+replaced, and the apply-rules level stays 2. To go back to rc.3, stop every
+node, put the rc.3 binary back and restore the data directory from the cold
+copy; changes made since the copy are lost. rc.3 can neither open a v17 store
+nor import a v17 export.
 
 ### Before you start
 

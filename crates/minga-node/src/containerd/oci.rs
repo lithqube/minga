@@ -8,9 +8,9 @@
 //! spec defaults (the runtime fills them in).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use minga_state::types::TaskSpec;
+use minga_state::types::{TaskSpec, TmpfsMount, MAX_PIDS_LIMIT};
 use serde::{Deserialize, Serialize};
 
 use super::image::ImageConfiguration;
@@ -240,15 +240,9 @@ pub struct OciRlimit {
     pub soft: u64,
 }
 
-/// Processes and threads one container may have, so that a runaway one cannot
-/// take every PID on its node.
-// shortcut: fixed for every service; carry `deploy.resources.limits.pids`
-// (a state format bump) when a workload needs another value.
-const DEFAULT_PIDS_LIMIT: i64 = 4096;
-
-/// Default Linux capabilities for a container (same as Docker's default set).
-fn default_capabilities() -> OciCapabilities {
-    let caps = vec![
+/// Docker's default capabilities for a container, without the dropped ones.
+fn capabilities(drop: &[String]) -> OciCapabilities {
+    let mut caps = vec![
         "CAP_CHOWN".to_string(),
         "CAP_DAC_OVERRIDE".to_string(),
         "CAP_FSETID".to_string(),
@@ -264,6 +258,11 @@ fn default_capabilities() -> OciCapabilities {
         "CAP_KILL".to_string(),
         "CAP_AUDIT_WRITE".to_string(),
     ];
+    caps.retain(|cap| {
+        !drop
+            .iter()
+            .any(|dropped| dropped == "ALL" || dropped == cap)
+    });
     OciCapabilities {
         bounding: caps.clone(),
         effective: caps.clone(),
@@ -311,6 +310,15 @@ pub fn spec_from_task_with_secrets(
     network: Option<&NetworkSpec>,
 ) -> OciSpec {
     let mut oci = spec_from_task(container_id, spec);
+
+    // runc mounts in this order. A tmpfs comes first, so that it does not hide
+    // a file or volume mounted below it; one below a volume comes after it.
+    let (after_volumes, first): (Vec<_>, Vec<_>) = spec.hardening.tmpfs.iter().partition(|tmpfs| {
+        spec.mounts
+            .iter()
+            .any(|volume| Path::new(&tmpfs.target).starts_with(&volume.target))
+    });
+    oci.mounts.extend(first.into_iter().map(tmpfs_mount));
 
     if let Some(net) = network {
         for ns in &mut oci.linux.namespaces {
@@ -362,6 +370,9 @@ pub fn spec_from_task_with_secrets(
         });
     }
 
+    oci.mounts
+        .extend(after_volumes.into_iter().map(tmpfs_mount));
+
     for secret in secret_mounts {
         oci.mounts.push(OciMount {
             destination: secret.target.clone(),
@@ -378,6 +389,22 @@ pub fn spec_from_task_with_secrets(
     }
 
     oci
+}
+
+fn tmpfs_mount(tmpfs: &TmpfsMount) -> OciMount {
+    let mut options = vec![
+        "noexec".to_string(),
+        "nosuid".to_string(),
+        "nodev".to_string(),
+        format!("mode={:o}", tmpfs.mode.unwrap_or(0o1777)),
+    ];
+    options.extend(tmpfs.size_bytes.map(|size| format!("size={size}")));
+    OciMount {
+        destination: tmpfs.target.clone(),
+        mount_type: "tmpfs".to_string(),
+        source: "tmpfs".to_string(),
+        options,
+    }
 }
 
 /// Generate an OCI runtime spec from a Minga task spec.
@@ -422,7 +449,12 @@ pub fn spec_from_task(container_id: &str, spec: &TaskSpec) -> OciSpec {
         memory,
         cpu,
         pids: OciPids {
-            limit: DEFAULT_PIDS_LIMIT,
+            // Checked at admission too; a node never goes above it.
+            limit: spec
+                .hardening
+                .pids_limit
+                .map_or(MAX_PIDS_LIMIT, |limit| limit.min(MAX_PIDS_LIMIT))
+                .into(),
         },
     });
 
@@ -474,13 +506,13 @@ pub fn spec_from_task(container_id: &str, spec: &TaskSpec) -> OciSpec {
             args: vec![], // Use image's default entrypoint/cmd
             env,
             cwd: "/".to_string(),
-            capabilities: Some(default_capabilities()),
+            capabilities: Some(capabilities(&spec.hardening.cap_drop)),
             rlimits: vec![],
             no_new_privileges: true,
         },
         root: OciRoot {
             path: "rootfs".to_string(),
-            readonly: false,
+            readonly: spec.hardening.read_only,
         },
         hostname: container_id.to_string(),
         mounts: vec![
@@ -1014,6 +1046,74 @@ mod tests {
         assert!(!allowed("swapoff"));
         assert!(!allowed("pivot_root"));
         assert!(!allowed("create_module"));
+    }
+
+    #[test]
+    fn hardening_reaches_the_runtime_spec() {
+        let mut task = base_spec();
+        let volume = |target: &str| minga_state::types::ServiceMount {
+            kind: minga_state::types::MountKind::Volume,
+            source: "/srv/v".into(),
+            target: target.into(),
+            read_only: false,
+        };
+        task.mounts = vec![volume("/run/app"), volume("/data")];
+        let tmpfs = |target: &str| TmpfsMount {
+            target: target.into(),
+            ..Default::default()
+        };
+        task.hardening = minga_state::types::Hardening {
+            read_only: true,
+            tmpfs: vec![
+                tmpfs("/data/cache"),
+                TmpfsMount {
+                    target: "/run".into(),
+                    size_bytes: Some(65_536),
+                    mode: Some(0o755),
+                },
+            ],
+            cap_drop: vec!["CAP_NET_RAW".into()],
+            pids_limit: Some(200),
+        };
+        let spec = spec_from_task_with_secrets("c1", &task, &[], None);
+        assert!(spec.root.readonly);
+        assert_eq!(spec.linux.resources.unwrap().pids.limit, 200);
+        let caps = spec.process.capabilities.unwrap();
+        for set in [
+            &caps.bounding,
+            &caps.effective,
+            &caps.permitted,
+            &caps.inheritable,
+        ] {
+            assert!(!set.contains(&"CAP_NET_RAW".to_string()));
+            assert!(set.contains(&"CAP_CHOWN".to_string()));
+        }
+
+        // Each mount comes after the one it lies below.
+        let order: Vec<&str> = spec
+            .mounts
+            .iter()
+            .map(|m| m.destination.as_str())
+            .filter(|d| d.starts_with("/run") || d.starts_with("/data"))
+            .collect();
+        assert_eq!(order, ["/run", "/run/app", "/data", "/data/cache"]);
+        let run = spec
+            .mounts
+            .iter()
+            .find(|m| m.destination == "/run")
+            .unwrap();
+        assert_eq!(
+            run.options,
+            ["noexec", "nosuid", "nodev", "mode=755", "size=65536"]
+        );
+
+        // Admission refuses it; a node would still not go above its limit.
+        task.hardening.cap_drop = vec!["ALL".into()];
+        task.hardening.pids_limit = Some(u32::MAX);
+        let spec = spec_from_task("c1", &task);
+        let caps = spec.process.capabilities.unwrap();
+        assert!(caps.bounding.is_empty() && caps.permitted.is_empty());
+        assert_eq!(spec.linux.resources.unwrap().pids.limit, 4096);
     }
 
     #[test]
