@@ -307,6 +307,7 @@ mod tests {
             extra_hosts: vec![],
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         }
     }
 

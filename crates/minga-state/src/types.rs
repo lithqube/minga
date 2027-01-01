@@ -358,6 +358,161 @@ pub enum NodeStatus {
     Left,
 }
 
+/// Processes and threads a container may have. A service may ask for fewer,
+/// never for more, so that no container can take every PID on its node.
+pub const MAX_PIDS_LIMIT: u32 = 4096;
+
+/// Every Linux capability, without the `CAP_` prefix.
+const CAPABILITIES: &[&str] = &[
+    "AUDIT_CONTROL",
+    "AUDIT_READ",
+    "AUDIT_WRITE",
+    "BLOCK_SUSPEND",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "KILL",
+    "LEASE",
+    "LINUX_IMMUTABLE",
+    "MAC_ADMIN",
+    "MAC_OVERRIDE",
+    "MKNOD",
+    "NET_ADMIN",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_RAW",
+    "PERFMON",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYSLOG",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_CHROOT",
+    "SYS_MODULE",
+    "SYS_NICE",
+    "SYS_PACCT",
+    "SYS_PTRACE",
+    "SYS_RAWIO",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "WAKE_ALARM",
+];
+
+/// Restrictions a container service asks for on top of the defaults. Nothing
+/// here can loosen a container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hardening {
+    /// The image's root filesystem is mounted read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Empty in-memory filesystems.
+    #[serde(default)]
+    pub tmpfs: Vec<TmpfsMount>,
+    /// Capabilities taken from the default set: `ALL` or `CAP_*` names, as
+    /// [`normalize_capability`] returns them.
+    #[serde(default)]
+    pub cap_drop: Vec<String>,
+    /// Process limit below [`MAX_PIDS_LIMIT`]. `None` = that limit.
+    #[serde(default)]
+    pub pids_limit: Option<u32>,
+}
+
+/// One in-memory filesystem of a container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TmpfsMount {
+    /// Absolute path inside the container.
+    pub target: String,
+    /// Size limit. `None` = the kernel's default, half of the node's memory.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Mode of the mount's root directory. `None` = 1777.
+    #[serde(default)]
+    pub mode: Option<u32>,
+}
+
+impl Hardening {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Refuses a setting no node can apply as asked. `mounts` are the
+    /// service's other mounts.
+    pub fn validate(&self, mounts: &[ServiceMount]) -> Result<(), String> {
+        if let Some(limit) = self.pids_limit {
+            if !(1..=MAX_PIDS_LIMIT).contains(&limit) {
+                return Err(format!(
+                    "process limit {limit} is not between 1 and {MAX_PIDS_LIMIT}"
+                ));
+            }
+        }
+        for name in &self.cap_drop {
+            if normalize_capability(name)? != *name {
+                return Err(format!(
+                    "capability {name:?} is not a `CAP_*` name or `ALL`"
+                ));
+            }
+        }
+        let mut targets: Vec<std::path::PathBuf> = mounts
+            .iter()
+            .map(|mount| mount.target.as_str().into())
+            .collect();
+        for TmpfsMount {
+            target,
+            size_bytes,
+            mode,
+        } in &self.tmpfs
+        {
+            let path = std::path::PathBuf::from(target);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                || target.chars().any(char::is_control)
+            {
+                return Err(format!("tmpfs target {target:?} is not an absolute path"));
+            }
+            if path.parent().is_none() || path.starts_with("/proc") || path.starts_with("/sys") {
+                return Err(format!("tmpfs target {target:?} is not allowed"));
+            }
+            if *size_bytes == Some(0) {
+                return Err(format!("tmpfs {target:?}: the size must not be 0"));
+            }
+            if mode.is_some_and(|mode| mode > 0o7777) {
+                return Err(format!("tmpfs {target:?}: invalid mode"));
+            }
+            if targets.contains(&path) {
+                return Err(format!("duplicate mount target {target:?}"));
+            }
+            targets.push(path);
+        }
+        Ok(())
+    }
+}
+
+/// The stored form of a capability name: `ALL`, or upper case with the `CAP_`
+/// prefix. An unknown name is an error, because a typo would drop nothing.
+pub fn normalize_capability(name: &str) -> Result<String, String> {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper == "ALL" {
+        return Ok(upper);
+    }
+    let bare = upper.strip_prefix("CAP_").unwrap_or(&upper);
+    if CAPABILITIES.contains(&bare) {
+        Ok(format!("CAP_{bare}"))
+    } else {
+        Err(format!("unknown capability {name:?}"))
+    }
+}
+
 /// Compute and memory resources.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ResourceSpec {
@@ -594,6 +749,10 @@ pub struct Service {
     /// Compose `stop_signal`, e.g. `SIGINT`. `None` = the image's, else SIGTERM.
     #[serde(default)]
     pub stop_signal: Option<String>,
+    /// Restrictions on the container. Absent from the encoding when unset, so
+    /// that an upgrade does not change the revision of running tasks.
+    #[serde(default, skip_serializing_if = "Hardening::is_default")]
+    pub hardening: Hardening,
 }
 
 impl Service {
@@ -605,6 +764,23 @@ impl Service {
             return Err(AGENT_EGRESS_UNSUPPORTED);
         }
         Ok(())
+    }
+
+    /// Refuses hardening no node applies: a setting [`Hardening::validate`]
+    /// refuses, or any on an agent, which runs in a sandbox and not in a
+    /// container. A rollback target is checked too.
+    pub fn check_hardening(&self) -> Result<(), String> {
+        if self.agent.is_some() && !self.hardening.is_default() {
+            return Err(
+                "read_only, tmpfs, cap_drop and process limits apply to containers, \
+                        not to agents"
+                    .into(),
+            );
+        }
+        self.hardening.validate(&self.mounts)?;
+        self.previous
+            .as_deref()
+            .map_or(Ok(()), Self::check_hardening)
     }
 
     /// The manager's half of the mount rules (ADR 0008 §8). Every volume
@@ -874,6 +1050,10 @@ pub struct TaskSpec {
     /// Signal sent first on stop, e.g. `SIGINT`. `None` = the image's, else SIGTERM.
     #[serde(default)]
     pub stop_signal: Option<String>,
+    /// Restrictions on the container. Absent from the encoding when unset, so
+    /// that an upgrade does not change the revision of running tasks.
+    #[serde(default, skip_serializing_if = "Hardening::is_default")]
+    pub hardening: Hardening,
 }
 
 /// Parses a Compose/Docker `stop_signal` value — a signal name with or without
@@ -1269,6 +1449,76 @@ pub struct Config {
 mod tests {
     use super::*;
 
+    fn container_service() -> Service {
+        serde_json::from_value(serde_json::json!({
+            "id": "web", "name": "web", "image": "nginx", "replicas": 1, "mode": "Replicated", "constraints": [], "env": {},
+            "ports": [], "networks": [], "resources": ResourceSpec::default(),
+            "mounts": [{"kind": "Volume", "source": "data", "target": "/data", "read_only": false}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hardening_that_no_node_can_apply_is_refused() {
+        let tmpfs = |target: &str| Hardening {
+            tmpfs: vec![TmpfsMount {
+                target: target.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pids = |limit| Hardening {
+            pids_limit: Some(limit),
+            ..Default::default()
+        };
+        let check = |hardening: Hardening| {
+            let mut service = container_service();
+            service.hardening = hardening;
+            service.check_hardening()
+        };
+        for target in ["/tmp", "/data/cache", "/dev/shm", "/system"] {
+            assert_eq!(check(tmpfs(target)), Ok(()), "{target}");
+        }
+        for target in [
+            "",
+            "tmp",
+            "/",
+            "//",
+            "/a/../proc",
+            "/proc",
+            "//proc/",
+            "/sys/fs",
+            "/data/",
+            "/a\n",
+        ] {
+            assert!(check(tmpfs(target)).is_err(), "{target:?}");
+        }
+        assert_eq!(check(pids(1)), Ok(()));
+        assert_eq!(check(pids(MAX_PIDS_LIMIT)), Ok(()));
+        assert!(check(pids(0)).is_err());
+        assert!(check(pids(MAX_PIDS_LIMIT + 1)).is_err());
+
+        // Not the stored form, and a rollback revision counts too.
+        let mut service = container_service();
+        let mut previous = container_service();
+        previous.hardening.cap_drop = vec!["NET_RAW".into()];
+        service.previous = Some(Box::new(previous));
+        assert!(service.check_hardening().is_err());
+    }
+
+    #[test]
+    fn capability_names_are_normalized_and_typos_refused() {
+        for (raw, stored) in [
+            ("all", "ALL"),
+            ("NET_RAW", "CAP_NET_RAW"),
+            ("cap_net_raw", "CAP_NET_RAW"),
+        ] {
+            assert_eq!(normalize_capability(raw).as_deref(), Ok(stored));
+        }
+        assert!(normalize_capability("NET_RAWW").is_err());
+        assert!(normalize_capability("").is_err());
+    }
+
     #[test]
     fn object_ids_are_bare_for_default_and_qualified_for_other_tenants() {
         assert_eq!(Tenant::object_id(DEFAULT_TENANT_ID, "web"), "web");
@@ -1382,6 +1632,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         }
     }
 
@@ -1557,6 +1808,7 @@ mod tests {
             extra_hosts: vec![],
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
         };
         let bytes = crate::codec::encode(&svc).unwrap();
         let back: Service = crate::codec::decode(&bytes).unwrap();

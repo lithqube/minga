@@ -651,7 +651,7 @@ pub struct ContainerSpec {
     pub Privileges: Option<Privileges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ReadOnly: Option<bool>,
-    /// Docker capabilities to drop; refused until OCI translation supports them.
+    /// Capabilities to take from the default set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub CapabilityDrop: Option<Vec<String>>,
     /// Docker process limits; refused until OCI translation supports them.

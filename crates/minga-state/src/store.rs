@@ -1465,6 +1465,7 @@ impl StateStore {
         match snapshot.format_version {
             crate::codec::FORMAT_VERSION
             | crate::codec::V9_FORMAT_VERSION
+            | crate::codec::V16_FORMAT_VERSION
             | crate::codec::V15_FORMAT_VERSION
             | crate::codec::V14_FORMAT_VERSION
             | crate::codec::V13_FORMAT_VERSION
@@ -1708,6 +1709,12 @@ fn check_legacy_shape(service: &Service, from_version: u8) -> Result<(), StateEr
     {
         return Err(StateError::BadSnapshot(format!(
             "service `{}`: a pre-v16 snapshot cannot declare restart_policy.window_secs",
+            service.id
+        )));
+    }
+    if !service.hardening.is_default() {
+        return Err(StateError::BadSnapshot(format!(
+            "service `{}`: a pre-v17 snapshot cannot declare hardening",
             service.id
         )));
     }

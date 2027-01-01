@@ -117,6 +117,7 @@ const SPEC_SERVICE: &[&str] = &[
 /// `REFUSED_SERVICE` or `DEFERRED_SERVICE` — the guard test below fails
 /// when a modelled key is neither applied nor refused.
 pub(crate) const MODELLED_SERVICE: &[&str] = &[
+    "cap_drop",
     "command",
     "configs",
     "depends_on",
@@ -131,12 +132,16 @@ pub(crate) const MODELLED_SERVICE: &[&str] = &[
     "labels",
     "logging",
     "networks",
+    "pids_limit",
     "ports",
     "profiles",
+    "read_only",
     "restart",
     "secrets",
+    "security_opt",
     "stop_grace_period",
     "stop_signal",
+    "tmpfs",
     "user",
     "volumes",
     "working_dir",
@@ -147,6 +152,7 @@ pub(crate) const MODELLED_SERVICE: &[&str] = &[
 /// refused or deferred, so a modelled key can never be silently ignored.
 #[cfg(test)]
 pub(crate) const APPLIED_SERVICE: &[&str] = &[
+    "cap_drop",
     "command",
     "configs",
     "depends_on",
@@ -159,10 +165,14 @@ pub(crate) const APPLIED_SERVICE: &[&str] = &[
     "image",
     "labels",
     "networks",
+    "pids_limit",
     "ports",
     "profiles",
+    "read_only",
     "restart",
     "secrets",
+    "security_opt",
+    "tmpfs",
     "user",
     "volumes",
 ];
@@ -206,6 +216,10 @@ pub(crate) const REFUSED_NESTED: &[(&[&str], &str)] = &[
         &["deploy", "resources", "reservations", "memory"],
         "reservations are not reserved capacity; set `deploy.resources.limits.memory`",
     ),
+    (
+        &["deploy", "resources", "reservations", "pids"],
+        "processes are limited, not reserved; set `deploy.resources.limits.pids`",
+    ),
 ];
 
 /// Nested modelled keys the guard test tracks, as dotted paths from the
@@ -225,8 +239,10 @@ pub(crate) const MODELLED_NESTED: &[&str] = &[
     "deploy.placement.max_replicas_per_node",
     "deploy.resources.limits.cpus",
     "deploy.resources.limits.memory",
+    "deploy.resources.limits.pids",
     "deploy.resources.reservations.cpus",
     "deploy.resources.reservations.memory",
+    "deploy.resources.reservations.pids",
     "deploy.resources.reservations.devices",
 ];
 
@@ -241,6 +257,7 @@ pub(crate) const APPLIED_NESTED: &[&str] = &[
     "deploy.placement.constraints",
     "deploy.resources.limits.cpus",
     "deploy.resources.limits.memory",
+    "deploy.resources.limits.pids",
     "deploy.resources.reservations.devices",
 ];
 
@@ -256,19 +273,15 @@ fn refused_note(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Hardening keys that are part of the Compose spec but not yet carried
-/// end-to-end by Minga. Any service mapping that contains one of these keys
-/// is rejected with `Unsupported`, regardless of the value (presence-based).
-/// `deploy.resources.limits.pids` is handled separately via [`check_deploy_pids`].
+/// Keys that loosen a container's isolation, or that Minga does not carry.
+/// Any service mapping that contains one is rejected with `Unsupported`,
+/// regardless of the value (presence-based).
 const HARDENING_SERVICE: &[&str] = &[
     "cap_add",
-    "cap_drop",
     "devices",
     "init",
     "privileged",
-    "read_only",
     "sysctls",
-    "tmpfs",
     "ulimits",
 ];
 
@@ -316,7 +329,6 @@ pub(crate) fn check_and_strip(
                 check_hardening(svc, &format!("services.{name}"), errors);
                 check_refused(svc, &format!("services.{name}"), errors);
                 check_refused_nested(svc, &format!("services.{name}"), errors);
-                check_deploy_pids(svc, &format!("services.{name}"), errors);
             }
         }
     }
@@ -398,29 +410,6 @@ fn nested_mapping<'a>(mut map: &'a mut Mapping, parents: &[&str]) -> Option<&'a 
         };
     }
     Some(map)
-}
-
-/// Rejects `deploy.resources.limits.pids` when it is present under a service.
-/// Removes the key so typed parsing does not emit a secondary error.
-fn check_deploy_pids(svc: &mut Mapping, path: &str, errors: &mut Vec<ComposeError>) {
-    let pids_key = Value::String("pids".to_string());
-    let Some(Value::Mapping(deploy)) = svc.get_mut("deploy") else {
-        return;
-    };
-    let Some(Value::Mapping(resources)) = deploy.get_mut("resources") else {
-        return;
-    };
-    let Some(Value::Mapping(limits)) = resources.get_mut("limits") else {
-        return;
-    };
-    if limits.contains_key(&pids_key) {
-        errors.push(ComposeError::Unsupported {
-            path: format!("{path}.deploy.resources.limits"),
-            key: "pids".to_string(),
-            note: None,
-        });
-        limits.remove(&pids_key);
-    }
 }
 
 fn strip_extensions(map: &mut Mapping) -> IndexMap<String, Value> {

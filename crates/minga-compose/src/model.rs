@@ -57,6 +57,14 @@ pub struct Service {
     pub profiles: Vec<String>,
     pub stop_grace_period: Option<String>,
     pub stop_signal: Option<String>,
+    #[serde(deserialize_with = "opt_parse")]
+    pub read_only: Option<bool>,
+    /// Entries as written: `path` or `path:option,...`.
+    pub tmpfs: Option<StringOrList>,
+    pub cap_drop: Vec<String>,
+    pub security_opt: Vec<String>,
+    #[serde(deserialize_with = "opt_parse")]
+    pub pids_limit: Option<i64>,
     pub logging: Option<Logging>,
     pub env_file: Vec<EnvFile>,
     pub extra_hosts: ListOrMap,

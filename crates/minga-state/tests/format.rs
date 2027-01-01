@@ -15,17 +15,17 @@ use std::path::PathBuf;
 
 use minga_state::codec::{
     self, FORMAT_KEY, FORMAT_VERSION, V10_FORMAT_VERSION, V11_FORMAT_VERSION, V12_FORMAT_VERSION,
-    V13_FORMAT_VERSION, V14_FORMAT_VERSION, V15_FORMAT_VERSION, V2_FORMAT_VERSION,
-    V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION, V7_FORMAT_VERSION,
-    V8_FORMAT_VERSION, V9_FORMAT_VERSION,
+    V13_FORMAT_VERSION, V14_FORMAT_VERSION, V15_FORMAT_VERSION, V16_FORMAT_VERSION,
+    V2_FORMAT_VERSION, V3_FORMAT_VERSION, V4_FORMAT_VERSION, V5_FORMAT_VERSION, V6_FORMAT_VERSION,
+    V7_FORMAT_VERSION, V8_FORMAT_VERSION, V9_FORMAT_VERSION,
 };
 use minga_state::types::{
     AgentCapabilities, AgentDirGrant, AgentGrant, AgentSpec, ChangeKind, ChangeRequest,
     ChangeRequestAudit, ChangeRequestStatus, ClusterNode, Config, EgressAuth, EgressPolicy,
-    EgressRoute, EgressWorkload, FailureAction, Healthcheck, MountKind, Network, NodeRole,
-    NodeStatus, PortMapping, PortMode, ReservedPort, ResourceSpec, RestartCondition, RestartPolicy,
-    Secret, SecretRef, Service, ServiceMode, ServiceMount, Task, TaskSpec, TaskState, Tenant,
-    TenantQuotas, UpdateOrder, UpdatePolicy, Volume, WorkloadKind,
+    EgressRoute, EgressWorkload, FailureAction, Hardening, Healthcheck, MountKind, Network,
+    NodeRole, NodeStatus, PortMapping, PortMode, ReservedPort, ResourceSpec, RestartCondition,
+    RestartPolicy, Secret, SecretRef, Service, ServiceMode, ServiceMount, Task, TaskSpec,
+    TaskState, Tenant, TenantQuotas, TmpfsMount, UpdateOrder, UpdatePolicy, Volume, WorkloadKind,
 };
 use minga_state::{ObjectKind, StateCommand, StateSnapshot, StateStore, TypeConfig};
 use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership, Vote};
@@ -87,7 +87,7 @@ fn a_fixture_accepts_added_fields_and_rejects_changed_ones() {
 
 /// Compares `value` with its fixture, and decodes the fixture back.
 fn check<T: Serialize + DeserializeOwned>(name: &str, value: &T) {
-    for version in V2_FORMAT_VERSION..=V15_FORMAT_VERSION {
+    for version in V2_FORMAT_VERSION..=V16_FORMAT_VERSION {
         let old_path = fixture_path_for_version(version, name);
         if old_path.exists() {
             let old = std::fs::read_to_string(&old_path).unwrap_or_else(|e| {
@@ -383,6 +383,7 @@ fn service(id: &str) -> Service {
         previous: None,
         stop_grace_period_secs: Some(60),
         stop_signal: Some("SIGINT".into()),
+        hardening: Default::default(),
     }
 }
 
@@ -419,6 +420,7 @@ fn task_spec() -> TaskSpec {
         }),
         stop_grace_period_secs: Some(60),
         stop_signal: Some("SIGINT".into()),
+        hardening: Default::default(),
     }
 }
 
@@ -652,6 +654,102 @@ fn a_task_failure_reason_is_optional_and_round_trips() {
     task.last_exit_code = Some(1);
     let back: Task = codec::decode(&codec::encode(&task).unwrap()).unwrap();
     assert_eq!(back, task);
+}
+
+fn hardening() -> Hardening {
+    Hardening {
+        read_only: true,
+        tmpfs: vec![TmpfsMount {
+            target: "/tmp".into(),
+            size_bytes: Some(67_108_864),
+            mode: Some(0o1770),
+        }],
+        cap_drop: vec!["ALL".into()],
+        pids_limit: Some(200),
+    }
+}
+
+/// A node compares task specs to decide what to restart, so a record without
+/// hardening must keep its bytes across the upgrade.
+#[test]
+fn hardening_is_additive_and_omitted_when_unset() {
+    let plain = serde_json::to_value(service("shop.web")).unwrap();
+    assert!(plain.get("hardening").is_none());
+    let plain = serde_json::to_value(task_spec()).unwrap();
+    assert!(plain.get("hardening").is_none());
+
+    let mut service = service("shop.web");
+    service.agent = None;
+    service.hardening = hardening();
+    assert_eq!(service.check_hardening(), Ok(()));
+    check("service_hardening", &service);
+    let mut spec = task_spec();
+    spec.hardening = hardening();
+    check("task_spec_hardening", &spec);
+}
+
+/// #400: state written by v16, the format of 1.3.0-rc.3, opens from disk and
+/// imports from a snapshot, with its records unchanged.
+#[tokio::test]
+async fn v16_state_opens_and_its_snapshot_imports_without_hardening() {
+    let (_dir, path) = written_dir().await;
+    let state_file = path.join("state.redb");
+    let log_file = path.join("raft_log.redb");
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+    let fixture = |name| std::fs::read(fixture_path_for_version(V16_FORMAT_VERSION, name)).unwrap();
+    {
+        let db = Database::create(&state_file).unwrap();
+        let tx = db.begin_write().unwrap();
+        for (table, name, id) in [
+            (SM_SERVICES, "service", "shop.web"),
+            (SM_TASKS, "task", "shop.web.1"),
+        ] {
+            tx.open_table(table)
+                .unwrap()
+                .insert(id, fixture(name).as_slice())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    set_marker(state_file.clone(), SM_META, Some(V16_FORMAT_VERSION));
+    set_marker(log_file.clone(), RAFT_META, Some(V16_FORMAT_VERSION));
+
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    let task = store.get_task("shop.web.1").await.unwrap().unwrap();
+    let mut snapshot = store.export().await.unwrap();
+    store.shutdown().await.unwrap();
+    assert_eq!(read_marker(&state_file, SM_META), Some(FORMAT_VERSION));
+    assert_eq!(read_marker(&log_file, RAFT_META), Some(FORMAT_VERSION));
+    let old: serde_json::Value = serde_json::from_slice(&fixture("task")).unwrap();
+    assert_eq!(serde_json::to_value(&task).unwrap()["spec"], old["spec"]);
+    assert_eq!(snapshot.services[0].hardening, Hardening::default());
+
+    snapshot.format_version = V16_FORMAT_VERSION;
+    let (result, _) = import_with_byte_quota(snapshot, u64::MAX / 2).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_pre_v17_snapshot_cannot_declare_hardening() {
+    let (_dir, path) = written_dir().await;
+    let store = StateStore::open(1, "127.0.0.1:0", &path, BTreeMap::new())
+        .await
+        .unwrap();
+    let mut snapshot = store.export().await.unwrap();
+    store.shutdown().await.unwrap();
+    snapshot.format_version = V16_FORMAT_VERSION;
+    snapshot.services[0].hardening = hardening();
+    let (result, _) = import_with_byte_quota(snapshot, u64::MAX / 2).await;
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("pre-v17 snapshot cannot declare hardening"),
+        "{err}"
+    );
 }
 
 #[test]
