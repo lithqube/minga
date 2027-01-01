@@ -38,6 +38,8 @@ All replicas the dependency should have now must meet it. They are compared by t
 
 A missing report never meets a condition.
 
+Reports outlive their task today, and an unchanged service that is deployed again gets the same task ID. The old "finished" report of a migration would then open the gate before the new run has started. The leader therefore deletes a task's old report before it creates the task, and does not create the task while that delete fails.
+
 ### 3. What is refused, by name
 
 | In the file | Why |
@@ -60,6 +62,7 @@ A missing report never meets a condition.
 | A finished job's node is lost | the job runs again on another node, so a job must be safe to repeat |
 | The leader changes | the new leader decides from Raft state and task reports; the gate keeps nothing in memory |
 | The bus is unavailable | the pass is skipped, as today |
+| A stack is removed and deployed again unchanged | its jobs run again, and the gate waits for the new run |
 | The dependency is removed | new tasks wait and say so; removal is not blocked |
 | A rollback | the gate applies; the old tasks stay until it opens |
 
