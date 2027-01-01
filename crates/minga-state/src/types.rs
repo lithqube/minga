@@ -1451,9 +1451,9 @@ mod tests {
 
     fn container_service() -> Service {
         serde_json::from_value(serde_json::json!({
-            "id": "web", "name": "web", "image": "nginx", "replicas": 1, "env": {},
+            "id": "web", "name": "web", "image": "nginx", "replicas": 1, "mode": "Replicated", "constraints": [], "env": {},
             "ports": [], "networks": [], "resources": ResourceSpec::default(),
-            "mounts": [{"kind": "volume", "source": "data", "target": "/data", "read_only": false}]
+            "mounts": [{"kind": "Volume", "source": "data", "target": "/data", "read_only": false}]
         }))
         .unwrap()
     }

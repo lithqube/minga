@@ -2512,6 +2512,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
             extra_hosts: vec![
                 ("db".to_string(), "10.0.0.5".to_string()),
                 (
@@ -2597,6 +2598,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
             extra_hosts: vec![
                 ("db".to_string(), "10.0.0.5".to_string()),
                 (
@@ -2683,6 +2685,7 @@ mod tests {
             previous: None,
             stop_grace_period_secs: None,
             stop_signal: None,
+            hardening: Default::default(),
             extra_hosts: vec![],
         };
         let docker = service_to_docker(&svc);
