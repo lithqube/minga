@@ -978,6 +978,84 @@ async fn required_egress_reaches_only_the_gateway_proxy() {
     result.expect("required-egress paths");
 }
 
+const RESTART_NETWORK: &str = "netns_test_restart";
+
+/// A client that has talked to a task keeps its MAC in the ARP cache. The
+/// restarted task must answer at once, not when that entry expires (#399).
+async fn restart_scenario(setup: &NetworkSetup) -> Result<(), String> {
+    let attach = |ip: &str| {
+        vec![TaskNetAttachment {
+            network_id: RESTART_NETWORK.into(),
+            ip: ip.parse().unwrap(),
+            subnet: Cidr::parse("10.231.9.0/24").unwrap(),
+        }]
+    };
+    let bridge_mac = || {
+        std::fs::read_to_string(format!(
+            "/sys/class/net/{}/address",
+            bridge_name(RESTART_NETWORK)
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let start = |task: &'static str, ip: &str| {
+        let attachments = attach(ip);
+        async move {
+            setup
+                .setup_task(task, &attachments, &[], &[])
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    start("nstest-db", "10.231.9.10").await?;
+    start("nstest-app", "10.231.9.11").await?;
+    let mac = bridge_mac()?;
+    let first = Server::start("minga-nstest-db", TARGET, "first");
+    expect(
+        "client -> task before the restart",
+        fetch(Some("minga-nstest-app"), "10.231.9.10", TARGET),
+        "first",
+    )?;
+
+    drop(first);
+    setup
+        .teardown_task("nstest-db")
+        .await
+        .map_err(|e| e.to_string())?;
+    start("nstest-db", "10.231.9.10").await?;
+    let _second = Server::start("minga-nstest-db", TARGET, "second");
+    // Time to bind; the one attempt below gives up after 3 s.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    expect(
+        "client -> task right after the restart",
+        fetch_once("minga-nstest-app", "10.231.9.10", TARGET),
+        "second",
+    )?;
+    if bridge_mac()? != mac {
+        return Err(format!("the bridge MAC changed from {mac}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_task_is_reachable_at_once() {
+    if let Some(why) = unavailable() {
+        assert!(
+            std::env::var_os("MINGA_REQUIRE_NETNS").is_none(),
+            "required netns test cannot run: {why}"
+        );
+        eprintln!("SKIP: {why}");
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let setup = NetworkSetup::new(state.path());
+    let result = restart_scenario(&setup).await;
+    for task in ["nstest-db", "nstest-app"] {
+        let _ = setup.teardown_task(task).await;
+    }
+    let _ = sh("ip", &["link", "del", &bridge_name(RESTART_NETWORK)]);
+    result.expect("restarted task");
+}
+
 /// Concurrent bridge setups reorder the same host `FORWARD`/`INPUT` jumps.
 /// Each must succeed, not fail with `RULE_DELETE` because another setup
 /// moved the jump first (issue #115).

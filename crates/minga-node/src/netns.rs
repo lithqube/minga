@@ -734,6 +734,15 @@ fn veth_names(task_id: &str, network_id: &str) -> (String, String) {
     (format!("v{h}h"), format!("v{h}c"))
 }
 
+/// The MAC address of the interface that holds `ip` on a bridge. Derived from
+/// the address, so a restarted task keeps its MAC and its neighbours' ARP
+/// caches stay right. Unique per bridge, as addresses are; `02` marks it as
+/// locally administered.
+fn mac_for(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
+}
+
 /// The subnet stored for a network in state. The node never computes one:
 /// the Raft leader assigns every network a unique subnet, and a network
 /// without one yet is an error.
@@ -1313,8 +1322,21 @@ impl NetworkSetup {
             .ok_or_else(|| NetError::Subnet(network_id.to_string(), "no usable hosts".into()))?;
         let prefix = subnet.prefix_len();
 
-        // Idempotent: existing bridge is fine.
-        run_tolerated("ip", &["link", "add", &br, "type", "bridge"]).await;
+        // Idempotent: existing bridge is fine. Without a fixed MAC a bridge
+        // takes one of its ports', and changes it as tasks come and go.
+        run_tolerated(
+            "ip",
+            &[
+                "link",
+                "add",
+                &br,
+                "address",
+                &mac_for(gw),
+                "type",
+                "bridge",
+            ],
+        )
+        .await;
         run(
             "ip",
             &["addr", "replace", &format!("{gw}/{prefix}"), "dev", &br],
@@ -1867,7 +1889,18 @@ impl NetworkSetup {
             run_tolerated("ip", &["link", "del", &vh]).await;
             run(
                 "ip",
-                &["link", "add", &vh, "type", "veth", "peer", "name", &vc],
+                &[
+                    "link",
+                    "add",
+                    &vh,
+                    "type",
+                    "veth",
+                    "peer",
+                    "name",
+                    &vc,
+                    "address",
+                    &mac_for(att.ip),
+                ],
             )
             .await?;
             run("ip", ["link", "set", &vh, "master", &br, "up"].as_slice()).await?;
@@ -2632,6 +2665,13 @@ mod tests {
         assert_eq!(vh, veth_names("shop.web.1", "shop_default").0);
         assert_ne!(vh, veth_names("shop.web.2", "shop_default").0);
     }
+    #[test]
+    fn mac_is_stable_per_address_and_locally_administered_unicast() {
+        let mac = |ip: &str| mac_for(ip.parse().unwrap());
+        assert_eq!(mac("10.100.3.10"), "02:42:0a:64:03:0a");
+        assert_ne!(mac("10.100.3.10"), mac("10.100.3.11"));
+    }
+
     #[test]
     fn task_ip_maps_to_host_veth_after_restart() {
         let task_links = "2: at0@if41: <BROADCAST,UP> mtu 1500";
