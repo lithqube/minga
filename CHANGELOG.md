@@ -4,6 +4,7 @@
 
 ### Changes
 - **A finished one-time task stays finished (#413).** A node remembered finished tasks only in memory, so a task with `restart: "no"` or `on-failure` that had already ended ran again at every Minga restart, node reboot and upgrade: a database migration was repeated. The node now reads its own last report once after it starts. It also records a task that ended while Minga was down, which used to run again too. A task that was interrupted, for example by a reboot, still starts again, and so does a one-time task that is removed and deployed again. While the last report cannot be read, such a task waits. **Upgrade note:** a service with `restart: "no"` that exited with an error is no longer started again by a Minga restart, as with Docker; deploy a change, or remove it and deploy it again.
+- **The release workflow gets past its provenance step (#415).** It passed the files under an input name the action does not know, so the job stopped before publishing: `v1.3.0-rc.4` has container images but no archives, `SHA256SUMS`, signature bundles or SBOM. They ship with the next tag. A manual run of the workflow now executes every step except the upload.
 
 ## [1.3.0-rc.4] — 2027-01-01
 
