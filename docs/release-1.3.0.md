@@ -598,6 +598,7 @@ open issue.
 | #405 | `entrypoint` without `command` still runs the image's `CMD` |
 | #406 | The restart count never resets, so a rare crash can wait minutes |
 | #412 | Containers are stopped one at a time, so one slow stop delays the rest |
+| #413 | A finished one-time task runs again after Minga restarts, so also during an upgrade |
 
 Limits that are documented rather than open issues:
 
