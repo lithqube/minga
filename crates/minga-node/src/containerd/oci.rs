@@ -842,6 +842,7 @@ mod tests {
             env: vec!["A=image".into(), "PATH=/bin".into(), "B=keep".into()],
             cwd: "/app".into(),
             user: "1000:1001".into(),
+            stop_signal: String::new(),
             parent_snapshot: "unused".into(),
         };
         let any = spec_to_any_with_image(
@@ -1185,6 +1186,7 @@ mod override_tests {
             env: vec![],
             cwd: "/".into(),
             user: String::new(),
+            stop_signal: String::new(),
             parent_snapshot: "unused".into(),
         }
     }

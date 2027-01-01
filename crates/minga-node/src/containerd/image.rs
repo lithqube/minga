@@ -159,6 +159,8 @@ pub struct ImageConfiguration {
     /// Image `User`, unparsed: a task's own `user` may replace a name that
     /// could not be resolved. See `oci::task_user`.
     pub user: String,
+    /// Image `StopSignal`, unparsed; empty when the image sets none.
+    pub stop_signal: String,
     pub parent_snapshot: String,
 }
 
@@ -228,6 +230,10 @@ impl ImageConfiguration {
             env,
             cwd: cwd.to_string(),
             user: user.to_string(),
+            stop_signal: config["StopSignal"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             parent_snapshot: chain_id(&diff_ids)?,
         })
     }
@@ -357,7 +363,7 @@ mod tests {
     fn config_preserves_entrypoint_command_env_and_workdir() {
         let json = serde_json::json!({
             "os": "linux", "architecture": "arm64",
-            "config": {"Entrypoint": ["/bin/sh", "-c"], "Cmd": ["echo ok"], "Env": ["A=1", "B=2"], "WorkingDir": "/app", "User": "1000:1001"},
+            "config": {"Entrypoint": ["/bin/sh", "-c"], "Cmd": ["echo ok"], "Env": ["A=1", "B=2"], "WorkingDir": "/app", "User": "1000:1001", "StopSignal": "SIGINT"},
             "rootfs": {"type": "layers", "diff_ids": [format!("sha256:{}", "c".repeat(64))]}
         });
         let config = ImageConfiguration::parse(&json, "arm64").unwrap();
@@ -365,6 +371,7 @@ mod tests {
         assert_eq!(config.env, vec!["A=1", "B=2"]);
         assert_eq!(config.cwd, "/app");
         assert_eq!(config.user, "1000:1001");
+        assert_eq!(config.stop_signal, "SIGINT");
         assert_eq!(config.parent_snapshot, format!("sha256:{}", "c".repeat(64)));
     }
 
@@ -379,6 +386,7 @@ mod tests {
         json["config"] = serde_json::json!({"Cmd": ["run"], "User": "nodejs"});
         let config = ImageConfiguration::parse(&json, "arm64").unwrap();
         assert_eq!(config.user, "nodejs");
+        assert_eq!(config.stop_signal, "");
     }
 
     #[test]

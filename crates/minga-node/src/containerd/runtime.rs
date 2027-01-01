@@ -14,7 +14,7 @@
 //!   5. Start task; rollback snapshot/container/task on failure
 //!
 //! stop(container_id):
-//!   1. Kill task with the spec's stop_signal, SIGTERM by default (TaskService.Kill)
+//!   1. Kill task with the service's or the image's stop signal, SIGTERM by default (TaskService.Kill)
 //!   2. Wait the spec's stop_grace_period (10 s by default) for graceful exit
 //!   3. Force kill with SIGKILL if still running (TaskService.Kill)
 //!   4. Delete task (TaskService.Delete)
@@ -69,19 +69,55 @@ impl Default for StopPolicy {
     }
 }
 
-/// The stop policy of a task, from its spec: `stop_signal` and
-/// `stop_grace_period`. `None` keeps SIGTERM and the default grace period.
-fn stop_policy_from_spec(spec: &minga_state::types::TaskSpec) -> StopPolicy {
-    StopPolicy {
-        signal: spec
-            .stop_signal
-            .as_deref()
-            .and_then(minga_state::types::parse_signal)
-            .unwrap_or(15),
-        grace: spec
-            .stop_grace_period_secs
-            .map(Duration::from_secs)
-            .unwrap_or(GRACE_PERIOD),
+/// Container labels that hold the stop policy, so a container adopted after a
+/// node restart keeps it.
+const STOP_SIGNAL_LABEL: &str = "minga/stop_signal";
+const STOP_GRACE_LABEL: &str = "minga/stop_grace_secs";
+
+impl StopPolicy {
+    /// The service's `stop_signal`, else the image's, else SIGTERM; and the
+    /// service's `stop_grace_period`, else the default one.
+    fn new(spec: &TaskSpec, image_signal: &str) -> Self {
+        let signal = [spec.stop_signal.as_deref().unwrap_or(""), image_signal]
+            .into_iter()
+            .filter(|raw| !raw.is_empty())
+            .find_map(|raw| {
+                let signal = minga_state::types::parse_signal(raw);
+                if signal.is_none() {
+                    tracing::warn!(signal = raw, "unknown stop signal ignored");
+                }
+                signal
+            });
+        let default = Self::default();
+        Self {
+            signal: signal.unwrap_or(default.signal),
+            grace: spec
+                .stop_grace_period_secs
+                .map_or(default.grace, Duration::from_secs),
+        }
+    }
+
+    fn labels(&self) -> [(String, String); 2] {
+        [
+            (STOP_SIGNAL_LABEL.to_string(), self.signal.to_string()),
+            (
+                STOP_GRACE_LABEL.to_string(),
+                self.grace.as_secs().to_string(),
+            ),
+        ]
+    }
+
+    /// Reads the policy back. A container from a build that did not write the
+    /// labels gets the defaults.
+    fn from_labels(labels: &HashMap<String, String>) -> Self {
+        let number = |key: &str| labels.get(key).and_then(|raw| raw.parse::<u64>().ok());
+        let default = Self::default();
+        Self {
+            signal: number(STOP_SIGNAL_LABEL)
+                .and_then(|signal| u32::try_from(signal).ok())
+                .unwrap_or(default.signal),
+            grace: number(STOP_GRACE_LABEL).map_or(default.grace, Duration::from_secs),
+        }
     }
 }
 
@@ -495,10 +531,6 @@ pub struct ContainerdRuntime {
     client: ContainerdClient,
     /// Track which container IDs we've started (for status lookups).
     containers: Arc<Mutex<HashSet<String>>>,
-    /// Per-container stop policy recorded at start from the task spec.
-    /// Containers adopted after a node restart have no entry and get the
-    /// default (SIGTERM, 10 s).
-    stop_policies: Arc<Mutex<HashMap<String, StopPolicy>>>,
     snapshotter: String,
     runtime_name: String,
     /// Node-local secret store used to resolve secret references.
@@ -701,7 +733,6 @@ impl ContainerdRuntime {
         Self {
             client,
             containers: Arc::new(Mutex::new(HashSet::new())),
-            stop_policies: Arc::new(Mutex::new(HashMap::new())),
             snapshotter: DEFAULT_SNAPSHOTTER.to_string(),
             runtime_name: DEFAULT_RUNTIME_NAME.to_string(),
             secret_store: None,
@@ -1578,7 +1609,10 @@ impl Runtime for ContainerdRuntime {
             labels: HashMap::from([
                 ("minga/task_id".to_string(), task_id.clone()),
                 ("minga/image".to_string(), spec.image.clone()),
-            ]),
+            ])
+            .into_iter()
+            .chain(StopPolicy::new(&spec, &config.stop_signal).labels())
+            .collect(),
             image: image_ref.clone(),
             spec: Some(oci_any),
             snapshotter: self.snapshotter.clone(),
@@ -1633,10 +1667,6 @@ impl Runtime for ContainerdRuntime {
         }
 
         self.containers.lock().await.insert(container_id.clone());
-        self.stop_policies
-            .lock()
-            .await
-            .insert(container_id.clone(), stop_policy_from_spec(&spec));
         if let Some(mut pending) = egress_token {
             let mut active_tokens = self.active_egress_tokens.lock().await;
             let token = pending
@@ -1662,16 +1692,19 @@ impl Runtime for ContainerdRuntime {
     #[tracing::instrument(level = "error", name = "task", skip_all, fields(task = %container_id))]
     async fn stop(&self, container_id: &str) -> Result<(), RuntimeError> {
         let mut client = self.client.clone();
-        // The task's stop_signal / stop_grace_period, recorded at start;
-        // SIGTERM and the default grace period for anything else.
-        let policy = self
-            .stop_policies
-            .lock()
-            .await
-            .remove(container_id)
-            .unwrap_or_default();
+        // Recorded on the container at start. A missing container has nothing
+        // to signal, so the defaults do for the cleanup below.
+        let policy = match client.get_container(container_id).await {
+            Ok(container) => StopPolicy::from_labels(&container.labels),
+            Err(error) => {
+                if !is_missing(&error) {
+                    tracing::warn!(container = %container_id, %error, "cannot read the stop policy; using SIGTERM and the default grace period");
+                }
+                StopPolicy::default()
+            }
+        };
 
-        // 1. Try graceful shutdown: the spec's stop_signal, SIGTERM by default.
+        // 1. Try graceful shutdown.
         match client.kill_task(container_id, policy.signal).await {
             Ok(()) => {
                 tracing::debug!(container = %container_id, signal = policy.signal, "sent stop signal");
@@ -2003,33 +2036,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stop_policy_defaults_to_sigterm_and_ten_seconds() {
-        let policy = stop_policy_from_spec(&Default::default());
-        assert_eq!(policy, StopPolicy::default());
-        assert_eq!(policy.signal, 15);
-        assert_eq!(policy.grace, Duration::from_secs(10));
+    fn stop_policy_takes_the_service_then_the_image_then_the_defaults() {
+        let policy = |service: Option<&str>, image: &str| {
+            let spec = TaskSpec {
+                stop_signal: service.map(Into::into),
+                ..Default::default()
+            };
+            StopPolicy::new(&spec, image).signal
+        };
+        assert_eq!(policy(None, ""), 15);
+        assert_eq!(policy(None, "SIGINT"), 2);
+        assert_eq!(policy(Some("SIGQUIT"), "SIGINT"), 3);
+        assert_eq!(policy(Some("SIGNOPE"), "SIGINT"), 2);
+        assert_eq!(policy(None, "SIGNOPE"), 15);
+        assert_eq!(
+            StopPolicy::new(&TaskSpec::default(), "").grace,
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
-    fn stop_policy_comes_from_the_task_spec() {
-        let spec = minga_state::types::TaskSpec {
+    fn stop_policy_survives_the_container_labels() {
+        let spec = TaskSpec {
             stop_grace_period_secs: Some(60),
-            stop_signal: Some("SIGINT".into()),
             ..Default::default()
         };
-        let policy = stop_policy_from_spec(&spec);
-        assert_eq!(policy.signal, 2);
+        let policy = StopPolicy::new(&spec, "SIGINT");
+        let labels = HashMap::from(policy.labels());
+        assert_eq!(StopPolicy::from_labels(&labels), policy);
         assert_eq!(policy.grace, Duration::from_secs(60));
-    }
-
-    #[test]
-    fn stop_policy_falls_back_when_the_signal_is_unknown() {
-        let spec = minga_state::types::TaskSpec {
-            stop_signal: Some("SIGNOPE".into()),
-            ..Default::default()
-        };
-        let policy = stop_policy_from_spec(&spec);
-        assert_eq!(policy.signal, 15);
+        assert_eq!(
+            StopPolicy::from_labels(&HashMap::new()),
+            StopPolicy::default()
+        );
     }
 
     #[test]

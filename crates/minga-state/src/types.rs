@@ -591,7 +591,7 @@ pub struct Service {
     /// default (10 s between the stop signal and SIGKILL).
     #[serde(default)]
     pub stop_grace_period_secs: Option<u64>,
-    /// Compose `stop_signal`, e.g. `SIGINT`. `None` = SIGTERM.
+    /// Compose `stop_signal`, e.g. `SIGINT`. `None` = the image's, else SIGTERM.
     #[serde(default)]
     pub stop_signal: Option<String>,
 }
@@ -871,7 +871,7 @@ pub struct TaskSpec {
     /// default (10 s).
     #[serde(default)]
     pub stop_grace_period_secs: Option<u64>,
-    /// Signal sent first on stop, e.g. `SIGINT`. `None` = SIGTERM.
+    /// Signal sent first on stop, e.g. `SIGINT`. `None` = the image's, else SIGTERM.
     #[serde(default)]
     pub stop_signal: Option<String>,
 }
