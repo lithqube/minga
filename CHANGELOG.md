@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.0-rc.4] — 2027-01-01
 
 ### Changes
 - **`minga deploy` accepts ports limited to one host address (#397).** A file with `127.0.0.1:8080:80` was refused with `the Docker API cannot carry ports`, because the Docker port model has no host address. Minga's API now carries it in an extra `HostIP` field on each port. A Docker client drops that field, so `docker service update` keeps the stored address of a port it does not change. An IPv6 address other than `::` is refused, because nodes publish through IPv4 rules. `minga deploy` refuses such a file against an older manager, which would publish the port on every address: upgrade the managers first.
