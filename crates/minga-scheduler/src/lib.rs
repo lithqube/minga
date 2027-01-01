@@ -116,7 +116,8 @@ pub fn task_with_actual_status(mut task: Task, report: Option<&TaskStatusReport>
 /// lower is used, so the result never depends on task order and a restricted
 /// port is never published wider.
 fn narrower(a: Option<std::net::IpAddr>, b: Option<std::net::IpAddr>) -> Option<std::net::IpAddr> {
-    match (a, b) {
+    let restricted = |ip: &std::net::IpAddr| !ip.is_unspecified();
+    match (a.filter(restricted), b.filter(restricted)) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (one, None) | (None, one) => one,
     }
@@ -1339,6 +1340,11 @@ mod narrower_tests {
         assert_eq!(narrower(loopback, lan), lan);
         assert_eq!(narrower(lan, loopback), lan);
         assert_eq!(narrower(None, None), None);
+        // `0.0.0.0` and `::` say "every address" too.
+        for every in [ip("0.0.0.0"), ip("::")] {
+            assert_eq!(narrower(every, loopback), loopback);
+            assert_eq!(narrower(loopback, every), loopback);
+        }
     }
 }
 
