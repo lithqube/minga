@@ -81,6 +81,9 @@ pub const AGENT_LABEL: &str = "minga.agent";
 /// Service label that carries the service egress policy (JSON) through the
 /// Docker API. Stripped from state labels.
 pub const EGRESS_LABEL: &str = "minga.egress";
+/// `GET /version` detail of an API that honours `PortConfig.HostIP`. An older
+/// one ignores the field and would publish the port on every address.
+pub const PORT_HOST_IP_FEATURE: &str = "PortHostIP";
 
 /// Applies the Compose `x-minga-egress` rules to a policy that did not
 /// come through Compose or the label (a state import). The stored form
@@ -107,6 +110,23 @@ pub fn sync_required_egress_label(svc: &mut Service) {
 // ---------------------------------------------------------------------------
 // Inbound: Docker → Minga
 // ---------------------------------------------------------------------------
+
+/// Parses `PortConfig.HostIP`. An IPv6 address is refused: nodes publish
+/// through IPv4 rules only, so the port would answer nowhere.
+fn parse_host_ip(raw: Option<&str>) -> Result<Option<std::net::IpAddr>, String> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let ip: std::net::IpAddr = raw
+        .parse()
+        .map_err(|_| format!("port host address {raw:?} is not an IP address"))?;
+    if ip.is_ipv6() && !ip.is_unspecified() {
+        return Err(format!(
+            "port host address {raw} is IPv6; nodes publish ports on IPv4 addresses only"
+        ));
+    }
+    Ok(Some(ip))
+}
 
 /// Docker semantics: absent or zero Parallelism means all at once.
 fn docker_update_config_to_policy(
@@ -496,8 +516,10 @@ pub fn service_spec_to_state(spec: &models::ServiceSpec) -> Result<Service, Stri
                         "sctp" => "sctp",
                         _ => return Err(format!("unsupported port protocol {:?}", p.Protocol)),
                     };
+                    let host_ip = parse_host_ip(p.HostIP.as_deref())
+                        .map_err(|e| format!("service '{name}': {e}"))?;
                     Ok(p.TargetPort.map(|target| PortMapping {
-                        host_ip: None,
+                        host_ip,
                         target: target as u16,
                         published: p.PublishedPort.map(|pp| pp as u16),
                         protocol: protocol.to_string(),
@@ -922,6 +944,7 @@ pub fn service_to_docker(svc: &Service) -> models::Service {
                 }
                 .to_string(),
             ),
+            HostIP: Some(p.host_ip.map_or_else(String::new, |ip| ip.to_string())),
         })
         .collect();
 
@@ -1416,7 +1439,10 @@ pub fn version_info() -> models::VersionInfo {
         Components: vec![models::ComponentVersion {
             Name: "Engine".to_string(),
             Version: models::MINGA_VERSION.to_string(),
-            Details: None,
+            Details: Some(HashMap::from([(
+                PORT_HOST_IP_FEATURE.to_string(),
+                "true".to_string(),
+            )])),
         }],
         Version: models::MINGA_VERSION.to_string(),
         ApiVersion: models::API_VERSION.to_string(),
@@ -1473,6 +1499,7 @@ mod tests {
             EndpointSpec: Some(models::EndpointSpec {
                 Mode: Some("vip".to_string()),
                 Ports: vec![models::PortConfig {
+                    HostIP: None,
                     Name: None,
                     Protocol: "tcp".to_string(),
                     TargetPort: Some(80),
@@ -2360,9 +2387,28 @@ mod tests {
     fn a_service_the_docker_spec_cannot_carry_is_refused_by_name() {
         assert_eq!(docker_round_trip_check(&fully_populated_service()), Ok(()));
         let mut svc = fully_populated_service();
-        svc.ports[0].host_ip = Some("127.0.0.1".parse().unwrap());
+        svc.extra_hosts = vec![("a b".into(), "10.0.0.1".into())];
         let err = docker_round_trip_check(&svc).unwrap_err();
-        assert!(err.contains("ports"), "{err}");
+        assert!(err.contains("extra_hosts"), "{err}");
+    }
+
+    #[test]
+    fn a_port_host_address_survives_the_docker_spec() {
+        for ip in ["127.0.0.1", "0.0.0.0", "::"] {
+            let mut svc = fully_populated_service();
+            svc.ports[0].host_ip = Some(ip.parse().unwrap());
+            assert_eq!(docker_round_trip_check(&svc), Ok(()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_port_host_address_no_node_can_publish_on_is_refused() {
+        for raw in ["::1", "db.internal", "127.0.0.1/8"] {
+            let mut spec = sample_docker_spec();
+            spec.EndpointSpec.as_mut().unwrap().Ports[0].HostIP = Some(raw.into());
+            let err = service_spec_to_state(&spec).unwrap_err();
+            assert!(err.contains(raw), "{err}");
+        }
     }
 
     #[test]

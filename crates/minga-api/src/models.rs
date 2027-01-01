@@ -997,6 +997,11 @@ pub struct PortConfig {
     pub PublishedPort: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub PublishMode: Option<String>,
+    /// Minga extension: the one host address the port answers on; empty means
+    /// every address. Docker clients drop the field, so an update without it
+    /// keeps the stored address.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub HostIP: Option<String>,
 }
 
 /// Response body for `GET /services` and `GET /services/{id}`.
