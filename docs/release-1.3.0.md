@@ -597,6 +597,7 @@ open issue.
 | #402 | `minga deploy` refuses secrets defined with `file:` |
 | #405 | `entrypoint` without `command` still runs the image's `CMD` |
 | #406 | The restart count never resets, so a rare crash can wait minutes |
+| #412 | Containers are stopped one at a time, so one slow stop delays the rest |
 
 Limits that are documented rather than open issues:
 
@@ -666,19 +667,28 @@ candidate build would still confirm that this was the Phase 13 cause.
 
 ### KlubHub DJ 1.6.1 on one host
 
-Run on an arm64 Ubuntu 24.04 VM with a release build of #397 to #400 together,
-next to the same checks on rc.3 with KlubHub DJ 1.6.0.
+Run on two Ubuntu 24.04 VMs, next to the same checks on rc.3 with KlubHub DJ
+1.6.0. The arm64 VM ran a release build of #397 to #400 together. The x86_64 VM
+ran a build of the merged `main` at version 1.3.0-rc.4, on an arm64 machine
+that translates x86_64 programs, so its times are slower than on real hardware.
 
-| Check | rc.3 | This candidate |
-| --- | --- | --- |
-| API tests | 53 of 53 requests | 53 of 53 requests |
-| Outage after killing Postgres, 20 s between kills | about 35 s | 1.1 to 1.8 s, 5 runs |
-| Backup and restore | 8 s | about 10 s, data intact |
+| Check | rc.3, arm64 | arm64 | x86_64, translated |
+| --- | --- | --- | --- |
+| API tests | 53 of 53 | 53 of 53 | 53 of 53 |
+| Outage after killing Postgres | about 35 s | 1.1 to 1.8 s, 5 runs | 3.4 to 5.0 s, 6 runs |
+| Outage after killing the app | 3.3 s | 1.5 and 3.0 s | 7.6 s |
+| Restore from backup | 8 s | 10 s, data intact | 27 s, data intact |
+| Reboot | 7 s after boot | 13 s with shutdown | 33 s with shutdown |
 
-An rc.3 store opened on this build and its four containers kept running. Kills
-a few seconds apart still caused outages of 13 to 36 s (#406).
+On both, a `127.0.0.1` port stayed closed on the host address through a
+redeploy and a Minga restart, and the hardening settings were seen from inside
+the container. An rc.3 store opened on the arm64 build and its four containers
+kept running.
 
-The same checks on x86_64 have not been run yet.
+Two limits showed up. Kills a few seconds apart still caused outages of 13 to
+36 s on arm64 (#406). Containers are stopped one at a time, so one that ignores
+its stop signal delays the others (#412).
+
 ### Not yet verified
 
 These are what the candidate is for. 1.3.0 waits for them.
