@@ -4,7 +4,8 @@ on:
   push:
     tags: ["v*"]
   # Manual run validates the whole pipeline without cutting a release:
-  # builds the archives and pushes ghcr.io/<owner>/minga:edge only.
+  # builds and signs everything, pushes ghcr.io/<owner>/minga:edge and skips
+  # only the upload of the release assets.
   workflow_dispatch:
 
 # Read-only by default; only the image and publish jobs get write scopes.
@@ -243,7 +244,6 @@ jobs:
   publish:
     name: Publish release
     needs: [build, image]
-    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -292,7 +292,10 @@ jobs:
       #   gh attestation verify <file> --repo ${{ github.repository }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subjects: dist/minga-x86_64-unknown-linux-gnu.tar.gz,dist/minga-aarch64-unknown-linux-gnu.tar.gz,dist/SHA256SUMS,dist/install.sh
+          subject-path: |
+            dist/minga-*.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
 
       - name: Resolve release notes
         id: notes
@@ -343,7 +346,21 @@ jobs:
           build-provenance attestation — `gh attestation verify <file> --repo ${{ github.repository }}`.
           EOF
 
+      # By name: the upload's globs would still match with one archive missing.
+      - name: Check that every release file exists
+        run: |
+          cd dist
+          for f in SHA256SUMS install.sh \
+            minga-x86_64-unknown-linux-gnu.tar.gz minga-aarch64-unknown-linux-gnu.tar.gz; do
+            for file in "$f" "$f.bundle"; do
+              [ -s "$file" ] || { echo "::error::release file $file is missing"; exit 1; }
+            done
+          done
+          [ -s minga-sbom.spdx.json ] || { echo "::error::the SBOM is missing"; exit 1; }
+
+      # The only step a manual run skips, so that it tests all the others.
       - name: Upload release assets
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           # body_path prepends the upgrade notes above the auto-generated PR
@@ -352,6 +369,7 @@ jobs:
           generate_release_notes: true
           # Stable tags publish the versioned image, major.minor, and latest.
           prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: |
             dist/minga-*.tar.gz
             dist/*.bundle
