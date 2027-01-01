@@ -1,11 +1,11 @@
-# Release notes: v1.3.0 (candidate v1.3.0-rc.3)
+# Release notes: v1.3.0 (candidate v1.3.0-rc.4)
 
 The authoritative change list is the [changelog](../CHANGELOG.md); this page
 records what 1.3.0 contains, what was checked, what was not, and how to
 upgrade from 1.2.0. The release workflow checks that the tag matches
 `[workspace.package] version` in `Cargo.toml`, so the candidate is tagged
-`v1.3.0-rc.3` and the final release `v1.3.0`, each after the version is bumped.
-The earlier candidate was `v1.3.0-rc.2`.
+`v1.3.0-rc.4` and the final release `v1.3.0`, each after the version is bumped.
+The earlier candidate was `v1.3.0-rc.3`, which published no archives (#383).
 
 **This is a release candidate.** It exists so the checks that need real
 machines can run against one exact build. Those checks are listed under
@@ -27,7 +27,7 @@ numbers in the list; the changelog has the detail and the upgrade steps.
 | Tenant hardening | Names unique per tenant; a deleted tenant's bus data is deleted; one tenant cannot list another's keys, exhaust its consumers, stall managers with a duplicate WireGuard key, take its subnets or ports, or read its metrics; required-egress tasks get no recursive DNS | #119, #147, #149, #152, #158, #167 to #171, #174 to #177, #182 |
 | Agents | WASM sandbox hardened with epoch timeouts, memory caps and a shared module cache; explicit capability grants; egress proxy with routes, budgets, redirects and private destinations refused, and usage events | #101 to #103, #105, #106, #108 |
 | Operations | `minga-ctl` gains `manager`, `node`, `network`, `config`, `task`, `info`, `doctor` and `upgrade preflight`; `minga mcp serve` gives agents tenant-scoped reads; changes proposed by an agent need approval by a distinct deployer or admin identity | #112, #114 |
-| Compose | `ports` host IPs reach desired state and publish on that IPv4 node address only (an IPv6 host IP is accepted and stored but not published) (#162); `deploy.labels` are rejected instead of silently dropped; container hardening fields the runtime does not implement are refused with 400; Compose keys that used to load and then be silently ignored are now refused by `minga validate`, each naming the key: `working_dir`, `hostname`, `logging`, `healthcheck.start_interval`, `deploy.endpoint_mode`, `deploy.placement.preferences`, `deploy.placement.max_replicas_per_node`, `deploy.resources.reservations.cpus` and `deploy.resources.reservations.memory` (`deploy.resources.reservations.devices` still requests GPUs) (#273) | #155, #159, #162, #273 |
+| Compose | `ports` host IPs deploy and publish on that IPv4 node address only; an IPv6 host IP other than `::` is refused (#162, #397); `deploy.labels` are rejected instead of silently dropped; `read_only`, `tmpfs`, `cap_drop`, `no-new-privileges` and process limits reach the container, and settings that loosen isolation are refused (#400); a container is stopped with its image's stop signal (#398); a task keeps its MAC address across restarts (#399); Compose keys that used to load and then be silently ignored are now refused by `minga validate`, each naming the key: `working_dir`, `hostname`, `logging`, `healthcheck.start_interval`, `deploy.endpoint_mode`, `deploy.placement.preferences`, `deploy.placement.max_replicas_per_node`, `deploy.resources.reservations.cpus` and `deploy.resources.reservations.memory` (`deploy.resources.reservations.devices` still requests GPUs) (#273) | #155, #159, #162, #273, #407 to #410 |
 | Build and CI | The nats-server checksum is verified in CI, the release build no longer caches Rust artifacts, one shared NATS version pin | #156, #166, #172 |
 
 ## Upgrade notes
@@ -485,7 +485,7 @@ not been rehearsed.
 - **`docker stack rm`** removes the secrets, configs and networks that carry the
   stack's label, and no others (#289). Objects imported from 1.2.0 have no
   labels, so remove them by hand.
-- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP is accepted and stored but not published (#162). State is format 14 (tenant generation, #203; object labels, #289), so every node changes together.
+- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP other than `::` is refused (#162, #397). State is format 14 (tenant generation, #203; object labels, #289), so every node changes together.
 - **Unreleased builds.** Entries in the changelog marked "upgrade action
   needed" also describe changes between unreleased builds of `main`: the
   per-tenant assignment buckets, the NATS operator/JWT mode and the worker ACL
@@ -564,37 +564,41 @@ start on this build but cannot undo an entry already applied differently.
 
 ## Known issues and limits in this candidate
 
-Open on 2026-11-30: the high-priority issues and the medium ones that affect an
-upgrade. Each needs a decision before 1.3.0: fix, or document and defer. The
-[issue tracker](https://github.com/lithqube/minga/issues) has every open issue.
+Open on 2027-01-01: the high-priority bugs, and the medium ones that affect a
+deploy or an upgrade. Each needs a decision before 1.3.0: fix, or document and
+defer. The [issue tracker](https://github.com/lithqube/minga/issues) has every
+open issue.
 
 | Issue | Summary |
 | --- | --- |
-| #235 | A Compose service without `restart_policy` never restarts |
-| #237 | Rolling back to 1.2.0 leaves broken NATS streams and DROP rules |
-| #238 | A containerd `UNKNOWN` status is read as a clean exit |
-| #239 | A task missing from containerd is reported Running |
-| #240 | Security: tenant services can bind-mount any host path |
-| #243 | An apply refusal changed without a level gate (#210) |
-| #244 | One failed DNS bind takes node DNS down for every network |
-| #245 | The metrics-port `/readyz` reports ready without quorum |
-| #247 | Bridge firewall rules are lost after a firewall reload |
-| #248 | Archives and image are not signed; no provenance or SBOM |
 | #249 | Releases are not gated on CI and `main` is not protected |
-| #255 | Import drops `default` tenant quotas and NATS revocations |
-| #268 | The 1.3.0 release gates have not been run on rc.3 |
-| #269 | A failed task start is retried every 2 s with no backoff |
-| #275 | containerd calls have no timeout and can hang the supervisor |
-| #276 | Log shipping waits on JetStream before restarts run |
-| #287 | Losing 2 of 5 managers is not proven |
-| #288 | Security: a volume mount name can point at any host path |
-| #289 | `docker stack rm` deletes all secrets and configs |
-| #290 | `docker stack deploy` fails to redeploy for non-default tenants |
-| #291 | A refused tenant delete stops managers from restarting |
-| #292 | A task can get its network's gateway address |
-| #293 | A replica kept on its node skips capacity checks |
-| #294 | Streamed completions are cut off after 60 seconds |
-| #295 | Compose service configs are accepted but never mounted |
+| #268 | The 1.3.0 release gates have not been run on a candidate |
+| #280 | A removed `default` tenant node can be registered again |
+| #296 | An agent run blocks the supervisor until it finishes |
+| #297 | A restarted agent's output is never shipped |
+| #298 | Tasks adopted after a failed recovery ship no logs |
+| #299 | Sub-second or zero healthcheck values kill tasks |
+| #300 | Service configs are accepted, then never mounted |
+| #301 | `docker service rollback` returns 200 and changes nothing |
+| #302 | A write forwarded to a dead leader hangs |
+| #303 | A learner left by a failed manager add cannot be removed |
+| #304 | An overlay supernet over the node mesh stalls a tenant |
+| #305 | Node DNS cannot return answers over 512 bytes |
+| #306 | Compose durations such as `500ms` or `1.5s` are dropped |
+| #307 | Security: Anthropic cached tokens skip egress budgets and cost |
+| #308 | `env_file` paths resolve from the shell, not the Compose file |
+| #309 | Compose volume sub-options and mode flags are ignored |
+| #310 | `env_file` values keep quotes and `export` prefixes |
+| #333 | containerd can delete a fresh snapshot before the task starts |
+| #334 | Redeploying a stack with configs or secrets may fail |
+| #384 | `env_file` as one string is refused |
+| #385 | Compose network attachment settings load and are ignored |
+| #401 | `depends_on` conditions are not honoured |
+| #402 | `minga deploy` refuses secrets defined with `file:` |
+| #405 | `entrypoint` without `command` still runs the image's `CMD` |
+| #406 | The restart count never resets, so a rare crash can wait minutes |
+| #412 | Containers are stopped one at a time, so one slow stop delays the rest |
+| #413 | A finished one-time task runs again after Minga restarts, so also during an upgrade |
 
 Limits that are documented rather than open issues:
 
@@ -662,6 +666,30 @@ that a revocation push wrote. A changed manager credentials file under the
 same account was already accepted on restart. A multi-VM rerun on the
 candidate build would still confirm that this was the Phase 13 cause.
 
+### KlubHub DJ 1.6.1 on one host
+
+Run on two Ubuntu 24.04 VMs, next to the same checks on rc.3 with KlubHub DJ
+1.6.0. The arm64 VM ran a release build of #397 to #400 together. The x86_64 VM
+ran a build of the merged `main` at version 1.3.0-rc.4, on an arm64 machine
+that translates x86_64 programs, so its times are slower than on real hardware.
+
+| Check | rc.3, arm64 | arm64 | x86_64, translated |
+| --- | --- | --- | --- |
+| API tests | 53 of 53 | 53 of 53 | 53 of 53 |
+| Outage after killing Postgres | about 35 s | 1.1 to 1.8 s, 5 runs | 3.4 to 5.0 s, 6 runs |
+| Outage after killing the app | 3.3 s | 1.5 and 3.0 s | 7.6 s |
+| Restore from backup | 8 s | 10 s, data intact | 27 s, data intact |
+| Reboot | 7 s after boot | 13 s with shutdown | 33 s with shutdown |
+
+On both, a `127.0.0.1` port stayed closed on the host address through a
+redeploy and a Minga restart, and the hardening settings were seen from inside
+the container. An rc.3 store opened on the arm64 build and its four containers
+kept running.
+
+Two limits showed up. Kills a few seconds apart still caused outages of 13 to
+36 s on arm64 (#406). Containers are stopped one at a time, so one that ignores
+its stop signal delays the others (#412).
+
 ### Not yet verified
 
 These are what the candidate is for. 1.3.0 waits for them.
@@ -677,13 +705,13 @@ These are what the candidate is for. 1.3.0 waits for them.
 
 ## Publishing the candidate
 
-1. Merge the pull request that bumps the version to `1.3.0-rc.3`.
-2. Tag the merge commit: `git tag v1.3.0-rc.3 <commit> && git push origin
-   v1.3.0-rc.3`. The workflow refuses a tag that does not match the workspace
+1. Merge the pull request that bumps the version to `1.3.0-rc.4`.
+2. Tag the merge commit: `git tag v1.3.0-rc.4 <commit> && git push origin
+   v1.3.0-rc.4`. The workflow refuses a tag that does not match the workspace
    version, builds the archives and the image, and marks any tag containing a
    `-` as a pre-release, so `releases/latest` stays on 1.2.0.
 3. Run the checks above against that build. Fix what they find on the release
-   branch and cut `-rc.4` if needed.
+   branch and cut `-rc.5` if needed.
 4. For 1.3.0: bump the version to `1.3.0`, turn the changelog section into
    `[1.3.0]`, update the README, site data, `install.sh` and
    `scripts/setup-talos-minga.sh` as the 1.2.0 release did, and tag `v1.3.0`.
