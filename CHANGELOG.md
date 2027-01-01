@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changes
+- **The release workflow gets past its provenance step (#415).** It passed the files under an input name the action does not know, so the job stopped before publishing: `v1.3.0-rc.4` has container images but no archives, `SHA256SUMS`, signature bundles or SBOM. They ship with the next tag. A manual run of the workflow now executes every step except the upload.
+
 ## [1.3.0-rc.4] — 2027-01-01
 
 ### Changes
