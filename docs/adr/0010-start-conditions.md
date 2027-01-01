@@ -94,7 +94,7 @@ This raises the state format, with a migration that gives existing services an e
 
 | Alternative | Verdict |
 |---|---|
-| Refuse every condition except `service_started` | Rejected. It is honest and small, but KlubHub Promoter could not deploy. |
+| Refuse every condition except `service_started` | Rejected. It is honest and small, but a file with a one-time migration could not deploy. |
 | `minga deploy` waits between services | Rejected. The order would be lost when the client stops, and for every later placement. |
 | The node waits before it starts a container | Rejected. The dependency may run on another node, and nodes do not read each other's reports. |
 | A gate on every restart | Rejected. A short database outage would keep a crashed application down, and Compose does not do it either. |
@@ -110,4 +110,4 @@ This raises the state format, with a migration that gives existing services an e
 1. Keep finished jobs finished (#413).
 2. Refuse what section 3 lists, and send services in dependency order.
 3. Add the field, the migration, the planner gate and the messages.
-4. Check with KlubHub Promoter once `file:` secrets work (#402).
+4. Check with a real application of that shape once `file:` secrets work (#402).
