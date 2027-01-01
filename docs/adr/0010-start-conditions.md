@@ -1,6 +1,6 @@
 # ADR 0010: Start conditions for `depends_on`
 
-**Status:** Proposed  
+**Status:** Accepted, not implemented yet  
 **Date:** 2027-01-01  
 **Deciders:** Ferru  
 **Issue:** [#401](https://github.com/lithqube/minga/issues/401)
@@ -9,7 +9,7 @@
 
 Compose lets a service wait for another one: until it has started, until it is healthy, or until it has finished with exit code 0. Minga reads these conditions, checks the names, refuses cycles, and then starts everything at once. `restart: true` is also read and ignored.
 
-An application that starts before its database usually recovers by restarting. An application that starts before its one-time migration may run against the wrong schema. KlubHub Promoter has that shape: the migration waits for a healthy database, and the application waits for the migration.
+An application that starts before its database usually recovers by restarting. An application that starts before its one-time migration may run against the wrong schema. A common Compose file has that shape: the migration waits for a healthy database, and the application waits for the migration.
 
 Four facts in the code shape the design:
 
