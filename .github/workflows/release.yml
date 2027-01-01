@@ -346,6 +346,18 @@ jobs:
           build-provenance attestation — `gh attestation verify <file> --repo ${{ github.repository }}`.
           EOF
 
+      # By name: the upload's globs would still match with one archive missing.
+      - name: Check that every release file exists
+        run: |
+          cd dist
+          for f in SHA256SUMS install.sh \
+            minga-x86_64-unknown-linux-gnu.tar.gz minga-aarch64-unknown-linux-gnu.tar.gz; do
+            for file in "$f" "$f.bundle"; do
+              [ -s "$file" ] || { echo "::error::release file $file is missing"; exit 1; }
+            done
+          done
+          [ -s minga-sbom.spdx.json ] || { echo "::error::the SBOM is missing"; exit 1; }
+
       # The only step a manual run skips, so that it tests all the others.
       - name: Upload release assets
         if: github.event_name == 'push'
