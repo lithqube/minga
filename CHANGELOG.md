@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changes
+- **A finished one-time task stays finished (#413).** A node remembered finished tasks only in memory, so a task with `restart: "no"` or `on-failure` that had already ended ran again at every Minga restart, node reboot and upgrade: a database migration was repeated. The node now reads its own last report once after it starts. It also records a task that ended while Minga was down, which used to run again too. A task that was interrupted, for example by a reboot, still starts again, and so does a one-time task that is removed and deployed again. While the last report cannot be read, such a task waits. **Upgrade note:** a service with `restart: "no"` that exited with an error is no longer started again by a Minga restart, as with Docker; deploy a change, or remove it and deploy it again.
+
 ## [1.3.0-rc.4] — 2027-01-01
 
 ### Changes

@@ -440,6 +440,18 @@ impl LogShipper {
     }
 }
 
+/// Whether `report` says the task ended and `condition` does not restart it.
+/// A `Failed` report without an exit code is a failed start, which is retried.
+fn report_is_final(report: &TaskStatusReport, condition: &RestartCondition) -> bool {
+    match report.state {
+        TaskActualState::Stopped => *condition != RestartCondition::Any,
+        TaskActualState::Failed => {
+            *condition == RestartCondition::None && report.last_exit_code.is_some()
+        }
+        TaskActualState::Starting | TaskActualState::Running => false,
+    }
+}
+
 /// The node supervisor. Runs a reconcile loop that converges the local
 /// container/agent state with the tasks assigned to this node.
 ///
@@ -460,6 +472,9 @@ pub struct Supervisor {
     /// Assigned tasks whose last start failed; skipped until `next_retry`.
     start_backoff: Mutex<HashMap<TaskId, StartBackoff>>,
     finished: Arc<Mutex<HashSet<TaskId>>>,
+    /// Whether `finished` holds what an earlier process recorded
+    /// ([`Supervisor::recall_finished`]).
+    finished_recalled: std::sync::atomic::AtomicBool,
     task_assignments: Arc<Mutex<HashMap<TaskId, TaskAssignment>>>,
     health: Arc<Mutex<HashMap<TaskId, Health>>>,
     /// Containers that must not be adopted ([`Supervisor::must_replace`]) and
@@ -564,6 +579,7 @@ impl Supervisor {
             restart_states: Arc::new(Mutex::new(HashMap::new())),
             start_backoff: Mutex::new(HashMap::new()),
             finished: Arc::new(Mutex::new(HashSet::new())),
+            finished_recalled: std::sync::atomic::AtomicBool::new(false),
             task_assignments: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HashMap::new())),
             unadoptable: Mutex::new(HashMap::new()),
@@ -1414,21 +1430,111 @@ impl Supervisor {
         bus: &Arc<dyn EventBus>,
         task_id: &TaskId,
     ) -> Option<TaskStatusReport> {
-        let key = subjects::kv_node_task_status(self.node_id, task_id);
-        match bus.get_tenant_status(&self.tenant_id, &key).await {
-            Ok(Some(bytes)) => match TaskStatusReport::from_bytes(&bytes) {
-                Ok(report) if report.node_id == self.node_id => Some(report),
-                Ok(_) => None,
-                Err(error) => {
-                    tracing::warn!(task = %task_id, error = %error, "cannot decode task status");
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(error) => {
+        self.try_read_task_status(bus, task_id)
+            .await
+            .unwrap_or_else(|error| {
                 tracing::warn!(task = %task_id, error = %error, "cannot read task status");
                 None
+            })
+    }
+
+    /// The last report of this node for `task_id`; `Err` only when the bus
+    /// could not be read, which is not the same as no report.
+    async fn try_read_task_status(
+        &self,
+        bus: &Arc<dyn EventBus>,
+        task_id: &TaskId,
+    ) -> minga_bus::Result<Option<TaskStatusReport>> {
+        let key = subjects::kv_node_task_status(self.node_id, task_id);
+        let Some(bytes) = bus.get_tenant_status(&self.tenant_id, &key).await? else {
+            return Ok(None);
+        };
+        Ok(match TaskStatusReport::from_bytes(&bytes) {
+            Ok(report) => (report.node_id == self.node_id).then_some(report),
+            Err(error) => {
+                tracing::warn!(task = %task_id, error = %error, "cannot decode task status");
+                None
             }
+        })
+    }
+
+    /// Marks the tasks an earlier process saw finish, so that a one-time task
+    /// does not run again (#413). Returns the tasks whose report could not be
+    /// read: they must not start yet.
+    ///
+    /// Done once per process. A report outlives its assignment, so reading it
+    /// later would also stop a task that was removed and deployed again.
+    async fn recall_finished(
+        &self,
+        current: &HashMap<TaskId, TaskAssignment>,
+        tracked: impl Fn(&TaskId) -> bool,
+    ) -> HashSet<TaskId> {
+        use std::sync::atomic::Ordering;
+        let mut unread = HashSet::new();
+        let Some(bus) = &self.bus else {
+            return unread;
+        };
+        if self.finished_recalled.load(Ordering::Relaxed) {
+            return unread;
+        }
+        for (task_id, assignment) in current {
+            let condition = &assignment.spec.restart_policy.condition;
+            if *condition == RestartCondition::Any || tracked(task_id) {
+                continue;
+            }
+            match self.try_read_task_status(bus, task_id).await {
+                Ok(Some(report)) if report_is_final(&report, condition) => {
+                    tracing::info!(task = %task_id, exit_code = ?report.last_exit_code, "task finished before this start; not running it again");
+                    self.finished.lock().await.insert(task_id.clone());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(task = %task_id, %error, "cannot read the task's last report; not starting it yet");
+                    unread.insert(task_id.clone());
+                }
+            }
+        }
+        if unread.is_empty() {
+            self.finished_recalled.store(true, Ordering::Relaxed);
+        }
+        unread
+    }
+
+    /// Records tasks that exited while no supervisor ran. Cleanup deletes
+    /// their containers, and with them the exit code. A container lost in a
+    /// reboot has no exit code: its task was interrupted and starts again.
+    async fn record_exits_while_away(&self) {
+        let assignments = match self.assignments.list().await {
+            Ok(assignments) => assignments,
+            Err(error) => {
+                tracing::warn!(node = self.node_id, %error, "cannot read assignments; a task that finished while Minga was down may run again");
+                return;
+            }
+        };
+        for container in self.runtime.list().await {
+            let Some(assignment) = assignments.iter().find(|assignment| {
+                container.status.is_terminated() && assignment.task_id == container.task_id
+            }) else {
+                continue;
+            };
+            let Ok(Some(state)) = self.runtime.state(&container.id).await else {
+                continue;
+            };
+            let Some(code) = state.exit_code.filter(|_| state.status.is_terminated()) else {
+                continue;
+            };
+            let end = match (&assignment.spec.restart_policy.condition, code) {
+                (RestartCondition::None | RestartCondition::OnFailure, 0) => TaskState::Stopped,
+                (RestartCondition::None, _) => TaskState::Failed,
+                _ => continue,
+            };
+            self.finished.lock().await.insert(container.task_id.clone());
+            self.mark_task(
+                &container.task_id,
+                end,
+                Some(failure::exit(Some(code), None)),
+            )
+            .await;
         }
     }
 
@@ -1833,6 +1939,12 @@ impl Supervisor {
         }
         blocked.extend(unadoptable.values().cloned());
         drop(unadoptable);
+        blocked.extend(
+            self.recall_finished(&current, |id| {
+                running.contains_key(id) || agents.contains(id)
+            })
+            .await,
+        );
         for assignment in current.values() {
             let task_id = &assignment.task_id;
             if self.finished.lock().await.contains(task_id) {
@@ -1998,6 +2110,16 @@ impl Supervisor {
         stopped
     }
 
+    /// Startup reconciliation with what a previous run left behind.
+    async fn clean_up_after_restart(&self) {
+        self.record_exits_while_away().await;
+        // Kill and delete any STOPPED or orphan tasks. Uses list_tasks (not
+        // list_containers) so it also catches tasks whose container entry is
+        // already gone.
+        self.runtime.purge_stopped_tasks().await;
+        self.recover_running_containers().await;
+    }
+
     /// Runs the supervisor loop forever, sleeping `interval` between passes.
     pub async fn run(self, interval: Duration) -> ! {
         tracing::info!(node = self.node_id, ?interval, "supervisor loop starting");
@@ -2013,11 +2135,7 @@ impl Supervisor {
                 }
             }
         }
-        // Startup reconciliation: kill and delete any STOPPED or orphan tasks
-        // left over from a previous run. Uses list_tasks (not list_containers)
-        // so it also catches tasks whose container entry is already gone.
-        self.runtime.purge_stopped_tasks().await;
-        self.recover_running_containers().await;
+        self.clean_up_after_restart().await;
         loop {
             match self.reconcile_once().await {
                 Ok(0) => {
@@ -2171,6 +2289,7 @@ mod assignment_tests {
     struct ToggleBus {
         inner: Arc<MemoryBus>,
         assignments_offline: std::sync::atomic::AtomicBool,
+        status_offline: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -2322,6 +2441,12 @@ mod assignment_tests {
             tenant_id: &str,
             key: &str,
         ) -> minga_bus::Result<Option<Vec<u8>>> {
+            if self
+                .status_offline
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(minga_bus::BusError::Kv("status offline".into()));
+            }
             self.inner.get_tenant_status(tenant_id, key).await
         }
 
@@ -3074,6 +3199,7 @@ mod assignment_tests {
         let bus = Arc::new(ToggleBus {
             inner: inner.clone(),
             assignments_offline: std::sync::atomic::AtomicBool::new(false),
+            status_offline: std::sync::atomic::AtomicBool::new(false),
         });
         write_assignment(&inner, &assignment("keep")).await;
         write_assignment(&inner, &assignment("move")).await;
@@ -3329,6 +3455,122 @@ mod assignment_tests {
         assert_eq!(runtime.container_count(), 0);
         supervisor.reconcile_once().await.unwrap();
         assert_eq!(runtime.container_count(), 0);
+    }
+
+    fn one_time(task_id: &str, condition: RestartCondition) -> TaskAssignment {
+        let mut job = assignment(task_id);
+        job.spec.restart_policy.condition = condition;
+        job
+    }
+
+    /// Runs `job` until it exited with `code` and the supervisor recorded it.
+    async fn run_to_exit(
+        supervisor: &Supervisor,
+        runtime: &MockRuntime,
+        bus: &MemoryBus,
+        job: &TaskAssignment,
+        code: i32,
+    ) {
+        write_assignment(bus, job).await;
+        supervisor.reconcile_once().await.unwrap();
+        let container = container_of(runtime, &job.task_id).await.remove(0);
+        runtime.mark_failed_with_code(&container, code);
+        supervisor.reconcile_once().await.unwrap();
+        assert!(container_of(runtime, &job.task_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_stays_finished_after_a_supervisor_restart() {
+        for (condition, code) in [
+            (RestartCondition::None, 0),
+            (RestartCondition::None, 3),
+            (RestartCondition::OnFailure, 0),
+        ] {
+            let (first, runtime, bus) = setup(7).await;
+            let job = one_time("migrate", condition);
+            run_to_exit(&first, &runtime, &bus, &job, code).await;
+
+            let second = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
+            second.reconcile_once().await.unwrap();
+            second.reconcile_once().await.unwrap();
+            assert_eq!(runtime.container_count(), 0, "{condition:?} exit {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_task_starts_again_after_a_supervisor_restart() {
+        let (first, _, bus) = setup(7).await;
+        write_assignment(&bus, &one_time("migrate", RestartCondition::None)).await;
+        first.reconcile_once().await.unwrap();
+        assert_eq!(
+            actual_status(&bus, 7, "migrate").await.state,
+            TaskActualState::Running
+        );
+
+        // A reboot: the container is gone and nobody saw it exit.
+        let runtime = Arc::new(MockRuntime::new());
+        let second = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
+        second.reconcile_once().await.unwrap();
+        assert_eq!(runtime.container_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_while_its_last_report_cannot_be_read() {
+        let (first, runtime, inner) = setup(7).await;
+        let job = one_time("migrate", RestartCondition::None);
+        run_to_exit(&first, &runtime, &inner, &job, 0).await;
+        write_assignment(&inner, &one_time("web", RestartCondition::Any)).await;
+
+        let bus = Arc::new(ToggleBus {
+            inner: inner.clone(),
+            assignments_offline: std::sync::atomic::AtomicBool::new(false),
+            status_offline: std::sync::atomic::AtomicBool::new(true),
+        });
+        let second = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
+        second.reconcile_once().await.unwrap();
+        assert_eq!(second.running_tasks().await, vec!["web".to_string()]);
+
+        bus.status_offline
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        second.reconcile_once().await.unwrap();
+        assert_eq!(second.running_tasks().await, vec!["web".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_runs_again_when_it_is_removed_and_deployed_again() {
+        let (first, runtime, bus) = setup(7).await;
+        let job = one_time("migrate", RestartCondition::None);
+        run_to_exit(&first, &runtime, &bus, &job, 0).await;
+
+        let second = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
+        second.reconcile_once().await.unwrap();
+        bus.delete_assignment(&subjects::kv_assignment_task("default", 7, "migrate"))
+            .await
+            .unwrap();
+        second.reconcile_once().await.unwrap();
+        write_assignment(&bus, &job).await;
+        second.reconcile_once().await.unwrap();
+        assert_eq!(runtime.container_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_finished_while_the_supervisor_was_down_stays_finished() {
+        let (first, runtime, bus) = setup(7).await;
+        write_assignment(&bus, &one_time("migrate", RestartCondition::None)).await;
+        first.reconcile_once().await.unwrap();
+        let container = container_of(&runtime, "migrate").await.remove(0);
+        drop(first);
+        runtime.mark_failed_with_code(&container, 0);
+        // containerd lists an exited container as stopped.
+        runtime.set_status(&container, ContainerStatus::Stopped);
+
+        let second = Supervisor::with_bus(runtime.clone(), bus.clone(), 7);
+        second.clean_up_after_restart().await;
+        second.reconcile_once().await.unwrap();
+        assert_eq!(runtime.container_count(), 0);
+        let status = actual_status(&bus, 7, "migrate").await;
+        assert_eq!(status.state, TaskActualState::Stopped);
+        assert_eq!(status.last_exit_code, Some(0));
     }
 
     #[tokio::test]
