@@ -58,7 +58,7 @@ pub async fn deploy_stack(
     let base = format!("{}/v1.41", opts.api_url.trim_end_matches('/'));
 
     // Fail fast with a clear message when the API is unreachable.
-    client
+    let version = client
         .get(format!("{base}/version"))
         .send()
         .await
@@ -68,6 +68,20 @@ pub async fn deploy_stack(
                 opts.api_url
             )
         })?;
+    if let Some(svc) = translated
+        .services
+        .iter()
+        .find(|svc| svc.ports.iter().any(|port| port.host_ip.is_some()))
+    {
+        let version: serde_json::Value = version.json().await.unwrap_or_default();
+        if !honours_port_host_ip(&version) {
+            return Err(format!(
+                "service {}: this manager is too old to limit a port to one host address and \
+                 would publish it on every address; upgrade the manager first",
+                svc.id
+            ));
+        }
+    }
 
     // --- networks, secrets, configs (idempotent) ------------------------------
     for net in &translated.networks {
@@ -233,6 +247,16 @@ pub async fn deploy_stack(
     }
 }
 
+/// Whether the API behind this `GET /version` answer applies a port's
+/// `HostIP`; one that does not say so ignores it.
+fn honours_port_host_ip(version: &serde_json::Value) -> bool {
+    version["Components"].as_array().is_some_and(|components| {
+        components.iter().any(|component| {
+            component["Details"][minga_api::translate::PORT_HOST_IP_FEATURE] == "true"
+        })
+    })
+}
+
 /// A 409 from service create can mean "already exists" (→ update) or a
 /// placeability rejection (→ report). Only the former falls through.
 fn is_already_exists(body: &serde_json::Value) -> bool {
@@ -316,6 +340,15 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn only_an_api_that_says_so_is_trusted_with_a_port_host_address() {
+        let current = serde_json::to_value(minga_api::translate::version_info()).unwrap();
+        assert!(honours_port_host_ip(&current));
+        let old = serde_json::json!({"Components": [{"Name": "Engine", "Version": "1.3.0-rc.3"}]});
+        assert!(!honours_port_host_ip(&old));
+        assert!(!honours_port_host_ip(&serde_json::Value::Null));
+    }
 
     /// What `docker stack rm` finds of a `minga deploy` stack (#289): the
     /// objects it owns carry the namespace label, `external` ones none.

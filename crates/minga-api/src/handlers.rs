@@ -2387,10 +2387,19 @@ pub async fn update_service(
         svc.egress = existing.egress.clone();
         translate::sync_required_egress_label(&mut svc);
     }
-    // The Docker port model has no host address, so an update that resubmits a
-    // port cannot name one: keep the stored address of the same port instead
-    // of widening it to every node address.
-    for port in &mut svc.ports {
+    // A Docker client drops `HostIP`: keep the stored address of the same port
+    // instead of widening it to every node address.
+    let posted = spec
+        .EndpointSpec
+        .iter()
+        .flat_map(|endpoint| &endpoint.Ports)
+        .filter(|port| port.TargetPort.is_some());
+    for (port, _) in svc
+        .ports
+        .iter_mut()
+        .zip(posted)
+        .filter(|(_, posted)| posted.HostIP.is_none())
+    {
         port.host_ip = existing
             .ports
             .iter()
@@ -4908,8 +4917,11 @@ mod tests {
         svc.ports = vec![port(18080, Some("127.0.0.1")), port(18081, None)];
         app.store.upsert_service(svc.clone()).await.unwrap();
 
-        // Docker's port model has no host address, so the resubmitted spec has none.
+        // A Docker client drops the field it does not know.
         let mut docker = translate::service_to_docker(&svc).Spec;
+        for port in &mut docker.EndpointSpec.as_mut().unwrap().Ports {
+            port.HostIP = None;
+        }
         let update = |docker: models::ServiceSpec| {
             update_service(
                 State(app.clone()),
@@ -4933,6 +4945,16 @@ mod tests {
         let stored = app.store.get_service("web").await.unwrap().unwrap();
         assert_eq!(stored.ports[0].published, Some(18090));
         assert_eq!(stored.ports[0].host_ip, None);
+
+        // A client that knows the field decides: `minga deploy` sets and clears it.
+        for host_ip in [Some("127.0.0.1"), None] {
+            svc.ports = vec![port(18080, host_ip)];
+            let _ = update(translate::service_to_docker(&svc).Spec)
+                .await
+                .expect("update that names the address");
+            let stored = app.store.get_service("web").await.unwrap().unwrap();
+            assert_eq!(stored.ports, svc.ports);
+        }
     }
 
     #[tokio::test]
