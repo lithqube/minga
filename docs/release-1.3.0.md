@@ -616,6 +616,9 @@ open issue.
 
 Limits that are documented rather than open issues:
 
+- A finished one-time task can run again when its end was not recorded. This
+  includes every failed agent (`x-minga-agent`) with `restart: "no"`, because
+  an agent's report has no exit code. The upgrade notes list all cases (#413).
 - **Several API managers and tenant lifecycle.** Each tenant has a generation
   in the replicated record, and a marker on the bus names the generation that
   owns its resources (#203). A create claims the ID first, a delete takes it
