@@ -81,7 +81,7 @@ Minga supports two port-publication modes (`crates/minga-state/src/types.rs:192-
 
 | Mode | Compose syntax | Behaviour |
 |---|---|---|
-| `ingress` (default) | `ports: ["8080:80"]` | Port answers on **every node**; the ingress layer forwards to the task wherever it runs. |
+| `ingress` (default) | `ports: ["8080:80"]` | Port answers on **every node of the service's tenant**; the ingress layer forwards to the task wherever it runs. In a cluster with several tenants, the managers belong to `default`, so the port of any other tenant does not answer on them. |
 | `host` | `ports: ["8080:80"]` with `mode: host` | Port answers only on the node running the task. Minga refuses the same port for two host-mode services. |
 
 For both modes, Minga installs iptables DNAT rules in `PREROUTING` (for traffic addressed to the node) and `OUTPUT` (for clients on the node itself). The `--dst-type LOCAL` match limits capture to traffic addressed to the node, not to passing packets (`crates/minga-node/src/netns.rs:545`).
@@ -101,7 +101,7 @@ Traffic flow for a task on node A reaching a task on node B:
 
 A worker behind NAT relays traffic through a trusted manager. The manager's UDP endpoint must be reachable from all workers; NAT-isolated workers connect to it rather than directly to peers.
 
-Ingress ports answer on every node. The node that receives the connection uses `PREROUTING` DNAT to send the packet to the task's overlay IP, which may be on a different node and is reached over WireGuard.
+Ingress ports answer on every node of the service's tenant. The node that receives the connection uses `PREROUTING` DNAT to send the packet to the task's overlay IP, which may be on a different node and is reached over WireGuard.
 
 ## Network isolation
 

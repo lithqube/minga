@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0-rc.6] — 2027-01-02
+
+### Changes
+- **Worker nodes start again (#419).** Since 1.3.0-rc.3 every `minga worker` exited at once with `--nats-max-file-store must be a positive byte size`, a manager setting that a worker may not set, so no cluster could have a worker. Managers still default to `8GB` and still refuse an invalid size.
+- **Nodes connect on a host that has not loaded the WireGuard module (#420).** That is normal for a fresh Ubuntu server and after each reboot. The cluster looked healthy, but a published port answered only when the chosen task ran on the node that was called, and tasks on different nodes could not reach each other. The kernel loads the module when the node creates its interface; the node used to stop before that step.
+
 ## [1.3.0-rc.5] — 2027-01-02
 
 ### Changes

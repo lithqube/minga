@@ -173,8 +173,8 @@ option. See [ADR 0006](adr/0006-workers-leave-raft.md#11-bus-partitions-preserve
   Otherwise, the lowest-ID healthy manager relays their overlay traffic.
   Relays decrypt and re-encrypt packets, so managers can inspect relayed
   container payloads; treat managers as trusted.
-- Ingress-published ports answer on every node and route to task backends
-  across the mesh. `mode: host` remains node-local and preserves the client
+- Ingress-published ports answer on every node of the service's tenant and
+  route to task backends across the mesh. `mode: host` remains node-local and preserves the client
   address. The mesh does not implement UDP hole punching.
 
 **Managers**

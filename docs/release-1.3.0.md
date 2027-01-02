@@ -1,12 +1,13 @@
-# Release notes: v1.3.0 (candidate v1.3.0-rc.5)
+# Release notes: v1.3.0 (candidate v1.3.0-rc.6)
 
 The authoritative change list is the [changelog](../CHANGELOG.md); this page
 records what 1.3.0 contains, what was checked, what was not, and how to
 upgrade from 1.2.0. The release workflow checks that the tag matches
 `[workspace.package] version` in `Cargo.toml`, so the candidate is tagged
-`v1.3.0-rc.5` and the final release `v1.3.0`, each after the version is bumped.
+`v1.3.0-rc.6` and the final release `v1.3.0`, each after the version is bumped.
 The earlier candidates `v1.3.0-rc.3` and `v1.3.0-rc.4` published an image but no
-archives (#383, #415).
+archives (#383, #415). `v1.3.0-rc.5` published everything, but its workers do
+not start (#419).
 
 **This is a release candidate.** It exists so the checks that need real
 machines can run against one exact build. Those checks are listed under
@@ -59,7 +60,7 @@ node, put the rc.3 binary back and restore the data directory from the cold
 copy; changes made since the copy are lost. rc.3 can neither open a v17 store
 nor import a v17 export.
 
-**From 1.3.0-rc.4** the state format does not change.
+**From 1.3.0-rc.4 or rc.5** the state format does not change.
 
 ### Before you start
 
@@ -82,7 +83,8 @@ nor import a v17 export.
 - **WireGuard.** Multi-node managers need a reachable `--wg-endpoint`. No two
   nodes may share a WireGuard key. A relay decrypts and re-encrypts traffic
   and can read container payloads.
-- **Ports.** Short-syntax Compose ports now publish on every node. Use
+- **Ports.** Short-syntax Compose ports now publish on every node of the
+  service's tenant. Use
   `mode: host` to keep a port on the node that runs the task. Conflicting
   ingress ports return 409.
 - **Host kernel.** The task source-address guard uses the iptables `physdev` match (`xt_physdev`, and `nft_compat` on `iptables-nft`), which 1.2.0 did not. A node on `--runtime containerd` checks every match it needs at start and exits naming the missing module. See [host requirements](networking.md#host-requirements).
@@ -315,16 +317,20 @@ an in-place conversion and after a fresh 1.3.0 cluster.
    that traffic to it and from it passes, that the state is what it was when
    the copy was taken, and that `sudo iptables -S` names no `MINGA_` chain.
 
-**What has been tested.** The step 4 commands ran against a single
-nats-server 2.15.3 on macOS. A source build of 1.2.0 had created its streams
-and a source build of `main` at `54ff2fb` had migrated them, both with the mock
-runtime. After them, 1.2.0, on data directories 1.3.0 had not opened,
-deployed a service and published its task status and logs. The step 5 commands follow from the code and **have not been
-run against a real iptables or nftables**. The procedure as a whole, the data
-restore included, **has not been rehearsed**
-([#268](https://github.com/lithqube/minga/issues/268)). Rehearse it before the
-window, on a disposable copy of the cluster, and do not start the window
-without the copy.
+**What has been tested.** Steps 1, 2, 3, 5 and 6 ran in full after a fresh 1.3.0
+cluster, on three managers and on a single host
+([release gates](#release-gates-268)). Not run:
+
+- restoring a directory that was **converted in place** (step 3);
+- step 4 as part of a whole rollback: the gates gave 1.3.0 its own NATS. Its
+  commands ran alone against a nats-server 2.15.3, on streams that a source
+  build of 1.2.0 had created and a source build of `main` at `54ff2fb` had
+  migrated, both with the mock runtime; after them 1.2.0 deployed a service and
+  published its task status and logs;
+- deleting `minga_*` nftables tables (step 5): the test nodes had none.
+
+Rehearse the procedure before the window, on a disposable copy of the cluster,
+and do not start the window without the copy.
 
 #### When the managers are not a majority
 
@@ -333,8 +339,9 @@ Do not try to convert in place. Export the desired state from the running
 restore with `minga state import`, which accepts snapshots from format v2
 upward. The export carries services, networks, volumes and secret and config
 names, not secret values, volume data or TLS material: copy those as
-[backup.md](backup.md) describes. Tests cover importing v2-format snapshots;
-this path has not been run as a live upgrade.
+[backup.md](backup.md) describes. This path ran on a
+three-manager test cluster ([release gates](#release-gates-268)), not yet on a
+production one.
 
 #### Upgrading a v1.2.0 single-host layout (manager + api + `--peer`)
 
@@ -348,8 +355,8 @@ and minga's own state in the old directories stays untouched for rollback. A
 writable bind mount keeps its host path, so 1.3.0 containers write to it even
 when it lies inside an old directory; step 3 covers it. The paths below
 are the quick-start ones (`/var/lib/minga` for the manager,
-`/var/lib/minga-api` for `minga api`); use yours. These steps **have not been
-run as a live upgrade**.
+`/var/lib/minga-api` for `minga api`); use yours. These steps ran on one
+test host ([release gates](#release-gates-268)), not yet on a production one.
 
 Before you start: read [Before you start](#before-you-start) above. Certificate
 and NATS reissuance applies here too. Run the steps as root. Workloads are
@@ -467,8 +474,8 @@ down from step 2 until step 8.
 
 **To roll back,** follow [Rolling back to 1.2.0](#rolling-back-to-120) as a
 fresh 1.3.0 cluster, restoring writable bind mounts from the step 3 copy above.
-Volume writes made under 1.3.0 stay in `/var/lib/minga-1.3`. The rollback has
-not been rehearsed.
+Volume writes made under 1.3.0 stay in `/var/lib/minga-1.3`. The rollback ran
+on one test host ([release gates](#release-gates-268)).
 
 ### What changes after
 
@@ -587,7 +594,7 @@ open issue.
 | Issue | Summary |
 | --- | --- |
 | #249 | Releases are not gated on CI and `main` is not protected |
-| #268 | The 1.3.0 release gates have not been run on a candidate |
+| #268 | The 1.3.0 release gates passed, but were not repeated on this exact build |
 | #280 | A removed `default` tenant node can be registered again |
 | #296 | An agent run blocks the supervisor until it finishes |
 | #297 | A restarted agent's output is never shipped |
@@ -613,6 +620,8 @@ open issue.
 | #405 | `entrypoint` without `command` still runs the image's `CMD` |
 | #406 | The restart count never resets, so a rare crash can wait minutes |
 | #412 | Containers are stopped one at a time, so one slow stop delays the rest |
+| #422 | A manager that is not the leader can answer 404 for an object it just created; send the request again |
+| #423 | curl and other OpenSSL clients refuse certificates from `minga tls issue-node` as self-signed |
 
 Limits that are documented rather than open issues:
 
@@ -713,28 +722,44 @@ that ended while Minga was down did not run again, and a job cut off by the
 reboot started again. KlubHub DJ answered after that reboot. The full KlubHub
 checks were not repeated.
 
+### Release gates (#268)
+
+Run on 2027-01-02 on Ubuntu 24.04 arm64 VMs on one machine. The single-host
+upgrade and the cluster import ran on the published `v1.3.0-rc.5`. Everything
+that needs a worker or traffic between nodes ran on rc.5 plus the fixes for
+#419 and #420, which these runs found and which this candidate contains.
+
+| Gate | Result |
+| --- | --- |
+| Export from a 1.2.0 cluster, import into three managers | Services, volume, bind mount and secret intact; 3 tasks running after 6 s |
+| The same on one host | Services and data intact; 3 tasks running after 5 s |
+| Tenant isolation, one worker for each of two tenants | 4 of 4 attempts to place on the other tenant's node refused with 409; 19 of 19 requests for the other tenant's objects answered 404, reads through each manager; no traffic between the tenants' task networks |
+| More than 6,000 writes for two tenants, then a fourth manager | 11,172 Raft entries; the new manager joined from a snapshot and holds the same state |
+| Rollback to 1.2.0 after a fresh 1.3.0 cluster, on three managers and on one host, by the [steps above](#rolling-back-to-120) | No 1.3.0 firewall rule left; leader elected; services as before; a test service ran and had traffic in and out |
+
 ### Not yet verified
 
-These are what the candidate is for. 1.3.0 waits for them.
+1.3.0 waits for these:
 
-- **The tenant-isolation proof on real machines** (tenant B cannot place on
-  tenant A's node), recorded against the exact candidate build.
-- **A staging upgrade from 1.2.0** on the candidate, with the backup and
-  rollback steps rehearsed.
+- **A short repeat of the gates on this exact build**: the worker start, the
+  node mesh, tenant placement and a manager join.
 - **The per-tenant assignment bucket upgrade** against real old-server data.
   Its upgrade job in CI passes, but only on the bundled test data.
-- **Several managers and several tenants together**, including the tenant
-  lifecycle cases above.
+
+These were not checked and do not hold the release:
+
+- real x86_64 hardware, and a network between separate machines;
+- the in-place conversion with `minga migrate-v1 --apply` on this candidate.
 
 ## Publishing the candidate
 
-1. Merge the pull request that bumps the version to `1.3.0-rc.5`.
-2. Tag the merge commit: `git tag v1.3.0-rc.5 <commit> && git push origin
-   v1.3.0-rc.5`. The workflow refuses a tag that does not match the workspace
+1. Merge the pull request that bumps the version to `1.3.0-rc.6`.
+2. Tag the merge commit: `git tag v1.3.0-rc.6 <commit> && git push origin
+   v1.3.0-rc.6`. The workflow refuses a tag that does not match the workspace
    version, builds the archives and the image, and marks any tag containing a
    `-` as a pre-release, so `releases/latest` stays on 1.2.0.
 3. Run the checks above against that build. Fix what they find on the release
-   branch and cut `-rc.6` if needed.
+   branch and cut `-rc.7` if needed.
 4. For 1.3.0: bump the version to `1.3.0`, turn the changelog section into
    `[1.3.0]`, update the README, site data, `install.sh` and
    `scripts/setup-talos-minga.sh` as the 1.2.0 release did, and tag `v1.3.0`.
