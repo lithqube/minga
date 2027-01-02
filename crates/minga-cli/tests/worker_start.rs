@@ -14,6 +14,8 @@ fn worker_without_manager_settings_reaches_the_bus() {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(dir.path())
         .args(["worker", "--node-id", "9", "--runtime", "mock"])
+        // A reserved range: the default may overlap a route of the test host.
+        .args(["--overlay-supernet", "240.0.0.0/16"])
         .args([
             "--nats-url",
             &format!("nats://{}", bus.local_addr().unwrap()),
