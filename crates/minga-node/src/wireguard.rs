@@ -177,11 +177,6 @@ pub fn ensure_interface(
     }
     #[cfg(target_os = "linux")]
     {
-        if !Path::new("/sys/module/wireguard").exists() {
-            return Err(WireGuardError::MissingTool(
-                "the kernel WireGuard module is not loaded".into(),
-            ));
-        }
         let wg = Command::new("wg")
             .arg("--version")
             .output()
@@ -198,7 +193,16 @@ pub fn ensure_interface(
             .output()
             .map_err(|error| WireGuardError::MissingTool(format!("ip is unavailable: {error}")))?;
         if !existing.status.success() {
-            run_ip(&["link", "add", "dev", interface, "type", "wireguard"])?;
+            // The kernel loads the module on this call, also where `modprobe` is not allowed.
+            run_ip(&["link", "add", "dev", interface, "type", "wireguard"]).map_err(|error| {
+                if Path::new("/sys/module/wireguard").exists() {
+                    error
+                } else {
+                    WireGuardError::MissingTool(format!(
+                        "the kernel WireGuard module is not loaded: {error}"
+                    ))
+                }
+            })?;
         }
         run_command(Command::new("wg").args([
             "set",

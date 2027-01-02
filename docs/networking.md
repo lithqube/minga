@@ -135,4 +135,6 @@ Switching the backend does not remove the rules already installed through the ot
 
 1.2.0 did not use `physdev`, so a kernel that ran 1.2.0 can fail this check on 1.3.0. Attach the message to a bug report: it holds what is needed to diagnose it.
 
+A cluster with more than one node also needs `wireguard-tools` and the `wireguard` kernel module. The kernel loads the module when the node creates its interface for its first peer. If that fails it logs `the kernel WireGuard module is not loaded` and keeps retrying; until the module is there, tasks on different nodes cannot reach each other.
+
 Task namespaces (`minga-<task-id>`) are removed at start when they have no state file and no process runs in them, for example after the state directory was wiped. One a process still runs in is kept, and the node refuses to start tasks until you stop that process and `ip netns delete` it.
