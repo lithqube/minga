@@ -489,13 +489,18 @@ not been rehearsed.
   stack's label, and no others (#289). Objects imported from 1.2.0 have no
   labels, so remove them by hand.
 - **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP other than `::` is refused (#162, #397).
-- **One-time tasks** that have finished no longer run again when Minga or the
-  node restarts (#413). The upgrade from 1.2.0 is the exception: its task
-  reports are not carried over, so a service with `restart: "no"` or
-  `on-failure` that is still deployed can run once more on the first start. If
-  repeating it would do harm, remove the service before the upgrade. A service
-  with `restart: "no"` that exited with an error now stays stopped too, as with
-  Docker.
+- **One-time tasks** whose end the node recorded no longer run again when Minga
+  or the node restarts (#413). A service with `restart: "no"` that exited with
+  an error now stays stopped too, as with Docker. A finished task can still run
+  again in these cases, so make a task that must not repeat safe to repeat:
+  - on the first start after an upgrade from 1.2.0, whose task reports are not
+    carried over; if a repeat would do harm, remove the service before the
+    upgrade;
+  - if the node could not save the task's last report, for example because the
+    bus was unreachable;
+  - if the task ended while Minga was down and the node rebooted before Minga
+    started again;
+  - if it is an agent (`x-minga-agent`) with `restart: "no"` that failed.
 - **Unreleased builds.** Entries in the changelog marked "upgrade action
   needed" also describe changes between unreleased builds of `main`: the
   per-tenant assignment buckets, the NATS operator/JWT mode and the worker ACL
