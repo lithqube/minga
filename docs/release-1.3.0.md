@@ -1,11 +1,12 @@
-# Release notes: v1.3.0 (candidate v1.3.0-rc.4)
+# Release notes: v1.3.0 (candidate v1.3.0-rc.5)
 
 The authoritative change list is the [changelog](../CHANGELOG.md); this page
 records what 1.3.0 contains, what was checked, what was not, and how to
 upgrade from 1.2.0. The release workflow checks that the tag matches
 `[workspace.package] version` in `Cargo.toml`, so the candidate is tagged
-`v1.3.0-rc.4` and the final release `v1.3.0`, each after the version is bumped.
-The earlier candidate was `v1.3.0-rc.3`, which published no archives (#383).
+`v1.3.0-rc.5` and the final release `v1.3.0`, each after the version is bumped.
+The earlier candidates `v1.3.0-rc.3` and `v1.3.0-rc.4` published an image but no
+archives (#383, #415).
 
 **This is a release candidate.** It exists so the checks that need real
 machines can run against one exact build. Those checks are listed under
@@ -57,6 +58,8 @@ replaced, and the apply-rules level stays 2. To go back to rc.3, stop every
 node, put the rc.3 binary back and restore the data directory from the cold
 copy; changes made since the copy are lost. rc.3 can neither open a v17 store
 nor import a v17 export.
+
+**From 1.3.0-rc.4** the state format does not change.
 
 ### Before you start
 
@@ -485,7 +488,19 @@ not been rehearsed.
 - **`docker stack rm`** removes the secrets, configs and networks that carry the
   stack's label, and no others (#289). Objects imported from 1.2.0 have no
   labels, so remove them by hand.
-- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP other than `::` is refused (#162, #397). State is format 14 (tenant generation, #203; object labels, #289), so every node changes together.
+- **Compose** rejects `deploy.labels` it used to drop. `ports` host IPs are published on that IPv4 address only; an IPv6 host IP other than `::` is refused (#162, #397).
+- **One-time tasks** whose end the node recorded no longer run again when Minga
+  or the node restarts (#413). A service with `restart: "no"` that exited with
+  an error now stays stopped too, as with Docker. A finished task can still run
+  again in these cases, so make a task that must not repeat safe to repeat:
+  - on the first start after an upgrade from 1.2.0, whose task reports are not
+    carried over; if a repeat would do harm, remove the service before the
+    upgrade;
+  - if the node could not save the task's last report, for example because the
+    bus was unreachable;
+  - if the task ended while Minga was down and the node rebooted before Minga
+    started again;
+  - if it is an agent (`x-minga-agent`) with `restart: "no"` that failed.
 - **Unreleased builds.** Entries in the changelog marked "upgrade action
   needed" also describe changes between unreleased builds of `main`: the
   per-tenant assignment buckets, the NATS operator/JWT mode and the worker ACL
@@ -564,7 +579,7 @@ start on this build but cannot undo an entry already applied differently.
 
 ## Known issues and limits in this candidate
 
-Open on 2027-01-01: the high-priority bugs, and the medium ones that affect a
+Open on 2027-01-02: the high-priority bugs, and the medium ones that affect a
 deploy or an upgrade. Each needs a decision before 1.3.0: fix, or document and
 defer. The [issue tracker](https://github.com/lithqube/minga/issues) has every
 open issue.
@@ -598,10 +613,12 @@ open issue.
 | #405 | `entrypoint` without `command` still runs the image's `CMD` |
 | #406 | The restart count never resets, so a rare crash can wait minutes |
 | #412 | Containers are stopped one at a time, so one slow stop delays the rest |
-| #413 | A finished one-time task runs again after Minga restarts, so also during an upgrade |
 
 Limits that are documented rather than open issues:
 
+- A finished one-time task can run again when its end was not recorded. This
+  includes every failed agent (`x-minga-agent`) with `restart: "no"`, because
+  an agent's report has no exit code. The upgrade notes list all cases (#413).
 - **Several API managers and tenant lifecycle.** Each tenant has a generation
   in the replicated record, and a marker on the bus names the generation that
   owns its resources (#203). A create claims the ID first, a delete takes it
@@ -690,6 +707,12 @@ Two limits showed up. Kills a few seconds apart still caused outages of 13 to
 36 s on arm64 (#406). Containers are stopped one at a time, so one that ignores
 its stop signal delays the others (#412).
 
+The one-time task fix (#413) was checked on the arm64 VM with a build of its
+branch: a finished job ran once through two Minga restarts and a reboot, a job
+that ended while Minga was down did not run again, and a job cut off by the
+reboot started again. KlubHub DJ answered after that reboot. The full KlubHub
+checks were not repeated.
+
 ### Not yet verified
 
 These are what the candidate is for. 1.3.0 waits for them.
@@ -705,13 +728,13 @@ These are what the candidate is for. 1.3.0 waits for them.
 
 ## Publishing the candidate
 
-1. Merge the pull request that bumps the version to `1.3.0-rc.4`.
-2. Tag the merge commit: `git tag v1.3.0-rc.4 <commit> && git push origin
-   v1.3.0-rc.4`. The workflow refuses a tag that does not match the workspace
+1. Merge the pull request that bumps the version to `1.3.0-rc.5`.
+2. Tag the merge commit: `git tag v1.3.0-rc.5 <commit> && git push origin
+   v1.3.0-rc.5`. The workflow refuses a tag that does not match the workspace
    version, builds the archives and the image, and marks any tag containing a
    `-` as a pre-release, so `releases/latest` stays on 1.2.0.
 3. Run the checks above against that build. Fix what they find on the release
-   branch and cut `-rc.5` if needed.
+   branch and cut `-rc.6` if needed.
 4. For 1.3.0: bump the version to `1.3.0`, turn the changelog section into
    `[1.3.0]`, update the README, site data, `install.sh` and
    `scripts/setup-talos-minga.sh` as the 1.2.0 release did, and tag `v1.3.0`.
