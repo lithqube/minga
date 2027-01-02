@@ -288,7 +288,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y wireguard-tools iputils-ping kmod nftables
-          sudo modprobe wireguard
           sudo modprobe br_netfilter
       - name: Network-namespace suite (fails closed when it cannot run)
-        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_NETNS=1 cargo test -p minga-node --locked --test netns --test wireguard_netns -- --nocapture
+        run: sudo -E env "PATH=$PATH" MINGA_REQUIRE_NETNS=1 cargo test -p minga-node --locked --test netns --test wireguard_module --test wireguard_netns -- --nocapture
