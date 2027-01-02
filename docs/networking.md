@@ -81,7 +81,7 @@ Minga supports two port-publication modes (`crates/minga-state/src/types.rs:192-
 
 | Mode | Compose syntax | Behaviour |
 |---|---|---|
-| `ingress` (default) | `ports: ["8080:80"]` | Port answers on **every node of the service's tenant**; the ingress layer forwards to the task wherever it runs. In a cluster with several tenants, the managers belong to `default`, so a tenant's port does not answer on them. |
+| `ingress` (default) | `ports: ["8080:80"]` | Port answers on **every node of the service's tenant**; the ingress layer forwards to the task wherever it runs. In a cluster with several tenants, the managers belong to `default`, so the port of any other tenant does not answer on them. |
 | `host` | `ports: ["8080:80"]` with `mode: host` | Port answers only on the node running the task. Minga refuses the same port for two host-mode services. |
 
 For both modes, Minga installs iptables DNAT rules in `PREROUTING` (for traffic addressed to the node) and `OUTPUT` (for clients on the node itself). The `--dst-type LOCAL` match limits capture to traffic addressed to the node, not to passing packets (`crates/minga-node/src/netns.rs:545`).
