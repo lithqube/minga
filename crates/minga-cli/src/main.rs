@@ -1842,6 +1842,8 @@ async fn run_node(args: NodeArgs, is_manager: bool) -> ExitCode {
     // creation is checked against; both move together with this flag (#261).
     let max_file_store_bytes = match sidecar::parse_byte_size(&args.manager.nats_max_file_store) {
         Some(bytes) => bytes,
+        // A worker runs no sidecar and its parser refuses the flag, so it has no value (#419).
+        None if !is_manager => 0,
         None => {
             eprintln!(
                 "error: --nats-max-file-store must be a positive byte size like 8GB or 8589934592, got {:?}",
